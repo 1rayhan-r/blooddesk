@@ -1,0 +1,440 @@
+namespace blooddesk.web
+
+/// RFC 6455 WebSocket GUID concatenated with `Sec-WebSocket-Key`.
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub const OP_CONT: u8 = 0x0
+pub const OP_TEXT: u8 = 0x1
+pub const OP_BINARY: u8 = 0x2
+pub const OP_CLOSE: u8 = 0x8
+pub const OP_PING: u8 = 0x9
+pub const OP_PONG: u8 = 0xA
+
+/// Errors produced by HTTP/WebSocket framing.
+@derive(Copy, Eq, Show)
+pub enum WebError {
+    Truncated
+    InvalidFrame
+    PayloadTooLarge
+    MissingWebSocketKey
+}
+
+/// Decoded RFC 6455 WebSocket frame.
+@derive(Eq, Show)
+pub struct WsFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+/// Computes the exact RFC 6455 `Sec-WebSocket-Accept` header value using SHA-1 + Base64.
+pub fn ws_accept_key(client_key: str) -> str {
+    let combined = std.bytes.Bytes.with_capacity(client_key.len() + WS_GUID.len())
+    combined.push_str(client_key.trim())
+    combined.push_str(WS_GUID)
+    let digest = std.crypto.sha1(combined.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// Encodes an unmasked server-to-client WebSocket frame into `out`.
+pub fn ws_encode_server_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    out.push_byte(0x80 | (opcode & 0x0f))
+    let n = payload.len
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n <= 65_535 {
+        out.push_byte(126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(n)
+    }
+    if n > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Decodes one RFC 6455 WebSocket frame (masked or unmasked) from `src`.
+pub fn ws_decode_frame(src: [u8], max_payload: u64) -> WsFrame fails { WebError } {
+    if src.len < 2 { fail .Truncated }
+    let b0 = src[0]
+    let b1 = src[1]
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0f
+    let masked = (b1 & 0x80) != 0
+    let len7: u64 = (b1 & 0x7f).to_u64()
+
+    let pos: u64 = 2
+    let payload_len: u64 = if len7 < 126 {
+        len7
+    } else if len7 == 126 {
+        if src.len < 4 { fail .Truncated }
+        pos = 4
+        (src[2].to_u64() << 8) | src[3].to_u64()
+    } else {
+        if src.len < 10 { fail .Truncated }
+        pos = 10
+        (src[2].to_u64() << 56)
+            | (src[3].to_u64() << 48)
+            | (src[4].to_u64() << 40)
+            | (src[5].to_u64() << 32)
+            | (src[6].to_u64() << 24)
+            | (src[7].to_u64() << 16)
+            | (src[8].to_u64() << 8)
+            | src[9].to_u64()
+    }
+
+    if payload_len > max_payload { fail .PayloadTooLarge }
+
+    let mask_key: [u8; 4] = [0; 4]
+    if masked {
+        if pos + 4 > src.len { fail .Truncated }
+        mask_key[0] = src[pos]
+        mask_key[1] = src[pos + 1]
+        mask_key[2] = src[pos + 2]
+        mask_key[3] = src[pos + 3]
+        pos += 4
+    }
+
+    if pos + payload_len > src.len { fail .Truncated }
+    let payload = Vec.with_capacity<u8>(payload_len)
+    for i in 0..payload_len {
+        let raw = src[pos + i]
+        let decoded = if masked { raw ^ mask_key[i & 3] } else { raw }
+        payload.push(decoded)
+    }
+
+    WsFrame {
+        fin
+        opcode
+        payload
+        consumed: pos + payload_len
+    }
+}
+
+/// Extracts a case-insensitive HTTP header value from a raw HTTP/1.1 request header block.
+pub fn find_http_header(raw_req: str, header_name_lower: str) -> Option<str> {
+    let lines = raw_req.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { break }
+        let colon = line.find(":") catch { std.NotFound => continue }
+        let name: view str = line[0..colon]
+        if ascii_eq_ignore_case(name, header_name_lower) {
+            let val: view str = line[(colon + 1)..]
+            return .Some(val.trim())
+        }
+    }
+    .None
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = ascii_lower(a.byte(i))
+        let cb = ascii_lower(b.byte(i))
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Builds the HTTP 101 Switching Protocols response for a WebSocket upgrade.
+pub fn build_ws_upgrade_response(client_key: str) -> str {
+    let accept = ws_accept_key(client_key)
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+}
+
+/// Builds a compact HTTP/1.1 200 OK response for a given content type and body.
+pub fn build_http_response(status: str, content_type: str, body: str) -> str {
+    let blen = body.len()
+    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $blen\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Returns the embedded, zero-dependency, zero-install BloodDesk HTML5 Canvas Web Viewer.
+/// Uses the browser's built-in `DecompressionStream('deflate-raw')` to decode 64x64 dirty tiles
+/// straight from the BloodDesk host WebSocket with zero external JS libraries or CDNs.
+pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
+    let head = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>BloodDesk · Zero-Install Remote Desktop</title>
+<style>
+  :root {
+    --bg: #0b0c10; --panel: #13151d; --border: #242836;
+    --accent: #e11d48; --accent2: #fb7185; --text: #f3f4f6; --muted: #9ca3af;
+    --ok: #10b981;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    height: 48px; padding: 0 16px; background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .02em; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+  .dot.live { background: var(--ok); box-shadow: 0 0 12px var(--ok); }
+  .badge { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); background: #1c1f2b; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); }
+  .hud { display: flex; align-items: center; gap: 10px; font-family: ui-monospace, monospace; font-size: 12px; }
+  .btn {
+    background: #1c1f2b; color: var(--text); border: 1px solid var(--border);
+    padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); }
+  main { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; background: #07080b; overflow: hidden; }
+  canvas { max-width: 100%; max-height: 100%; object-fit: contain; cursor: crosshair; box-shadow: 0 20px 60px rgba(0,0,0,.7); outline: none; }
+  #overlay {
+    position: absolute; inset: 0; background: rgba(11,12,16,.92);
+    display: flex; align-items: center; justify-content: center; z-index: 10;
+  }
+  .card {
+    width: 360px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 28px; box-shadow: 0 24px 70px rgba(0,0,0,.65);
+  }
+  .card h2 { font-size: 20px; margin-bottom: 6px; }
+  .card p { color: var(--muted); font-size: 13px; margin-bottom: 18px; line-height: 1.45; }
+  input {
+    width: 100%; padding: 11px 12px; border-radius: 8px; background: #0c0e14;
+    border: 1px solid var(--border); color: var(--text); font-size: 16px;
+    font-family: ui-monospace, monospace; letter-spacing: .16em; text-align: center; margin-bottom: 12px;
+  }
+  input:focus { outline: none; border-color: var(--accent); }
+  #err { color: var(--accent2); font-size: 12px; min-height: 18px; margin-bottom: 8px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="statusDot" class="dot"></span>
+    <span>BloodDesk</span>
+    <span class="badge">ID $device_id_label</span>
+  </div>
+  <div class="hud">
+    <span class="badge" id="fps">-- FPS</span>
+    <span class="badge" id="bw">-- KB/s</span>
+    <span class="badge" id="tiles">0 tiles</span>
+    <button class="btn" id="ctrlBtn">Control: ON</button>
+    <button class="btn" id="fsBtn">Fullscreen</button>
+  </div>
+</header>
+<main>
+  <canvas id="screen" tabindex="0" width="$screen_w" height="$screen_h"></canvas>
+  <div id="overlay">
+    <div class="card">
+      <h2>Connect to BloodDesk</h2>
+      <p>Zero-install dirty-tile GPU stream powered by Blood. Enter the host session PIN to view and control this desktop.</p>
+      <input id="pinInput" type="password" placeholder="SESSION PIN" autofocus />
+      <div id="err"></div>
+      <button class="btn primary" style="width:100%;padding:10px" id="connectBtn">Connect Live</button>
+    </div>
+  </div>
+</main>
+<script>
+(() => {
+  const canvas = document.getElementById('screen');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const overlay = document.getElementById('overlay');
+  const pinInput = document.getElementById('pinInput');
+  const errEl = document.getElementById('err');
+  const dot = document.getElementById('statusDot');
+  const fpsEl = document.getElementById('fps');
+  const bwEl = document.getElementById('bw');
+  const tilesEl = document.getElementById('tiles');
+  const ctrlBtn = document.getElementById('ctrlBtn');
+  const fsBtn = document.getElementById('fsBtn');
+
+  let ws = null;
+  let allowControl = true;
+  let frames = 0, bytesRx = 0, lastStat = performance.now();
+  let lastMoveSent = 0;
+
+  ctrlBtn.onclick = () => {
+    allowControl = !allowControl;
+    ctrlBtn.textContent = allowControl ? 'Control: ON' : 'View Only';
+  };
+  fsBtn.onclick = () => {
+    if (!document.fullscreenElement) canvas.requestFullscreen().catch(() => {});
+    else document.exitFullscreen().catch(() => {});
+  };
+
+  async function inflateRaw(u8) {
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    writer.write(u8);
+    writer.close();
+    const buf = await new Response(ds.readable).arrayBuffer();
+    return new Uint8Array(buf);
+  }
+
+  async function decodeTileFrame(dv, payloadOff, payloadLen) {
+    if (payloadLen < 8) return;
+    const w = dv.getUint16(payloadOff, true);
+    const h = dv.getUint16(payloadOff + 2, true);
+    const tileSz = dv.getUint8(payloadOff + 5);
+    const dirty = dv.getUint16(payloadOff + 6, true);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    let pos = payloadOff + 8;
+    const end = payloadOff + payloadLen;
+    for (let i = 0; i < dirty && pos + 14 <= end; i++) {
+      const tx = dv.getUint16(pos, true);
+      const ty = dv.getUint16(pos + 2, true);
+      const tw = dv.getUint16(pos + 4, true);
+      const th = dv.getUint16(pos + 6, true);
+      const enc = dv.getUint8(pos + 8);
+      const dlen = dv.getUint32(pos + 10, true);
+      pos += 14;
+      if (pos + dlen > end) break;
+      const x0 = tx * tileSz, y0 = ty * tileSz;
+      if (enc === 0 && dlen === 4) {
+        const r = dv.getUint8(pos), g = dv.getUint8(pos + 1), b = dv.getUint8(pos + 2);
+        ctx.fillStyle = 'rgb(' + r + ',' + g + ',' + b + ')';
+        ctx.fillRect(x0, y0, tw, th);
+      } else if (enc === 1) {
+        const raw = new Uint8ClampedArray(dv.buffer, dv.byteOffset + pos, dlen);
+        ctx.putImageData(new ImageData(raw, tw, th), x0, y0);
+      } else if (enc === 2) {
+        const comp = new Uint8Array(dv.buffer, dv.byteOffset + pos, dlen);
+        const raw = await inflateRaw(comp);
+        ctx.putImageData(new ImageData(new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength), tw, th), x0, y0);
+      }
+      pos += dlen;
+    }
+    frames++;
+    tilesEl.textContent = dirty + ' dirty';
+  }
+
+  function sendPacket(kind, payloadBytes) {
+    if (!ws || ws.readyState !== 1) return;
+    const out = new Uint8Array(16 + payloadBytes.length);
+    const dv = new DataView(out.buffer);
+    out[0] = 66; out[1] = 68; out[2] = 75; out[3] = 49;
+    out[4] = kind; out[5] = 0;
+    dv.setUint16(6, 0, true);
+    dv.setUint32(8, 0, true);
+    dv.setUint32(12, payloadBytes.length, true);
+    out.set(payloadBytes, 16);
+    ws.send(out);
+  }
+
+  function connect() {
+    errEl.textContent = '';
+    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + location.host + '/ws');
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      const pin = new TextEncoder().encode(pinInput.value.trim());
+      sendPacket(4, pin);
+    };
+    ws.onmessage = async (ev) => {
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      bytesRx += ev.data.byteLength;
+      const dv = new DataView(ev.data);
+      if (dv.byteLength < 16) return;
+      const kind = dv.getUint8(4);
+      const plen = dv.getUint32(12, true);
+      if (kind === 5) {
+        overlay.style.display = 'none';
+        dot.classList.add('live');
+        canvas.focus();
+      } else if (kind === 6) {
+        errEl.textContent = 'Invalid session PIN';
+      } else if (kind === 10 || kind === 11) {
+        await decodeTileFrame(dv, 16, plen);
+      }
+      const now = performance.now();
+      if (now - lastStat >= 1000) {
+        fpsEl.textContent = frames + ' FPS';
+        bwEl.textContent = Math.round(bytesRx / 1024) + ' KB/s';
+        frames = 0; bytesRx = 0; lastStat = now;
+      }
+    };
+    ws.onclose = () => {
+      dot.classList.remove('live');
+      overlay.style.display = 'flex';
+    };
+  }
+
+  document.getElementById('connectBtn').onclick = connect;
+  pinInput.onkeydown = (e) => { if (e.key === 'Enter') connect(); };
+
+  function mapCoords(e) {
+    const r = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(canvas.width - 1, Math.round((e.clientX - r.left) * canvas.width / r.width)));
+    const y = Math.max(0, Math.min(canvas.height - 1, Math.round((e.clientY - r.top) * canvas.height / r.height)));
+    return [x, y];
+  }
+  canvas.addEventListener('mousemove', (e) => {
+    if (!allowControl) return;
+    const now = performance.now();
+    if (now - lastMoveSent < 16) return;
+    lastMoveSent = now;
+    const [x, y] = mapCoords(e);
+    const b = new Uint8Array(8);
+    const dv = new DataView(b.buffer);
+    dv.setUint16(0, x, true); dv.setUint16(2, y, true);
+    dv.setUint16(4, canvas.width, true); dv.setUint16(6, canvas.height, true);
+    sendPacket(20, b);
+  });
+  canvas.addEventListener('mousedown', (e) => {
+    if (!allowControl) return;
+    e.preventDefault(); canvas.focus();
+    sendPacket(21, new Uint8Array([e.button, 1]));
+  });
+  canvas.addEventListener('mouseup', (e) => {
+    if (!allowControl) return;
+    e.preventDefault();
+    sendPacket(21, new Uint8Array([e.button, 0]));
+  });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener('wheel', (e) => {
+    if (!allowControl) return;
+    e.preventDefault();
+    const b = new Uint8Array(4);
+    const dv = new DataView(b.buffer);
+    dv.setInt16(0, 0, true);
+    dv.setInt16(2, e.deltaY > 0 ? -120 : 120, true);
+    sendPacket(22, b);
+  }, { passive: false });
+  canvas.addEventListener('keydown', (e) => {
+    if (!allowControl) return;
+    e.preventDefault();
+    const b = new Uint8Array(6);
+    const dv = new DataView(b.buffer);
+    dv.setUint16(0, e.keyCode || 0, true);
+    dv.setUint16(2, 0, true);
+    b[4] = 1; b[5] = 0;
+    sendPacket(23, b);
+  });
+  canvas.addEventListener('keyup', (e) => {
+    if (!allowControl) return;
+    e.preventDefault();
+    const b = new Uint8Array(6);
+    const dv = new DataView(b.buffer);
+    dv.setUint16(0, e.keyCode || 0, true);
+    dv.setUint16(2, 0, true);
+    b[4] = 0; b[5] = 0;
+    sendPacket(23, b);
+  });
+})();
+</script>
+</body>
+</html>
+"""
+    head
+}

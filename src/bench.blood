@@ -1,0 +1,254 @@
+namespace blooddesk.bench
+
+/// Runs BloodDesk's reproducible native benchmark suite and prints Markdown-ready metrics.
+pub fn run_all() needs {
+    std.sys.Stdio,
+    blooddesk.platform.DeskPlatform,
+} fails {
+    std.sys.IoError,
+    blooddesk.codec.CodecError,
+    blooddesk.crypto.CryptoError,
+    blooddesk.proto.ProtoError,
+} {
+    let start_rss = std.perf.rss_bytes()
+    println("====================================================================")?
+    println("  BloodDesk v0.1.0 — Reproducible Performance Benchmark Suite")?
+    println("  Zero-GC · Zero-Unsafe Core · 64x64 Dirty-Tile Engine in Blood")?
+    println("====================================================================")?
+    if start_rss is .Some(r0) {
+        println("  Startup RSS (idle)    : ${r0 / 1_048_576}.${((r0 % 1_048_576) / 1024) / 100} MiB (${r0} bytes)")?
+    }
+    println("")?
+
+    // 1. 1080p Typical Desktop Editing (~1% dirty UI + solid chrome)
+    bench_codec_resolution("1080p Zstd · Desktop Editing", 1920, 1080, .Zstd, 60, false)?
+    bench_codec_resolution("1080p DeflateRaw · Browser Viewer", 1920, 1080, .DeflateRaw, 60, false)?
+    bench_codec_resolution("1080p Raw · Gigabit LAN", 1920, 1080, .Raw, 60, false)?
+
+    // 2. 1080p Heavy Scrolling / Complex Textured Viewport (~25% complex dirty tiles)
+    bench_codec_resolution("1080p Zstd · Heavy Scroll (~25% dirty)", 1920, 1080, .Zstd, 30, true)?
+    bench_codec_resolution("1080p DeflateRaw · Heavy Scroll (~25% dirty)", 1920, 1080, .DeflateRaw, 30, true)?
+
+    // 3. 1440p High-Resolution Desktop Editing
+    bench_codec_resolution("1440p Zstd · Desktop Editing", 2560, 1440, .Zstd, 40, false)?
+
+    // 4. ChaCha20-Poly1305 AEAD Session Encryption
+    bench_aead_throughput()?
+
+    // 5. BDK1 Wire Header & Input Codec Throughput (Zero-Alloc)
+    bench_wire_framing()?
+
+    // 6. Live OS Screen Capture (when running on Windows with active display)
+    bench_live_capture()?
+
+    // 7. Peak Resident Set Size across all multi-resolution buffers
+    match std.perf.peak_rss_bytes() {
+        .Some(rss) => {
+            let mib = rss / 1_048_576
+            let tenths = ((rss % 1_048_576) / 1024) / 100
+            println("  Peak Benchmark RSS    : ${mib}.${tenths} MiB (${rss} bytes)")?
+        }
+        .None => {
+            println("  Peak Benchmark RSS    : unavailable on this platform")?
+        }
+    }
+    println("====================================================================")?
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+priv fn paint_heavy_scroll_viewport(width: u32, height: u32, frame_idx: u32, mut dst: Vec<u8>) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w * 4
+    // Scroll a textured ~960x540 central pane (25% of 1080p) with non-solid anti-aliased patterns.
+    let vw = w / 2
+    let vh = h / 2
+    let x0 = w / 4
+    let y0 = h / 4
+    let scroll = frame_idx.to_u64() * 13
+    for dy in 0..vh {
+        let row = (y0 + dy) * stride
+        let sy = dy + scroll
+        let is_line = (sy % 18) < 10
+        for dx in 0..vw {
+            let p = row + (x0 + dx) * 4
+            if is_line && ((dx + sy) % 7) != 0 {
+                dst[p] = ((40 + (dx & 63)) & 0xff).to_u8()
+                dst[p + 1] = ((120 + (sy & 63)) & 0xff).to_u8()
+                dst[p + 2] = ((190 + ((dx ^ sy) & 31)) & 0xff).to_u8()
+                dst[p + 3] = 255
+            } else {
+                dst[p] = 18
+                dst[p + 1] = 20
+                dst[p + 2] = 28
+                dst[p + 3] = 255
+            }
+        }
+    }
+}
+
+priv fn bench_codec_resolution(
+    label: str,
+    width: u32,
+    height: u32,
+    mode: blooddesk.codec.CodecMode,
+    frames: u32,
+    heavy_scroll: bool,
+) needs { std.sys.Stdio } fails { std.sys.IoError, blooddesk.codec.CodecError } {
+    let px_count = width.to_u64() * height.to_u64()
+    let raw_frame_bytes = px_count * 4
+    let src: Vec<u8> = Vec.filled<u8>(raw_frame_bytes, 0)
+    let dst: Vec<u8> = Vec.filled<u8>(raw_frame_bytes, 0)
+    let enc = blooddesk.codec.TileEncoder.new(width, height, mode)?
+    let dec = blooddesk.codec.TileDecoder.new(width, height)?
+    let wire = std.bytes.Bytes.with_capacity(512_000)
+
+    // Warmup keyframe (frame 0).
+    blooddesk.platform.render_synthetic_desktop(width, height, 0, mut src)
+    if heavy_scroll { paint_heavy_scroll_viewport(width, height, 0, mut src) }
+    wire.clear()
+    let key_stats = enc.encode_frame(src.view_of(), true, mut wire)?
+    let _ = dec.decode_frame(wire.view_of(), mut dst)?
+
+    let total_enc_ns: u64 = 0
+    let total_dec_ns: u64 = 0
+    let total_wire: u64 = 0
+    let total_dirty: u64 = 0
+
+    for f in 1..=frames {
+        if heavy_scroll {
+            paint_heavy_scroll_viewport(width, height, f, mut src)
+        } else {
+            blooddesk.platform.render_synthetic_desktop(width, height, f, mut src)
+        }
+        wire.clear()
+
+        let t0 = std.perf.now_ns()
+        let st = enc.encode_frame(src.view_of(), false, mut wire)?
+        let t1 = std.perf.now_ns()
+        let _ = dec.decode_frame(wire.view_of(), mut dst)?
+        let t2 = std.perf.now_ns()
+
+        total_enc_ns += (t1 - t0)
+        total_dec_ns += (t2 - t1)
+        total_wire += st.wire_bytes
+        total_dirty += st.dirty_tiles.to_u64()
+    }
+
+    let n = frames.to_u64()
+    let avg_enc_us = total_enc_ns / n / 1000
+    let avg_dec_us = total_dec_ns / n / 1000
+    let avg_total_us = (total_enc_ns + total_dec_ns) / n / 1000
+    let fps = if avg_enc_us > 0 { 1_000_000 / avg_enc_us } else { 999_999 }
+    let avg_wire_bytes = total_wire / n
+    let ratio = if avg_wire_bytes > 0 { raw_frame_bytes / avg_wire_bytes } else { 0 }
+    let avg_dirty = total_dirty / n
+
+    println("  [$label]")?
+    println("    Keyframe : ${key_stats.wire_bytes} B (${raw_frame_bytes / (if key_stats.wire_bytes > 0 { key_stats.wire_bytes } else { 1 })}x vs raw ${raw_frame_bytes / 1024} KiB)")?
+    println("    Delta    : ${avg_enc_us} us enc | ${avg_dec_us} us dec | ${avg_total_us} us E2E | ~${fps} FPS")?
+    println("    Wire     : ${avg_wire_bytes} B/frame (~${ratio}x reduction, avg ${avg_dirty}/${key_stats.total_tiles} dirty tiles)")?
+    println("")?
+}
+
+priv fn bench_aead_throughput() needs { std.sys.Stdio } fails { std.sys.IoError, blooddesk.crypto.CryptoError } {
+    let secret = std.bytes.of_str("blooddesk-benchmark-shared-secret-32b")
+    let host_nonce = std.bytes.of_str("host-nonce-01234")
+    let cli_nonce = std.bytes.of_str("clnt-nonce-56789")
+    let keys = blooddesk.crypto.derive_session_keys(secret.view_of(), "482917", host_nonce.view_of(), cli_nonce.view_of())?
+    let host_ch = blooddesk.crypto.AeadChannel.for_host(keys)
+    let cli_ch = blooddesk.crypto.AeadChannel.for_client(keys)
+
+    let chunk_size: u64 = 65_536
+    let iters: u64 = 512
+    let plain = Vec.filled<u8>(chunk_size, 0x5A)
+    let aad = std.bytes.of_str("BDK1-HDR-16BYTES")
+    let sealed = std.bytes.Bytes.with_capacity(chunk_size + 32)
+    let opened = std.bytes.Bytes.with_capacity(chunk_size + 32)
+
+    let t0 = std.perf.now_ns()
+    for _i in 0..iters {
+        sealed.clear()
+        opened.clear()
+        let seq = host_ch.seal(1, aad.view_of(), plain.view_of(), mut sealed)?
+        cli_ch.open(1, seq, aad.view_of(), sealed.view_of(), mut opened)?
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let total_bytes = chunk_size * iters * 2
+    let mb_per_sec = if elapsed_ns > 0 { (total_bytes * 1000) / elapsed_ns } else { 0 }
+    let us_per_64k = elapsed_ns / iters / 1000
+
+    println("  [ChaCha20-Poly1305 E2EE Transport (Seal + Open 64 KiB)]")?
+    println("    Throughput : ~${mb_per_sec} MB/s combined | ${us_per_64k} us round-trip per 64 KiB frame")?
+    println("")?
+}
+
+priv fn bench_wire_framing() needs { std.sys.Stdio } fails { std.sys.IoError, blooddesk.proto.ProtoError } {
+    // Exercise every control/input/file encoder to validate full protocol codec path.
+    let tmp = std.bytes.Bytes.with_capacity(128)
+    blooddesk.proto.encode_mouse_move(mut tmp, blooddesk.proto.MouseMoveEvent { x: 640, y: 360, screen_w: 1920, screen_h: 1080 })
+    tmp.clear()
+    blooddesk.proto.encode_mouse_button(mut tmp, blooddesk.proto.MouseButtonEvent { button: 0, down: true })
+    tmp.clear()
+    blooddesk.proto.encode_mouse_wheel(mut tmp, blooddesk.proto.MouseWheelEvent { delta_x: 0, delta_y: 120 })
+    tmp.clear()
+    blooddesk.proto.encode_key_event(mut tmp, blooddesk.proto.KeyInputEvent { vk: 65, scan: 30, down: true, modifiers: 0 })
+    tmp.clear()
+    blooddesk.proto.encode_file_offer(mut tmp, blooddesk.proto.FileOfferInfo { transfer_id: 1, total_bytes: 1024, chunk_size: 512, filename: "ping.bin" })
+    let _ = blooddesk.proto.decode_file_offer(tmp.view_of())?
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    let payload: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    blooddesk.proto.encode_frame_into(mut out, .MouseMove, 0, 42, payload)?
+
+    let iters: u64 = 2_000_000
+    let acc: u64 = 0
+    let allocs_before = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _i in 0..iters {
+        let hdr = blooddesk.proto.decode_header(out.view_of())?
+        acc += hdr.seq.to_u64()
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    let mops = if elapsed_ns > 0 { (iters * 1000) / elapsed_ns } else { 0 }
+
+    println("  [BDK1 16-Byte Wire Header Decode (2M frames)]")?
+    println("    Throughput : ~${mops} M frames/sec | heap_allocs_delta = ${allocs_delta} (checksum ${acc & 0xff})")?
+    println("")?
+}
+
+priv fn bench_live_capture() needs { std.sys.Stdio, blooddesk.platform.DeskPlatform } fails { std.sys.IoError } {
+    let sz_res = try blooddesk.platform.DeskPlatform.screen_size()
+    match sz_res {
+        .Ok(sz) => {
+            let need = sz.width.to_u64() * sz.height.to_u64() * 4
+            let fb: Vec<u8> = Vec.filled<u8>(need, 0)
+            let frames: u64 = 15
+            let t0 = std.perf.now_ns()
+            let ok_frames: u64 = 0
+            for _i in 0..frames {
+                let r = try blooddesk.platform.DeskPlatform.capture_rgba(mut fb)
+                if r is .Ok(_) { ok_frames += 1 }
+            }
+            let elapsed_ns = std.perf.now_ns() - t0
+            if ok_frames > 0 {
+                let avg_ms = elapsed_ns / ok_frames / 1_000_000
+                let avg_us = elapsed_ns / ok_frames / 1000
+                let fps = if avg_us > 0 { 1_000_000 / avg_us } else { 0 }
+                println("  [Live OS Monitor Capture (${sz.width}x${sz.height} RGBA)]")?
+                println("    Capture    : ${avg_ms} ms (${avg_us} us)/frame | ~${fps} FPS real capture")?
+                println("")?
+            }
+        }
+        .Err(_) => {
+            println("  [Live OS Monitor Capture]")?
+            println("    Skipped (headless or non-Windows capture backend)")?
+            println("")?
+        }
+    }
+}

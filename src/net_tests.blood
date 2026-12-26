@@ -1,0 +1,63 @@
+namespace blooddesk.net
+
+test "rendezvous handler register lookup relay and ping end-to-end" {
+    let dir = blooddesk.session.RendezvousDirectory.new()
+    let reg_bytes = std.bytes.Bytes.with_capacity(64)
+    let reg = blooddesk.proto.PeerRegistration {
+        device_id: 512_345_678
+        port: 21118
+        host: "10.0.0.5"
+        pubkey_hex: "0123456789abcdef"
+    }
+    blooddesk.proto.encode_peer_reg(mut reg_bytes, reg)
+
+    let reply = std.bytes.Bytes.with_capacity(128)
+    let hdr_reg = blooddesk.proto.FrameHeader {
+        kind: .RendezvousRegister
+        flags: 0
+        seq: 1
+        payload_len: reg_bytes.len().to_u32()
+    }
+    let k1 = handle_rendezvous_message(mut dir, hdr_reg, reg_bytes.view_of(), 1000, mut reply)?
+    assert k1 is .HelloAck
+
+    // Lookup registered peer.
+    let lookup_pl = std.bytes.Bytes.with_capacity(4)
+    lookup_pl.push_u32_le(512_345_678)
+    let hdr_lkp = blooddesk.proto.FrameHeader { kind: .RendezvousLookup, flags: 0, seq: 2, payload_len: 4 }
+    let k2 = handle_rendezvous_message(mut dir, hdr_lkp, lookup_pl.view_of(), 2000, mut reply)?
+    assert k2 is .RendezvousFound
+    let found = blooddesk.proto.decode_peer_reg(reply.view_of())?
+    assert found.host == "10.0.0.5" && found.port == 21118
+
+    // Allocate relay fallback ticket.
+    let bind_pl = std.bytes.Bytes.with_capacity(8)
+    bind_pl.push_u32_le(512_345_678)
+    bind_pl.push_u32_le(999_111_222)
+    let hdr_bind = blooddesk.proto.FrameHeader { kind: .RelayBind, flags: 0, seq: 3, payload_len: 8 }
+    let k3 = handle_rendezvous_message(mut dir, hdr_bind, bind_pl.view_of(), 3000, mut reply)?
+    assert k3 is .RelayReady
+    let token = blooddesk.proto.read_u64_le(reply.view_of(), 0)?
+    assert token >= 1000
+}
+
+test "simulated socket pair streams BDK1 packet end-to-end" {
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimTapeStore(),
+        std.sim.NetEnv,
+    } {
+        let (a, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+
+        let payload = std.bytes.of_str("hello-blooddesk-simnet")
+        send_bdk_packet(a, .Clipboard, 0, 12, payload.view_of())?
+
+        let rx = std.bytes.Bytes.with_capacity(64)
+        let got = recv_bdk_packet(b, mut rx)?
+        assert got is .Some(hdr) && hdr.kind is .Clipboard && hdr.seq == 12
+        assert rx.to_str()? == "hello-blooddesk-simnet"
+    }
+}

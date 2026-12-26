@@ -1,0 +1,145 @@
+namespace blooddesk.session
+
+/// Bounded formal model of BloodDesk's session security state machine for exhaustive
+/// finite model checking via `pkg/verify`.
+@derive(Copy)
+priv struct SessionModel {}
+
+impl verify.Named<SessionAction> for SessionModel {
+    fn action_name(_m: SessionModel, a: SessionAction) -> str {
+        match a {
+            .ClientHello => "ClientHello"
+            .HostChallenge => "HostChallenge"
+            .SubmitValidAuth { full_control } => if full_control { "ValidAuth(Full)" } else { "ValidAuth(View)" }
+            .SubmitInvalidAuth => "InvalidAuth"
+            .SendFrame { .. } => "SendFrame"
+            .InjectInput { .. } => "InjectInput"
+            .ToggleControl { allow } => if allow { "ToggleControl(On)" } else { "ToggleControl(Off)" }
+            .Close => "Close"
+        }
+    }
+}
+
+impl verify.Model<SessionState, SessionAction> for SessionModel {
+    fn init(_m: SessionModel, mut out: Vec<SessionState>) {
+        out.push(SessionState.new())
+    }
+
+    fn actions(_m: SessionModel, s: SessionState, mut out: Vec<SessionAction>) {
+        let next_seq = if s.last_seq < 3 { s.last_seq + 1 } else { 3 }
+        out.push(.ClientHello)
+        out.push(.HostChallenge)
+        out.push(.SubmitValidAuth { full_control: true })
+        out.push(.SubmitValidAuth { full_control: false })
+        out.push(.SubmitInvalidAuth)
+        // Offer both a valid advancing seq and a replay seq (0) to verify rejection!
+        out.push(.SendFrame { seq: next_seq })
+        out.push(.SendFrame { seq: 0 })
+        out.push(.InjectInput { seq: next_seq })
+        out.push(.InjectInput { seq: 0 })
+        out.push(.ToggleControl { allow: true })
+        out.push(.ToggleControl { allow: false })
+        out.push(.Close)
+    }
+
+    fn step(_m: SessionModel, s: SessionState, a: SessionAction) -> Option<SessionState> {
+        // Bound sequence counters so the state space is finite and exhaustively explorable.
+        if s.last_seq >= 3 && (a is .SendFrame { .. } || a is .InjectInput { .. }) {
+            return .None
+        }
+        match try s.step(a) {
+            .Ok(next) => .Some(next)
+            .Err(_) => .None
+        }
+    }
+
+    fn check(_m: SessionModel, s: SessionState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Unconnected sessions must NEVER hold active privileges.
+        if !(s.phase is .Connected) && !(s.role is .None) {
+            broken.push(verify.FailureId.invariant("role_isolation", .Custom("unconnected role")))
+        }
+        // Invariant 2: Failed attempts can never exceed MAX_AUTH_ATTEMPTS.
+        if s.failed_attempts > MAX_AUTH_ATTEMPTS {
+            broken.push(verify.FailureId.invariant("lockout_bound", .Custom("attempts exceeded")))
+        }
+        // Invariant 3: Reaching MAX_AUTH_ATTEMPTS MUST enter LockedOut (unless already Closed).
+        if s.failed_attempts == MAX_AUTH_ATTEMPTS && !(s.phase is .LockedOut) && !(s.phase is .Closed) {
+            broken.push(verify.FailureId.invariant("lockout_enforced", .Custom("missing lockout")))
+        }
+        // Invariant 4: Disconnected sessions must never have pre-auth frame/input activity.
+        if s.phase is .Disconnected && (s.frames_sent > 0 || s.inputs_applied > 0) {
+            broken.push(verify.FailureId.invariant("no_preauth_activity", .Custom("preauth activity")))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SessionSut {
+    state: SessionState
+}
+
+impl verify.Sut<SessionState, SessionAction> for SessionSut {
+    fn reset(mut sut: SessionSut) {
+        sut.state = SessionState.new()
+    }
+
+    fn apply(mut sut: SessionSut, a: SessionAction) fails { verify.Refused } {
+        if sut.state.last_seq >= 3 && (a is .SendFrame { .. } || a is .InjectInput { .. }) {
+            fail verify.Refused {}
+        }
+        match try sut.state.step(a) {
+            .Ok(next) => sut.state = next
+            .Err(_) => fail verify.Refused {}
+        }
+    }
+
+    fn observe(sut: SessionSut) -> SessionState {
+        sut.state
+    }
+}
+
+test "formal model check: exhaustive exploration and implementation conformance" {
+    let sp = verify.spec<SessionModel, SessionState, SessionAction>(SessionModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "blooddesk_session", deadlock: false })
+    let sut = SessionSut { state: SessionState.new() }
+    sp.conform(space, mut sut, verify.ConformOptions { name: "blooddesk_session_sut" })
+}
+
+test "security: lockout blocks valid auth after 3 invalid attempts" {
+    let s = SessionState.new()
+    s = s.step(.ClientHello)?
+    s = s.step(.HostChallenge)?
+    s = s.step(.SubmitInvalidAuth)?
+    s = s.step(.SubmitInvalidAuth)?
+    s = s.step(.SubmitInvalidAuth)?
+    assert s.phase is .LockedOut
+    let blocked = try s.step(.SubmitValidAuth { full_control: true })
+    assert blocked is .Err(.LockedOut)
+    let bad_in = try s.step(.InjectInput { seq: 1 })
+    assert bad_in is .Err(.Unauthorized)
+}
+
+test "rendezvous directory registration lookup relay and ttl eviction" {
+    let dir = RendezvousDirectory.new()
+    dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_000)
+    assert dir.active_count() == 1
+
+    let found = dir.lookup(482_917_304, 10_000)
+    assert found is .Some(_)
+
+    let ticket = dir.allocate_relay(482_917_304, 901_234_567, 10_000)
+    assert ticket is .Some(_)
+    if ticket is .Some(tk) {
+        let claimed = dir.claim_relay(tk.token)
+        assert claimed is .Some(_)
+        // One-time relay tickets cannot be claimed twice.
+        assert dir.claim_relay(tk.token) is .None
+    }
+
+    // After PEER_TTL_NS passes, peer expires and is evicted.
+    let future = 1_000 + PEER_TTL_NS + 1
+    assert dir.lookup(482_917_304, future) is .None
+    let evicted = dir.evict_stale(future)
+    assert evicted == 1
+    assert dir.active_count() == 0
+}

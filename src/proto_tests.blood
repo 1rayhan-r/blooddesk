@@ -1,0 +1,106 @@
+namespace blooddesk.proto
+
+test "header encode decode roundtrip with zero heap allocs" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let payload: [u8; 4] = [10, 20, 30, 40]
+    encode_frame_into(mut out, .TileDelta, FLAG_ENCRYPTED | FLAG_COMPRESSED, 999, payload)?
+
+    let (hdr, body) = decode_frame_view(out.view_of())?
+    assert hdr.kind is .TileDelta
+    assert hdr.flags == (FLAG_ENCRYPTED | FLAG_COMPRESSED)
+    assert hdr.seq == 999
+    assert hdr.payload_len == 4
+    assert body.len == 4
+    assert body[0] == 10 && body[3] == 40
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_decode(raw: [u8]) -> u32 fails { ProtoError } {
+    let hdr = decode_header(raw)?
+    hdr.seq
+}
+
+test "decode_header allocates zero heap bytes" {
+    let out = std.bytes.Bytes.with_capacity(32)
+    encode_frame_into(mut out, .Ping, 0, 777, [])?
+    let seq = check_zero_alloc_decode(out.view_of())?
+    assert seq == 777
+}
+
+test "bad magic and truncated frames fail cleanly" {
+    let bad: [u8; 16] = [0; 16]
+    let r1 = try decode_header(bad)
+    assert r1 is .Err(.BadMagic)
+
+    let short: [u8; 6] = ['B', 'D', 'K', '1', 1, 0]
+    let r2 = try decode_header(short)
+    assert r2 is .Err(.Truncated)
+}
+
+test "input and file codecs roundtrip" {
+    let b = std.bytes.Bytes.with_capacity(64)
+    let mv = MouseMoveEvent { x: 1280, y: 720, screen_w: 1920, screen_h: 1080 }
+    encode_mouse_move(mut b, mv)
+    assert decode_mouse_move(b.view_of())? == mv
+
+    b.clear()
+    let mb = MouseButtonEvent { button: 1, down: true }
+    encode_mouse_button(mut b, mb)
+    assert decode_mouse_button(b.view_of())? == mb
+
+    b.clear()
+    let mw = MouseWheelEvent { delta_x: -30, delta_y: 120 }
+    encode_mouse_wheel(mut b, mw)
+    assert decode_mouse_wheel(b.view_of())? == mw
+
+    b.clear()
+    let ke = KeyInputEvent { vk: 65, scan: 30, down: true, modifiers: 3 }
+    encode_key_event(mut b, ke)
+    assert decode_key_event(b.view_of())? == ke
+
+    b.clear()
+    let reg = PeerRegistration { device_id: 482_917_304, port: 21118, host: "192.168.1.42", pubkey_hex: "deadbeef" }
+    encode_peer_reg(mut b, reg)
+    assert decode_peer_reg(b.view_of())? == reg
+
+    b.clear()
+    let fo = FileOfferInfo { transfer_id: 7, total_bytes: 1_048_576, chunk_size: 65_536, filename: "demo.mp4" }
+    encode_file_offer(mut b, fo)
+    assert decode_file_offer(b.view_of())? == fo
+}
+
+test "9-digit device id formatting and parsing" {
+    let raw: u32 = 482_917_304
+    let formatted = format_device_id(raw)
+    assert formatted.len() == 11
+    let parsed = parse_device_id(formatted)?
+    assert parsed == parse_device_id(formatted.replace(" ", "-"))?
+    assert parsed >= 100_000_000 && parsed <= 999_999_999
+}
+
+test "property: mouse move and frame header roundtrip" {
+    verify.property(verify.TrialOptions { seed: 2026, trials: 150, name: "proto_roundtrip" }) { mut t =>
+        let x = t.draw<u16>()
+        let y = t.draw<u16>()
+        let sw = t.draw<u16>()
+        let sh = t.draw<u16>()
+        let seq = t.draw<u32>()
+        let ev = MouseMoveEvent { x, y, screen_w: sw, screen_h: sh }
+        let payload = std.bytes.Bytes.with_capacity(8)
+        encode_mouse_move(mut payload, ev)
+        let frame = std.bytes.Bytes.with_capacity(32)
+        let ok = try encode_frame_into(mut frame, .MouseMove, 0, seq, payload.view_of())
+        if ok is .Err(_) { return false }
+        let dec = try decode_frame_view(frame.view_of())
+        match dec {
+            .Ok((hdr, body)) => {
+                let dmv = try decode_mouse_move(body)
+                match dmv {
+                    .Ok(got) => hdr.seq == seq && got == ev
+                    .Err(_) => false
+                }
+            }
+            .Err(_) => false
+        }
+    }
+}

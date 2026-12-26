@@ -1,0 +1,205 @@
+namespace blooddesk
+
+/// CLI entry point for BloodDesk (`host`, `server`, `bench`, `info`, `help`).
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        try {
+            run_cli()?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("blooddesk io error ($path): $kind")
+                1
+            }
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("blooddesk os error: errno $code")
+                1
+            }
+            std.Malformed => {
+                std.sys.Stdio.eprintln("blooddesk error: malformed CLI argument")
+                1
+            }
+            std.Overflow => {
+                std.sys.Stdio.eprintln("blooddesk error: numeric argument out of range")
+                1
+            }
+            blooddesk.platform.PlatformError.CaptureFailed { code } => {
+                std.sys.Stdio.eprintln("blooddesk capture error: code $code")
+                1
+            }
+            blooddesk.platform.PlatformError.UnsupportedPlatform => {
+                std.sys.Stdio.eprintln("blooddesk error: unsupported capture platform")
+                1
+            }
+            blooddesk.codec.CodecError.InvalidDimensions | blooddesk.codec.CodecError.BufferSizeMismatch { .. } | blooddesk.codec.CodecError.Truncated | blooddesk.codec.CodecError.UnknownEncoding { .. } | blooddesk.codec.CodecError.CorruptTile | blooddesk.codec.CodecError.TileOutOfBounds => {
+                std.sys.Stdio.eprintln("blooddesk error: video codec failure")
+                1
+            }
+            blooddesk.crypto.CryptoError.AuthFailed | blooddesk.crypto.CryptoError.ReplayDetected { .. } | blooddesk.crypto.CryptoError.KeyDerivationFailed | blooddesk.crypto.CryptoError.PacketTooLarge | blooddesk.crypto.CryptoError.InvalidSignature => {
+                std.sys.Stdio.eprintln("blooddesk error: session crypto failure")
+                1
+            }
+            blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => {
+                std.sys.Stdio.eprintln("blooddesk error: wire protocol failure")
+                1
+            }
+        }
+    }
+}
+
+priv fn run_cli() needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    blooddesk.platform.DeskPlatform,
+} fails {
+    std.sys.IoError,
+    std.os.Errno,
+    std.Malformed,
+    std.Overflow,
+    blooddesk.platform.PlatformError,
+    blooddesk.codec.CodecError,
+    blooddesk.crypto.CryptoError,
+    blooddesk.proto.ProtoError,
+} {
+    let args = std.os.args()
+    if args.len() == 0 {
+        print_usage()?
+        return
+    }
+
+    let cmd = args[0]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_usage()?
+    } else if cmd == "bench" {
+        blooddesk.bench.run_all()?
+    } else if cmd == "info" {
+        print_info()?
+    } else if cmd == "server" {
+        let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_SERVER_PORT)?
+        blooddesk.net.serve_rendezvous(port, 0)?
+    } else if cmd == "connect" {
+        let server = parse_str_flag(args, "--server", "127.0.0.1:21116")
+        let raw_id = parse_str_flag(args, "--id", "")
+        if raw_id.is_empty() {
+            std.sys.Stdio.eprintln("Usage: blooddesk connect --id \"482 917 304\" [--server 127.0.0.1:21116]")
+            return
+        }
+        let target_id = blooddesk.proto.parse_device_id(raw_id)?
+        blooddesk.net.probe_peer(server, target_id)?
+    } else if cmd == "host" {
+        let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_HOST_PORT)?
+        let fps = parse_u32_flag(args, "--fps", 60)?
+        let pin = parse_str_flag(args, "--pin", "")
+        let final_pin = if pin.is_empty() { generate_session_pin()? } else { pin }
+        let id_label = generate_device_id_label()?
+        blooddesk.net.run_host(port, final_pin, fps, id_label)?
+    } else {
+        std.sys.Stdio.eprintln("Unknown subcommand: $cmd")
+        print_usage()?
+    }
+}
+
+priv fn generate_device_id_label() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let seed = std.crypto.ed25519_keygen()?
+    let ident = blooddesk.crypto.PeerIdentity.from_seed(seed)
+    let id = blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
+    blooddesk.proto.format_device_id(id)
+}
+
+priv fn generate_session_pin() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(4)?
+    let n: u64 = raw[0].to_u64()
+        | (raw[1].to_u64() << 8)
+        | (raw[2].to_u64() << 16)
+        | (raw[3].to_u64() << 24)
+    let code = (n % 900_000) + 100_000
+    let s: str = ""
+    std.text.push_u64(mut s, code)
+    s
+}
+
+priv fn print_info() needs {
+    std.sys.Stdio,
+    std.sys.Random,
+    blooddesk.platform.DeskPlatform,
+} fails { std.sys.IoError, std.os.Errno } {
+    let seed = std.crypto.ed25519_keygen()?
+    let ident = blooddesk.crypto.PeerIdentity.from_seed(seed)
+    let dev_id = blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
+    let id_str = blooddesk.proto.format_device_id(dev_id)
+    let pk_hex = blooddesk.crypto.pubkey_to_hex(ident.pubkey)
+    let mon = match try blooddesk.platform.DeskPlatform.screen_size() {
+        .Ok(sz) => "${sz.width}x${sz.height} RGBA (Win32 native capture active)"
+        .Err(_) => "synthetic/headless fallback"
+    }
+    let out = """
+BloodDesk v0.1.0 (written in Blood)
+  Device ID      : $id_str
+  Ed25519 PubKey : $pk_hex
+  Display        : $mon
+  Wire Protocol  : BDK1 (16B header, ChaCha20-Poly1305 AEAD, 64x64 dirty tiles)
+  Codecs         : Solid-RLE (4B) + Zstd (native) + DeflateRaw (zero-install browser)
+"""
+    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = """
+BloodDesk v0.1.0 — Ultra-fast, memory-safe remote desktop engine written in Blood
+
+USAGE:
+  blooddesk host [--port 21118] [--pin 482917] [--fps 60]
+      Start the live desktop host + embedded zero-install browser viewer.
+
+  blooddesk server [--port 21116]
+      Start the unified Rendezvous + Relay server (replaces hbbs + hbbr).
+
+  blooddesk connect --id "482 917 304" [--server 127.0.0.1:21116]
+      Resolve a 9-digit Device ID via the BloodDesk Rendezvous server.
+
+  blooddesk bench
+      Run reproducible 1080p/1440p dirty-tile, AEAD, wire, and live capture benchmarks.
+
+  blooddesk info
+      Show generated 9-digit Device ID, Ed25519 fingerprint, and display backend.
+"""
+    std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+}
+
+priv fn parse_str_flag(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn parse_u16_flag(args: Vec<str>, flag: str, fallback: u16) -> u16 fails { std.Malformed, std.Overflow } {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            let v = std.num.parse_u64(args[i + 1])?
+            if v > 65_535 { fail std.Overflow {} }
+            return v.to_u16()
+        }
+    }
+    fallback
+}
+
+priv fn parse_u32_flag(args: Vec<str>, flag: str, fallback: u32) -> u32 fails { std.Malformed, std.Overflow } {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            let v = std.num.parse_u64(args[i + 1])?
+            if v > 4_294_967_295 { fail std.Overflow {} }
+            return v.to_u32()
+        }
+    }
+    fallback
+}

@@ -1,0 +1,53 @@
+namespace blooddesk.crypto
+
+test "ed25519 peer identity sign and verify" {
+    let seed: [u8; 32] = [7; 32]
+    let id = PeerIdentity.from_seed(seed)
+    let msg = std.bytes.of_str("blooddesk-handshake-v1")
+    let sig = id.sign(msg.view_of())
+    assert verify_peer_signature(id.pubkey, msg.view_of(), sig)
+
+    let bad = std.bytes.of_str("blooddesk-handshake-tampered")
+    assert !verify_peer_signature(id.pubkey, bad.view_of(), sig)
+
+    let hex = pubkey_to_hex(id.pubkey)
+    assert hex.len() == 64
+
+    let did = device_id_from_pubkey(id.pubkey)
+    assert did >= 100_000_000 && did <= 999_999_999
+}
+
+test "aead channel seals opens and blocks replay or tampering" {
+    let secret = std.bytes.of_str("shared-ephemeral-secret-32-bytes")
+    let hn = std.bytes.of_str("host-nonce-aaaa")
+    let cn = std.bytes.of_str("client-nonce-bb")
+    let keys = derive_session_keys(secret.view_of(), "482917", hn.view_of(), cn.view_of())?
+
+    let host = AeadChannel.for_host(keys)
+    let client = AeadChannel.for_client(keys)
+
+    let aad = std.bytes.of_str("BDK1-TILE-DELTA")
+    let plain = std.bytes.of_str("remote desktop pixel frame payload")
+    let sealed = std.bytes.Bytes.with_capacity(128)
+    let opened = std.bytes.Bytes.with_capacity(128)
+
+    let seq1 = host.seal(1, aad.view_of(), plain.view_of(), mut sealed)?
+    assert seq1 == 1
+    client.open(1, seq1, aad.view_of(), sealed.view_of(), mut opened)?
+    assert opened.to_str()? == "remote desktop pixel frame payload"
+
+    // Replaying seq1 must be rejected.
+    opened.clear()
+    let replay = try client.open(1, seq1, aad.view_of(), sealed.view_of(), mut opened)
+    assert replay is .Err(.ReplayDetected { .. })
+
+    // Tampered ciphertext must fail AEAD authentication.
+    let sealed2 = std.bytes.Bytes.with_capacity(128)
+    let seq2 = host.seal(1, aad.view_of(), plain.view_of(), mut sealed2)?
+    let last_i = sealed2.len() - 1
+    let flipped = sealed2.byte(last_i) ^ 0xff
+    sealed2.set(last_i, flipped)
+    opened.clear()
+    let tampered = try client.open(1, seq2, aad.view_of(), sealed2.view_of(), mut opened)
+    assert tampered is .Err(.AuthFailed)
+}

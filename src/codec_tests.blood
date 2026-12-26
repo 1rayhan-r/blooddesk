@@ -1,0 +1,115 @@
+namespace blooddesk.codec
+
+test "bit-exact roundtrip across Zstd DeflateRaw and Raw including non-multiple dimensions" {
+    // 200x130 exercises partial right/bottom edge tiles (not divisible by 64).
+    let w: u32 = 200
+    let h: u32 = 130
+    let modes: [CodecMode; 3] = [.Zstd, .DeflateRaw, .Raw]
+
+    for m_idx in 0..3 {
+        let mode = modes[m_idx]
+        let src: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        let dst: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        let enc = TileEncoder.new(w, h, mode)?
+        let dec = TileDecoder.new(w, h)?
+        let wire = std.bytes.Bytes.with_capacity(65_536)
+
+        // Frame 0: keyframe with mixed solid + gradient tiles.
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let p = (y * w.to_u64() + x) * 4
+                if x < 64 && y < 64 {
+                    // Solid tile (hits 4-byte fast path).
+                    src[p] = 18
+                    src[p + 1] = 20
+                    src[p + 2] = 28
+                    src[p + 3] = 255
+                } else {
+                    src[p] = ((x * 3 + y) & 0xff).to_u8()
+                    src[p + 1] = ((x + y * 5) & 0xff).to_u8()
+                    src[p + 2] = ((x ^ y) & 0xff).to_u8()
+                    src[p + 3] = 255
+                }
+            }
+        }
+        let st0 = enc.encode_frame(src.view_of(), true, mut wire)?
+        assert st0.solid_tiles >= 1
+        assert st0.dirty_tiles == st0.total_tiles
+        let applied0 = dec.decode_frame(wire.view_of(), mut dst)?
+        assert applied0 == st0.dirty_tiles
+        assert src.view_of().eq(dst.view_of())
+
+        // Frame 1: identical pixels => 0 dirty tiles!
+        wire.clear()
+        let st1 = enc.encode_frame(src.view_of(), false, mut wire)?
+        assert st1.dirty_tiles == 0
+        assert st1.wire_bytes == 8
+
+        // Frame 2: mutate single pixel inside tile (2, 1) => exactly 1 dirty tile!
+        let mut_p = (70 * w.to_u64() + 140) * 4
+        src[mut_p] = 250
+        src[mut_p + 1] = 10
+        src[mut_p + 2] = 40
+        wire.clear()
+        let st2 = enc.encode_frame(src.view_of(), false, mut wire)?
+        assert st2.dirty_tiles == 1
+        let applied2 = dec.decode_frame(wire.view_of(), mut dst)?
+        assert applied2 == 1
+        assert src.view_of().eq(dst.view_of())
+    }
+}
+
+test "adaptive qos scales down under high latency and recovers cleanly" {
+    let q = QosController.new(60, .Zstd)
+    assert q.target_fps == 60
+
+    // Sustained 120ms RTT should throttle FPS downward while staying >= min_fps.
+    for _i in 0..10 {
+        let _ = q.on_frame_ack(120_000, 30)
+    }
+    assert q.target_fps < 60
+    assert q.target_fps >= q.min_fps
+
+    // Clean low-latency network should recover FPS smoothly.
+    let low = q.target_fps
+    for _i in 0..20 {
+        let _ = q.on_frame_ack(8_000, 0)
+    }
+    assert q.target_fps > low
+    assert q.target_fps <= q.max_fps
+}
+
+test "property: arbitrary tile mutations decode bit-exact" {
+    verify.property(verify.TrialOptions { seed: 777, trials: 40, name: "codec_bit_exact" }) { mut t =>
+        let w: u32 = 128
+        let h: u32 = 64
+        let n = w.to_u64() * h.to_u64() * 4
+        let src: Vec<u8> = Vec.filled<u8>(n, 15)
+        let dst: Vec<u8> = Vec.filled<u8>(n, 0)
+
+        let patches = t.uint_span(1, 12)
+        for _p in 0..patches {
+            let px = t.uint_span(0, w.to_u64() - 1)
+            let py = t.uint_span(0, h.to_u64() - 1)
+            let off = (py * w.to_u64() + px) * 4
+            src[off] = t.draw<u8>()
+            src[off + 1] = t.draw<u8>()
+            src[off + 2] = t.draw<u8>()
+            src[off + 3] = 255
+        }
+
+        let enc_r = try TileEncoder.new(w, h, .DeflateRaw)
+        let dec_r = try TileDecoder.new(w, h)
+        match (move enc_r, move dec_r) {
+            (.Ok(enc), .Ok(dec)) => {
+                let wire = std.bytes.Bytes.with_capacity(65_536)
+                let er = try enc.encode_frame(src.view_of(), true, mut wire)
+                if er is .Err(_) { return false }
+                let dr = try dec.decode_frame(wire.view_of(), mut dst)
+                if dr is .Err(_) { return false }
+                src.view_of().eq(dst.view_of())
+            }
+            _ => false
+        }
+    }
+}

@@ -1,0 +1,567 @@
+namespace blooddesk.codec
+
+/// Default tile edge in pixels (64x64 = 16 KiB raw RGBA per tile).
+pub const TILE_SIZE: u64 = 64
+
+/// Compression modes selectable per stream / target.
+@derive(Copy, Eq, Show)
+pub enum CodecMode {
+    /// Raw uncompressed RGBA tiles (lowest CPU for gigabit LAN).
+    Raw
+    /// Fast raw Deflate level 1 — natively decoded in browsers via `DecompressionStream('deflate-raw')`.
+    DeflateRaw
+    /// Native Zstandard with reusable scratch buffers — fastest ratio/speed for native BloodDesk peers.
+    Zstd
+}
+
+/// Per-tile wire encoding tag.
+@derive(Copy, Eq, Show)
+pub enum TileEncoding {
+    /// 4-byte uniform RGBA tile (4,096x compression for solid UI backgrounds).
+    Solid
+    /// Uncompressed RGBA tile pixels.
+    Raw
+    /// Raw DEFLATE compressed tile pixels (browser-native).
+    DeflateRaw
+    /// Zstandard compressed tile pixels (native peers).
+    Zstd
+}
+
+/// Errors produced during frame encoding or decoding.
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    InvalidDimensions
+    BufferSizeMismatch { got: u64, want: u64 }
+    Truncated
+    UnknownEncoding { raw: u8 }
+    CorruptTile
+    TileOutOfBounds
+}
+
+/// Statistics returned after encoding a single frame.
+@derive(Copy, Eq, Show)
+pub struct EncodeStats {
+    pub total_tiles: u32
+    pub dirty_tiles: u32
+    pub solid_tiles: u32
+    pub compressed_tiles: u32
+    pub raw_tiles: u32
+    pub wire_bytes: u64
+    pub raw_dirty_bytes: u64
+}
+
+/// Stateful dirty-tile encoder that reuses all internal scratch buffers across frames.
+pub struct TileEncoder {
+    pub width: u32
+    pub height: u32
+    pub cols: u32
+    pub rows: u32
+    pub mode: CodecMode
+    priv prev_hashes: Vec<u64>
+    priv has_prev: bool
+    priv tile_buf: Vec<u8>
+    priv comp_buf: Vec<u8>
+    priv zstd_scratch: std.compress.zstd.CompressScratch
+    priv deflate_scratch: std.compress.deflate.CompressScratch
+}
+
+/// Stateful tile decoder that reconstructs frames into a persistent RGBA framebuffer.
+pub struct TileDecoder {
+    pub width: u32
+    pub height: u32
+    priv zstd_scratch: std.compress.zstd.DecompressScratch
+    priv deflate_scratch: std.compress.deflate.InflateScratch
+    priv tile_out: Vec<u8>
+}
+
+/// Adaptive congestion / QoS controller inspired by RustDesk's low-latency feedback loop.
+@derive(Copy, Eq, Show)
+pub struct QosController {
+    pub target_fps: u32
+    pub min_fps: u32
+    pub max_fps: u32
+    pub ewma_rtt_us: u64
+    pub consecutive_slow: u32
+    pub consecutive_fast: u32
+    pub frames_since_keyframe: u32
+    pub mode: CodecMode
+}
+
+pub fn TileEncoding.to_u8(e: TileEncoding) -> u8 {
+    match e {
+        .Solid => 0
+        .Raw => 1
+        .DeflateRaw => 2
+        .Zstd => 3
+    }
+}
+
+pub fn TileEncoding.from_u8(raw: u8) -> TileEncoding fails { CodecError } {
+    match raw {
+        0 => .Solid
+        1 => .Raw
+        2 => .DeflateRaw
+        3 => .Zstd
+        _ => fail .UnknownEncoding { raw }
+    }
+}
+
+/// Computes `(cols, rows)` tile grid dimensions for a frame of size `(w, h)`.
+pub fn tile_grid(w: u32, h: u32) -> (u32, u32) {
+    let cols = (w.to_u64() + TILE_SIZE - 1) / TILE_SIZE
+    let rows = (h.to_u64() + TILE_SIZE - 1) / TILE_SIZE
+    (cols.to_u32(), rows.to_u32())
+}
+
+/// Creates a reusable dirty-tile encoder for a given resolution and compression mode.
+pub fn TileEncoder.new(width: u32, height: u32, mode: CodecMode) -> TileEncoder fails { CodecError } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        fail .InvalidDimensions
+    }
+    let (cols, rows) = tile_grid(width, height)
+    let count = cols.to_u64() * rows.to_u64()
+    TileEncoder {
+        width
+        height
+        cols
+        rows
+        mode
+        prev_hashes: Vec.filled<u64>(count, 0)
+        has_prev: false
+        tile_buf: Vec.with_capacity<u8>(TILE_SIZE * TILE_SIZE * 4)
+        comp_buf: Vec.with_capacity<u8>(TILE_SIZE * TILE_SIZE * 4 + 256)
+        zstd_scratch: std.compress.zstd.CompressScratch.new()
+        deflate_scratch: std.compress.deflate.CompressScratch.new()
+    }
+}
+
+/// Forces the next encoded frame to emit a full keyframe.
+pub fn TileEncoder.force_keyframe(mut enc: TileEncoder) {
+    enc.has_prev = false
+}
+
+/// Switches compression mode on the fly (e.g. from adaptive QoS).
+pub fn TileEncoder.set_mode(mut enc: TileEncoder, mode: CodecMode) {
+    enc.mode = mode
+}
+
+/// Fast 64-bit tile fingerprint using FNV-1a over 64-bit packed pixel words.
+@overflow(wrap)
+pub fn hash_tile_rgba(
+    rgba: [u8],
+    stride_bytes: u64,
+    x0: u64,
+    y0: u64,
+    tw: u64,
+    th: u64,
+) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    let row_bytes = tw * 4
+    for dy in 0..th {
+        let base = (y0 + dy) * stride_bytes + x0 * 4
+        let i: u64 = 0
+        while i + 8 <= row_bytes {
+            let p = base + i
+            let w: u64 = rgba[p].to_u64()
+                | (rgba[p + 1].to_u64() << 8)
+                | (rgba[p + 2].to_u64() << 16)
+                | (rgba[p + 3].to_u64() << 24)
+                | (rgba[p + 4].to_u64() << 32)
+                | (rgba[p + 5].to_u64() << 40)
+                | (rgba[p + 6].to_u64() << 48)
+                | (rgba[p + 7].to_u64() << 56)
+            h = (h ^ w) * prime
+            i += 8
+        }
+        while i < row_bytes {
+            h = (h ^ rgba[base + i].to_u64()) * prime
+            i += 1
+        }
+    }
+    h
+}
+
+/// Checks whether every pixel in a tile equals its top-left RGBA pixel.
+pub fn is_solid_tile(
+    rgba: [u8],
+    stride_bytes: u64,
+    x0: u64,
+    y0: u64,
+    tw: u64,
+    th: u64,
+) -> bool {
+    let p0 = y0 * stride_bytes + x0 * 4
+    let r0 = rgba[p0]
+    let g0 = rgba[p0 + 1]
+    let b0 = rgba[p0 + 2]
+    let a0 = rgba[p0 + 3]
+    for dy in 0..th {
+        let base = (y0 + dy) * stride_bytes + x0 * 4
+        for dx in 0..tw {
+            let p = base + dx * 4
+            if rgba[p] != r0 || rgba[p + 1] != g0 || rgba[p + 2] != b0 || rgba[p + 3] != a0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn pack_tile_rgba(
+    rgba: [u8],
+    stride_bytes: u64,
+    x0: u64,
+    y0: u64,
+    tw: u64,
+    th: u64,
+    mut dst: Vec<u8>,
+) {
+    dst.clear()
+    let row_bytes = tw * 4
+    for dy in 0..th {
+        let base = (y0 + dy) * stride_bytes + x0 * 4
+        let slice = rgba[base..(base + row_bytes)]
+        dst.push_bytes(slice)
+    }
+}
+
+/// Encodes an RGBA frame as a keyframe or dirty-tile delta into `out`.
+///
+/// Wire layout of encoded frame payload:
+///   [width: u16][height: u16][frame_flags: u8][tile_size: u8][dirty_count: u16]
+///   repeated `dirty_count` times:
+///     [tx: u16][ty: u16][tw: u16][th: u16][encoding: u8][reserved: u8][data_len: u32][data...]
+pub fn TileEncoder.encode_frame(
+    mut enc: TileEncoder,
+    rgba: [u8],
+    force_keyframe: bool,
+    mut out: std.bytes.Bytes,
+) -> EncodeStats fails { CodecError } {
+    let w = enc.width.to_u64()
+    let h = enc.height.to_u64()
+    let need = w * h * 4
+    if rgba.len != need {
+        fail .BufferSizeMismatch { got: rgba.len, want: need }
+    }
+
+    let is_key = force_keyframe || !enc.has_prev
+    let stride = w * 4
+    let start_len = out.len()
+
+    // Reserve 8-byte frame header; dirty_count patched at end.
+    out.push_u16_le(enc.width.to_u16())
+    out.push_u16_le(enc.height.to_u16())
+    out.push_byte(if is_key { 1 } else { 0 })
+    out.push_byte(TILE_SIZE.to_u8())
+    let count_pos = out.len()
+    out.push_u16_le(0)
+
+    let dirty_tiles: u32 = 0
+    let solid_tiles: u32 = 0
+    let compressed_tiles: u32 = 0
+    let raw_tiles: u32 = 0
+    let raw_dirty_bytes: u64 = 0
+
+    let cols = enc.cols.to_u64()
+    let rows = enc.rows.to_u64()
+
+    for ty in 0..rows {
+        let y0 = ty * TILE_SIZE
+        let th = if y0 + TILE_SIZE <= h { TILE_SIZE } else { h - y0 }
+        for tx in 0..cols {
+            let x0 = tx * TILE_SIZE
+            let tw = if x0 + TILE_SIZE <= w { TILE_SIZE } else { w - x0 }
+            let idx = ty * cols + tx
+            let hval = hash_tile_rgba(rgba, stride, x0, y0, tw, th)
+            if !is_key && enc.prev_hashes[idx] == hval {
+                continue
+            }
+            enc.prev_hashes[idx] = hval
+            dirty_tiles += 1
+            let tile_raw_bytes = tw * th * 4
+            raw_dirty_bytes += tile_raw_bytes
+
+            out.push_u16_le(tx.to_u16())
+            out.push_u16_le(ty.to_u16())
+            out.push_u16_le(tw.to_u16())
+            out.push_u16_le(th.to_u16())
+
+            if is_solid_tile(rgba, stride, x0, y0, tw, th) {
+                let p0 = y0 * stride + x0 * 4
+                out.push_byte(TileEncoding.Solid.to_u8())
+                out.push_byte(0)
+                out.push_u32_le(4)
+                out.push_byte(rgba[p0])
+                out.push_byte(rgba[p0 + 1])
+                out.push_byte(rgba[p0 + 2])
+                out.push_byte(rgba[p0 + 3])
+                solid_tiles += 1
+                continue
+            }
+
+            pack_tile_rgba(rgba, stride, x0, y0, tw, th, mut enc.tile_buf)
+            match enc.mode {
+                .Raw => {
+                    out.push_byte(TileEncoding.Raw.to_u8())
+                    out.push_byte(0)
+                    out.push_u32_le(tile_raw_bytes.to_u32())
+                    out.push_bytes(enc.tile_buf.view_of())
+                    raw_tiles += 1
+                }
+                .DeflateRaw => {
+                    enc.comp_buf.clear()
+                    let written = std.compress.deflate.deflate_level_with_scratch_into(
+                        enc.tile_buf.view_of(),
+                        1,
+                        mut enc.deflate_scratch,
+                        mut enc.comp_buf,
+                    )
+                    if written < tile_raw_bytes {
+                        out.push_byte(TileEncoding.DeflateRaw.to_u8())
+                        out.push_byte(0)
+                        out.push_u32_le(written.to_u32())
+                        out.push_bytes(enc.comp_buf.view_of())
+                        compressed_tiles += 1
+                    } else {
+                        out.push_byte(TileEncoding.Raw.to_u8())
+                        out.push_byte(0)
+                        out.push_u32_le(tile_raw_bytes.to_u32())
+                        out.push_bytes(enc.tile_buf.view_of())
+                        raw_tiles += 1
+                    }
+                }
+                .Zstd => {
+                    enc.comp_buf.clear()
+                    let written = std.compress.zstd.compress_with_scratch_into(
+                        enc.tile_buf.view_of(),
+                        mut enc.zstd_scratch,
+                        mut enc.comp_buf,
+                    )
+                    if written < tile_raw_bytes {
+                        out.push_byte(TileEncoding.Zstd.to_u8())
+                        out.push_byte(0)
+                        out.push_u32_le(written.to_u32())
+                        out.push_bytes(enc.comp_buf.view_of())
+                        compressed_tiles += 1
+                    } else {
+                        out.push_byte(TileEncoding.Raw.to_u8())
+                        out.push_byte(0)
+                        out.push_u32_le(tile_raw_bytes.to_u32())
+                        out.push_bytes(enc.tile_buf.view_of())
+                        raw_tiles += 1
+                    }
+                }
+            }
+        }
+    }
+
+    out.put_u16_le(count_pos, dirty_tiles.to_u16())
+    enc.has_prev = true
+
+    EncodeStats {
+        total_tiles: (cols * rows).to_u32()
+        dirty_tiles
+        solid_tiles
+        compressed_tiles
+        raw_tiles
+        wire_bytes: out.len() - start_len
+        raw_dirty_bytes
+    }
+}
+
+/// Creates a reusable dirty-tile decoder.
+pub fn TileDecoder.new(width: u32, height: u32) -> TileDecoder fails { CodecError } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        fail .InvalidDimensions
+    }
+    TileDecoder {
+        width
+        height
+        zstd_scratch: std.compress.zstd.DecompressScratch.new()
+        deflate_scratch: std.compress.deflate.InflateScratch.new()
+        tile_out: Vec.with_capacity<u8>(TILE_SIZE * TILE_SIZE * 4)
+    }
+}
+
+priv fn read_u16(src: [u8], at: u64) -> u16 fails { CodecError } {
+    if at + 2 > src.len { fail .Truncated }
+    src[at].to_u16() | (src[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32(src: [u8], at: u64) -> u32 fails { CodecError } {
+    if at + 4 > src.len { fail .Truncated }
+    src[at].to_u32()
+        | (src[at + 1].to_u32() << 8)
+        | (src[at + 2].to_u32() << 16)
+        | (src[at + 3].to_u32() << 24)
+}
+
+/// Decodes a keyframe or tile-delta payload directly into `fb` (RGBA8888), returning applied tile count.
+pub fn TileDecoder.decode_frame(
+    mut dec: TileDecoder,
+    packet: [u8],
+    mut fb: Vec<u8>,
+) -> u32 fails { CodecError } {
+    if packet.len < 8 { fail .Truncated }
+    let w = read_u16(packet, 0)?.to_u64()
+    let h = read_u16(packet, 2)?.to_u64()
+    let tile_sz = packet[5].to_u64()
+    let dirty_count = read_u16(packet, 6)?.to_u64()
+
+    if w != dec.width.to_u64() || h != dec.height.to_u64() || tile_sz == 0 {
+        fail .InvalidDimensions
+    }
+    let need = w * h * 4
+    if fb.len() != need {
+        fail .BufferSizeMismatch { got: fb.len(), want: need }
+    }
+
+    let stride = w * 4
+    let pos: u64 = 8
+    for _t in 0..dirty_count {
+        if pos + 14 > packet.len { fail .Truncated }
+        let tx = read_u16(packet, pos)?.to_u64()
+        let ty = read_u16(packet, pos + 2)?.to_u64()
+        let tw = read_u16(packet, pos + 4)?.to_u64()
+        let th = read_u16(packet, pos + 6)?.to_u64()
+        let enc_kind = TileEncoding.from_u8(packet[pos + 8])?
+        let data_len = read_u32(packet, pos + 10)?.to_u64()
+        pos += 14
+
+        if pos + data_len > packet.len { fail .Truncated }
+        let x0 = tx * tile_sz
+        let y0 = ty * tile_sz
+        if x0 + tw > w || y0 + th > h || tw == 0 || th == 0 {
+            fail .TileOutOfBounds
+        }
+
+        let tile_data = packet[pos..(pos + data_len)]
+        pos += data_len
+        let expected_bytes = tw * th * 4
+
+        match enc_kind {
+            .Solid => {
+                if tile_data.len != 4 { fail .CorruptTile }
+                let r = tile_data[0]
+                let g = tile_data[1]
+                let b = tile_data[2]
+                let a = tile_data[3]
+                for dy in 0..th {
+                    let base = (y0 + dy) * stride + x0 * 4
+                    for dx in 0..tw {
+                        let p = base + dx * 4
+                        fb[p] = r
+                        fb[p + 1] = g
+                        fb[p + 2] = b
+                        fb[p + 3] = a
+                    }
+                }
+            }
+            .Raw => {
+                if tile_data.len != expected_bytes { fail .CorruptTile }
+                blit_tile(tile_data, tw, th, stride, x0, y0, mut fb)
+            }
+            .DeflateRaw => {
+                dec.tile_out.clear()
+                let opts = std.compress.deflate.Options { max_out: expected_bytes, max_blocks: 64, size_hint: expected_bytes }
+                let n = std.compress.deflate.inflate_with_scratch_into(
+                    tile_data,
+                    opts,
+                    mut dec.deflate_scratch,
+                    mut dec.tile_out,
+                ) catch { _ => fail .CorruptTile }
+                if n != expected_bytes { fail .CorruptTile }
+                blit_tile(dec.tile_out.view_of(), tw, th, stride, x0, y0, mut fb)
+            }
+            .Zstd => {
+                dec.tile_out.clear()
+                let n = std.compress.zstd.decompress_with_scratch_into(
+                    tile_data,
+                    expected_bytes,
+                    mut dec.zstd_scratch,
+                    mut dec.tile_out,
+                ) catch { _ => fail .CorruptTile }
+                if n != expected_bytes { fail .CorruptTile }
+                blit_tile(dec.tile_out.view_of(), tw, th, stride, x0, y0, mut fb)
+            }
+        }
+    }
+
+    dirty_count.to_u32()
+}
+
+priv fn blit_tile(
+    src: [u8],
+    tw: u64,
+    th: u64,
+    stride: u64,
+    x0: u64,
+    y0: u64,
+    mut fb: Vec<u8>,
+) {
+    let row_bytes = tw * 4
+    for dy in 0..th {
+        let src_off = dy * row_bytes
+        let dst_off = (y0 + dy) * stride + x0 * 4
+        for i in 0..row_bytes {
+            fb[dst_off + i] = src[src_off + i]
+        }
+    }
+}
+
+/// Initializes a low-latency adaptive QoS congestion controller.
+pub fn QosController.new(initial_fps: u32, mode: CodecMode) -> QosController {
+    let clamped = if initial_fps < 15 { 15 } else if initial_fps > 120 { 120 } else { initial_fps }
+    QosController {
+        target_fps: clamped
+        min_fps: 15
+        max_fps: 120
+        ewma_rtt_us: 10_000
+        consecutive_slow: 0
+        consecutive_fast: 0
+        frames_since_keyframe: 0
+        mode
+    }
+}
+
+/// Updates adaptive FPS and periodic keyframe cadence given measured RTT (microseconds) and wire bytes.
+pub fn QosController.on_frame_ack(mut q: QosController, rtt_us: u64, loss_permille: u32) -> bool {
+    // 7/8 EWMA smoothing to filter jitter spikes without losing responsiveness.
+    q.ewma_rtt_us = (q.ewma_rtt_us * 7 + rtt_us) / 8
+    q.frames_since_keyframe += 1
+
+    if q.ewma_rtt_us > 80_000 || loss_permille > 20 {
+        q.consecutive_slow += 1
+        q.consecutive_fast = 0
+        if q.consecutive_slow >= 2 && q.target_fps > q.min_fps {
+            let drop = if q.target_fps > 30 { 10 } else { 5 }
+            q.target_fps = if q.target_fps > q.min_fps + drop { q.target_fps - drop } else { q.min_fps }
+            q.consecutive_slow = 0
+        }
+    } else if q.ewma_rtt_us < 25_000 && loss_permille == 0 {
+        q.consecutive_fast += 1
+        q.consecutive_slow = 0
+        if q.consecutive_fast >= 5 && q.target_fps < q.max_fps {
+            let next = q.target_fps + 5
+            q.target_fps = if next > q.max_fps { q.max_fps } else { next }
+            q.consecutive_fast = 0
+        }
+    } else {
+        q.consecutive_slow = 0
+        q.consecutive_fast = 0
+    }
+
+    if q.frames_since_keyframe >= 300 || loss_permille > 50 {
+        q.frames_since_keyframe = 0
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns frame interval in nanoseconds for the current target FPS.
+pub fn QosController.frame_interval_ns(q: QosController) -> u64 {
+    let fps = if q.target_fps == 0 { 30 } else { q.target_fps }
+    1_000_000_000 / fps.to_u64()
+}

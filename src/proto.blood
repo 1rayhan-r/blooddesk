@@ -1,0 +1,420 @@
+namespace blooddesk.proto
+
+/// Magic prefix for every BloodDesk BDK1 wire frame: "BDK1".
+pub const MAGIC_0: u8 = 'B'
+pub const MAGIC_1: u8 = 'D'
+pub const MAGIC_2: u8 = 'K'
+pub const MAGIC_3: u8 = '1'
+
+/// Fixed 16-byte BDK1 wire header size.
+pub const HEADER_LEN: u64 = 16
+
+/// Hard cap on a single wire frame payload (16 MiB) to prevent memory exhaustion.
+pub const MAX_PAYLOAD_LEN: u64 = 16_777_216
+
+/// Packet flag bits.
+pub const FLAG_ENCRYPTED: u8 = 0x01
+pub const FLAG_COMPRESSED: u8 = 0x02
+pub const FLAG_KEYFRAME: u8 = 0x04
+
+/// Protocol message types covering session, video, input, clipboard, files, and rendezvous/relay.
+@derive(Copy, Eq, Hash, Show)
+pub enum PacketKind {
+    Hello
+    HelloAck
+    AuthChallenge
+    AuthProof
+    AuthOk
+    AuthReject
+    KeyFrame
+    TileDelta
+    MouseMove
+    MouseButton
+    MouseWheel
+    KeyEvent
+    Clipboard
+    FileOffer
+    FileChunk
+    FileAck
+    Ping
+    Pong
+    RendezvousRegister
+    RendezvousLookup
+    RendezvousFound
+    RendezvousNotFound
+    RendezvousPunch
+    RelayBind
+    RelayReady
+    RelayData
+}
+
+/// Errors produced when parsing or validating a BDK1 wire packet.
+@derive(Copy, Eq, Show)
+pub enum ProtoError {
+    Truncated
+    BadMagic
+    UnknownKind { raw: u8 }
+    PayloadTooLarge { len: u64 }
+    MalformedPayload
+}
+
+/// Fixed 16-byte wire frame header.
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub kind: PacketKind
+    pub flags: u8
+    pub reserved: u16 = 0
+    pub seq: u32
+    pub payload_len: u32
+}
+
+/// Remote mouse move input event (normalized or pixel coordinates).
+@derive(Copy, Eq, Show)
+pub struct MouseMoveEvent {
+    pub x: u16
+    pub y: u16
+    pub screen_w: u16
+    pub screen_h: u16
+}
+
+/// Remote mouse button event (0 = left, 1 = right, 2 = middle).
+@derive(Copy, Eq, Show)
+pub struct MouseButtonEvent {
+    pub button: u8
+    pub down: bool
+}
+
+/// Remote mouse scroll wheel delta.
+@derive(Copy, Eq, Show)
+pub struct MouseWheelEvent {
+    pub delta_x: i16
+    pub delta_y: i16
+}
+
+/// Remote keyboard virtual-key press/release event.
+@derive(Copy, Eq, Show)
+pub struct KeyInputEvent {
+    pub vk: u16
+    pub scan: u16
+    pub down: bool
+    pub modifiers: u8
+}
+
+/// Rendezvous peer registration payload (`hbbs`-compatible role).
+@derive(Eq, Show)
+pub struct PeerRegistration {
+    pub device_id: u32
+    pub port: u16
+    pub host: str
+    pub pubkey_hex: str
+}
+
+/// File transfer offer metadata.
+@derive(Eq, Show)
+pub struct FileOfferInfo {
+    pub transfer_id: u32
+    pub total_bytes: u64
+    pub chunk_size: u32
+    pub filename: str
+}
+
+pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
+    match k {
+        .Hello => 1
+        .HelloAck => 2
+        .AuthChallenge => 3
+        .AuthProof => 4
+        .AuthOk => 5
+        .AuthReject => 6
+        .KeyFrame => 10
+        .TileDelta => 11
+        .MouseMove => 20
+        .MouseButton => 21
+        .MouseWheel => 22
+        .KeyEvent => 23
+        .Clipboard => 24
+        .FileOffer => 30
+        .FileChunk => 31
+        .FileAck => 32
+        .Ping => 40
+        .Pong => 41
+        .RendezvousRegister => 50
+        .RendezvousLookup => 51
+        .RendezvousFound => 52
+        .RendezvousNotFound => 53
+        .RendezvousPunch => 54
+        .RelayBind => 55
+        .RelayReady => 56
+        .RelayData => 57
+    }
+}
+
+pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
+    match raw {
+        1 => .Hello
+        2 => .HelloAck
+        3 => .AuthChallenge
+        4 => .AuthProof
+        5 => .AuthOk
+        6 => .AuthReject
+        10 => .KeyFrame
+        11 => .TileDelta
+        20 => .MouseMove
+        21 => .MouseButton
+        22 => .MouseWheel
+        23 => .KeyEvent
+        24 => .Clipboard
+        30 => .FileOffer
+        31 => .FileChunk
+        32 => .FileAck
+        40 => .Ping
+        41 => .Pong
+        50 => .RendezvousRegister
+        51 => .RendezvousLookup
+        52 => .RendezvousFound
+        53 => .RendezvousNotFound
+        54 => .RendezvousPunch
+        55 => .RelayBind
+        56 => .RelayReady
+        57 => .RelayData
+        _ => fail .UnknownKind { raw }
+    }
+}
+
+/// Reads a little-endian u16 from a byte slice at offset `at`.
+pub fn read_u16_le(src: [u8], at: u64) -> u16 fails { ProtoError } {
+    if at + 2 > src.len { fail .Truncated }
+    let b0: u16 = src[at].to_u16()
+    let b1: u16 = src[at + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+/// Reads a little-endian u32 from a byte slice at offset `at`.
+pub fn read_u32_le(src: [u8], at: u64) -> u32 fails { ProtoError } {
+    if at + 4 > src.len { fail .Truncated }
+    let b0: u32 = src[at].to_u32()
+    let b1: u32 = src[at + 1].to_u32()
+    let b2: u32 = src[at + 2].to_u32()
+    let b3: u32 = src[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Reads a little-endian u64 from a byte slice at offset `at`.
+pub fn read_u64_le(src: [u8], at: u64) -> u64 fails { ProtoError } {
+    if at + 8 > src.len { fail .Truncated }
+    let lo: u64 = read_u32_le(src, at)?.to_u64()
+    let hi: u64 = read_u32_le(src, at + 4)?.to_u64()
+    lo | (hi << 32)
+}
+
+/// Appends a 16-byte BDK1 header into `out`.
+pub fn encode_header_into(mut out: std.bytes.Bytes, h: FrameHeader) {
+    out.push_byte(MAGIC_0)
+    out.push_byte(MAGIC_1)
+    out.push_byte(MAGIC_2)
+    out.push_byte(MAGIC_3)
+    out.push_byte(h.kind.to_u8())
+    out.push_byte(h.flags)
+    out.push_u16_le(h.reserved)
+    out.push_u32_le(h.seq)
+    out.push_u32_le(h.payload_len)
+}
+
+/// Encodes a complete BDK1 frame (header + payload) into `out` without intermediate copies.
+pub fn encode_frame_into(mut out: std.bytes.Bytes, kind: PacketKind, flags: u8, seq: u32, payload: [u8]) fails { ProtoError } {
+    if payload.len > MAX_PAYLOAD_LEN {
+        fail .PayloadTooLarge { len: payload.len }
+    }
+    let header = FrameHeader {
+        kind
+        flags
+        reserved: 0
+        seq
+        payload_len: payload.len.to_u32()
+    }
+    encode_header_into(mut out, header)
+    if payload.len > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Decodes a 16-byte BDK1 header with zero heap allocations.
+pub fn decode_header(src: [u8]) -> FrameHeader fails { ProtoError } {
+    if src.len < HEADER_LEN { fail .Truncated }
+    if src[0] != MAGIC_0 || src[1] != MAGIC_1 || src[2] != MAGIC_2 || src[3] != MAGIC_3 {
+        fail .BadMagic
+    }
+    let kind = PacketKind.from_u8(src[4])?
+    let flags = src[5]
+    let reserved = read_u16_le(src, 6)?
+    let seq = read_u32_le(src, 8)?
+    let payload_len = read_u32_le(src, 12)?
+    if payload_len.to_u64() > MAX_PAYLOAD_LEN {
+        fail .PayloadTooLarge { len: payload_len.to_u64() }
+    }
+    FrameHeader { kind, flags, reserved, seq, payload_len }
+}
+
+/// Returns `(header, payload_slice)` if a complete frame is present at the start of `src`.
+pub fn decode_frame_view(src: [u8]) -> (FrameHeader, [u8]) from { src } fails { ProtoError } {
+    let hdr = decode_header(src)?
+    let end = HEADER_LEN + hdr.payload_len.to_u64()
+    if src.len < end { fail .Truncated }
+    (hdr, src[HEADER_LEN..end])
+}
+
+/// Encodes a mouse-move payload (8 bytes).
+pub fn encode_mouse_move(mut out: std.bytes.Bytes, ev: MouseMoveEvent) {
+    out.push_u16_le(ev.x)
+    out.push_u16_le(ev.y)
+    out.push_u16_le(ev.screen_w)
+    out.push_u16_le(ev.screen_h)
+}
+
+/// Decodes a mouse-move payload.
+pub fn decode_mouse_move(src: [u8]) -> MouseMoveEvent fails { ProtoError } {
+    if src.len < 8 { fail .Truncated }
+    MouseMoveEvent {
+        x: read_u16_le(src, 0)?
+        y: read_u16_le(src, 2)?
+        screen_w: read_u16_le(src, 4)?
+        screen_h: read_u16_le(src, 6)?
+    }
+}
+
+/// Encodes a mouse-button payload (2 bytes).
+pub fn encode_mouse_button(mut out: std.bytes.Bytes, ev: MouseButtonEvent) {
+    out.push_byte(ev.button)
+    out.push_byte(if ev.down { 1 } else { 0 })
+}
+
+/// Decodes a mouse-button payload.
+pub fn decode_mouse_button(src: [u8]) -> MouseButtonEvent fails { ProtoError } {
+    if src.len < 2 { fail .Truncated }
+    MouseButtonEvent { button: src[0], down: src[1] != 0 }
+}
+
+/// Encodes a mouse-wheel payload (4 bytes).
+pub fn encode_mouse_wheel(mut out: std.bytes.Bytes, ev: MouseWheelEvent) {
+    out.push_u16_le(ev.delta_x.to_u16())
+    out.push_u16_le(ev.delta_y.to_u16())
+}
+
+/// Decodes a mouse-wheel payload.
+pub fn decode_mouse_wheel(src: [u8]) -> MouseWheelEvent fails { ProtoError } {
+    if src.len < 4 { fail .Truncated }
+    let dx = read_u16_le(src, 0)?
+    let dy = read_u16_le(src, 2)?
+    MouseWheelEvent { delta_x: dx.to_i16(), delta_y: dy.to_i16() }
+}
+
+/// Encodes a keyboard input payload (6 bytes).
+pub fn encode_key_event(mut out: std.bytes.Bytes, ev: KeyInputEvent) {
+    out.push_u16_le(ev.vk)
+    out.push_u16_le(ev.scan)
+    out.push_byte(if ev.down { 1 } else { 0 })
+    out.push_byte(ev.modifiers)
+}
+
+/// Decodes a keyboard input payload.
+pub fn decode_key_event(src: [u8]) -> KeyInputEvent fails { ProtoError } {
+    if src.len < 6 { fail .Truncated }
+    KeyInputEvent {
+        vk: read_u16_le(src, 0)?
+        scan: read_u16_le(src, 2)?
+        down: src[4] != 0
+        modifiers: src[5]
+    }
+}
+
+/// Encodes a PeerRegistration payload.
+pub fn encode_peer_reg(mut out: std.bytes.Bytes, reg: PeerRegistration) {
+    out.push_u32_le(reg.device_id)
+    out.push_u16_le(reg.port)
+    let hb = std.bytes.of_str(reg.host)
+    let pb = std.bytes.of_str(reg.pubkey_hex)
+    out.push_u16_le(hb.len().to_u16())
+    out.push_bytes(hb.view_of())
+    out.push_u16_le(pb.len().to_u16())
+    out.push_bytes(pb.view_of())
+}
+
+/// Decodes a PeerRegistration payload.
+pub fn decode_peer_reg(src: [u8]) -> PeerRegistration fails { ProtoError } {
+    if src.len < 10 { fail .Truncated }
+    let device_id = read_u32_le(src, 0)?
+    let port = read_u16_le(src, 4)?
+    let host_len = read_u16_le(src, 6)?.to_u64()
+    if 8 + host_len + 2 > src.len { fail .Truncated }
+    let host = std.text.from_utf8_slice(src[8..(8 + host_len)]) catch { _ => fail .MalformedPayload }
+    let pk_off = 8 + host_len
+    let pk_len = read_u16_le(src, pk_off)?.to_u64()
+    if pk_off + 2 + pk_len > src.len { fail .Truncated }
+    let pubkey_hex = std.text.from_utf8_slice(src[(pk_off + 2)..(pk_off + 2 + pk_len)]) catch { _ => fail .MalformedPayload }
+    PeerRegistration { device_id, port, host, pubkey_hex }
+}
+
+/// Encodes a FileOfferInfo payload.
+pub fn encode_file_offer(mut out: std.bytes.Bytes, info: FileOfferInfo) {
+    out.push_u32_le(info.transfer_id)
+    out.push_u64_le(info.total_bytes)
+    out.push_u32_le(info.chunk_size)
+    let nb = std.bytes.of_str(info.filename)
+    out.push_u16_le(nb.len().to_u16())
+    out.push_bytes(nb.view_of())
+}
+
+/// Decodes a FileOfferInfo payload.
+pub fn decode_file_offer(src: [u8]) -> FileOfferInfo fails { ProtoError } {
+    if src.len < 18 { fail .Truncated }
+    let transfer_id = read_u32_le(src, 0)?
+    let total_bytes = read_u64_le(src, 4)?
+    let chunk_size = read_u32_le(src, 12)?
+    let name_len = read_u16_le(src, 16)?.to_u64()
+    if 18 + name_len > src.len { fail .Truncated }
+    let filename = std.text.from_utf8_slice(src[18..(18 + name_len)]) catch { _ => fail .MalformedPayload }
+    FileOfferInfo { transfer_id, total_bytes, chunk_size, filename }
+}
+
+/// Formats a 9-digit AnyDesk/RustDesk-style Device ID (e.g. `482 917 304`).
+pub fn format_device_id(id: u32) -> str {
+    let clamped: u64 = (id.to_u64() % 900_000_000) + 100_000_000
+    let a = clamped / 1_000_000
+    let b = (clamped / 1_000) % 1_000
+    let c = clamped % 1_000
+    let mut_s: str = ""
+    push_3digits(mut mut_s, a)
+    mut_s.push(" ")
+    push_3digits(mut mut_s, b)
+    mut_s.push(" ")
+    push_3digits(mut mut_s, c)
+    mut_s
+}
+
+priv fn push_3digits(mut out: str, n: u64) {
+    let d0: u8 = '0' + ((n / 100) % 10).to_u8()
+    let d1: u8 = '0' + ((n / 10) % 10).to_u8()
+    let d2: u8 = '0' + (n % 10).to_u8()
+    let b = std.bytes.Bytes.with_capacity(3)
+    b.push_byte(d0)
+    b.push_byte(d1)
+    b.push_byte(d2)
+    let piece = b.to_str() ?? "000"
+    out.push(piece)
+}
+
+/// Parses a formatted or raw 9-digit Device ID (spaces and dashes ignored).
+pub fn parse_device_id(raw: str) -> u32 fails { ProtoError } {
+    let acc: u64 = 0
+    let digits: u64 = 0
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if ch == ' ' || ch == '-' { continue }
+        if ch < '0' || ch > '9' { fail .MalformedPayload }
+        if digits >= 9 { fail .MalformedPayload }
+        acc = acc * 10 + (ch - '0').to_u64()
+        digits += 1
+    }
+    if digits != 9 { fail .MalformedPayload }
+    acc.to_u32()
+}

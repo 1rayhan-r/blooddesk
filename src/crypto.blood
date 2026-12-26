@@ -1,0 +1,205 @@
+namespace blooddesk.crypto
+
+/// AEAD overhead for ChaCha20-Poly1305 (16-byte Poly1305 authentication tag).
+pub const TAG_LEN: u64 = 16
+
+/// Errors raised by BloodDesk's session cryptography layer.
+@derive(Copy, Eq, Show)
+pub enum CryptoError {
+    AuthFailed
+    ReplayDetected { got_seq: u64, min_seq: u64 }
+    KeyDerivationFailed
+    PacketTooLarge
+    InvalidSignature
+}
+
+/// Ed25519 peer identity (32-byte secret seed + derived 32-byte public key).
+@derive(Copy)
+pub struct PeerIdentity {
+    priv seed: [u8; 32]
+    pub pubkey: [u8; 32]
+}
+
+/// Directional session keypair derived via HKDF-SHA256.
+pub struct SessionKeys {
+    pub c2h_key: [u8; 32]
+    pub h2c_key: [u8; 32]
+    pub session_id: [u8; 16]
+}
+
+/// Stateful ChaCha20-Poly1305 AEAD transport channel with strict monotonic anti-replay protection.
+pub struct AeadChannel {
+    priv tx_key: [u8; 32]
+    priv rx_key: [u8; 32]
+    priv tx_seq: u64
+    priv rx_next_seq: u64
+}
+
+/// Creates a deterministic identity from a 32-byte seed.
+pub fn PeerIdentity.from_seed(seed: [u8; 32]) -> PeerIdentity {
+    let pubkey = std.crypto.ed25519_public(seed)
+    PeerIdentity { seed, pubkey }
+}
+
+/// Signs an arbitrary handshake transcript with this peer's Ed25519 key.
+pub fn PeerIdentity.sign(id: PeerIdentity, transcript: [u8]) -> [u8; 64] {
+    std.crypto.ed25519_sign_bytes(id.seed, transcript)
+}
+
+/// Verifies a peer's Ed25519 signature over a handshake transcript.
+pub fn verify_peer_signature(pubkey: [u8; 32], transcript: [u8], sig: [u8]) -> bool {
+    match std.crypto.ed25519_verify_bytes(pubkey, transcript, sig) {
+        .Valid => true
+        .Invalid => false
+    }
+}
+
+/// Formats a 32-byte public key as lowercase hexadecimal.
+pub fn pubkey_to_hex(key: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = key[i]
+        out.push_byte(hex_nibble((b >> 4) & 0x0f))
+        out.push_byte(hex_nibble(b & 0x0f))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// Derives directional ChaCha20-Poly1305 session keys using HKDF-SHA256.
+pub fn derive_session_keys(
+    shared_secret: [u8],
+    pin: str,
+    host_nonce: [u8],
+    client_nonce: [u8],
+) -> SessionKeys fails { CryptoError } {
+    let salt = std.bytes.Bytes.with_capacity(host_nonce.len + client_nonce.len + pin.len() + 8)
+    salt.push_str("BDK1-SALT")
+    salt.push_bytes(host_nonce)
+    salt.push_bytes(client_nonce)
+    salt.push_str(pin)
+
+    let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), shared_secret)
+
+    let c2h_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("blooddesk-c2h-v1").view_of(), 32) catch {
+        _ => fail .KeyDerivationFailed
+    }
+    let h2c_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("blooddesk-h2c-v1").view_of(), 32) catch {
+        _ => fail .KeyDerivationFailed
+    }
+    let sid_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("blooddesk-sid-v1").view_of(), 16) catch {
+        _ => fail .KeyDerivationFailed
+    }
+
+    SessionKeys {
+        c2h_key: copy_32(c2h_vec.view_of())
+        h2c_key: copy_32(h2c_vec.view_of())
+        session_id: copy_16(sid_vec.view_of())
+    }
+}
+
+priv fn copy_32(src: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = src[i]
+    }
+    out
+}
+
+priv fn copy_16(src: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = src[i]
+    }
+    out
+}
+
+/// Builds a 12-byte ChaCha20-Poly1305 nonce from a direction tag and 64-bit monotonic sequence.
+pub fn make_nonce(direction: u8, seq: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    nonce[0] = 'B'
+    nonce[1] = 'D'
+    nonce[2] = '1'
+    nonce[3] = direction
+    nonce[4] = (seq & 0xff).to_u8()
+    nonce[5] = ((seq >> 8) & 0xff).to_u8()
+    nonce[6] = ((seq >> 16) & 0xff).to_u8()
+    nonce[7] = ((seq >> 24) & 0xff).to_u8()
+    nonce[8] = ((seq >> 32) & 0xff).to_u8()
+    nonce[9] = ((seq >> 40) & 0xff).to_u8()
+    nonce[10] = ((seq >> 48) & 0xff).to_u8()
+    nonce[11] = ((seq >> 56) & 0xff).to_u8()
+    nonce
+}
+
+/// Opens a new AEAD channel for the host side (`tx = h2c`, `rx = c2h`).
+pub fn AeadChannel.for_host(keys: SessionKeys) -> AeadChannel {
+    AeadChannel {
+        tx_key: keys.h2c_key
+        rx_key: keys.c2h_key
+        tx_seq: 1
+        rx_next_seq: 1
+    }
+}
+
+/// Opens a new AEAD channel for the client side (`tx = c2h`, `rx = h2c`).
+pub fn AeadChannel.for_client(keys: SessionKeys) -> AeadChannel {
+    AeadChannel {
+        tx_key: keys.c2h_key
+        rx_key: keys.h2c_key
+        tx_seq: 1
+        rx_next_seq: 1
+    }
+}
+
+pub fn AeadChannel.next_tx_seq(ch: AeadChannel) -> u64 { ch.tx_seq }
+pub fn AeadChannel.min_rx_seq(ch: AeadChannel) -> u64 { ch.rx_next_seq }
+
+/// Seals a plaintext payload with ChaCha20-Poly1305, binding `aad` and returning the assigned sequence number.
+pub fn AeadChannel.seal(
+    mut ch: AeadChannel,
+    direction: u8,
+    aad: [u8],
+    plaintext: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { CryptoError } {
+    let seq = ch.tx_seq
+    let nonce = make_nonce(direction, seq)
+    std.crypto.chacha20_poly1305_seal(ch.tx_key, nonce, aad, plaintext, mut out) catch {
+        _ => fail .PacketTooLarge
+    }
+    ch.tx_seq += 1
+    seq
+}
+
+/// Opens and authenticates a ChaCha20-Poly1305 ciphertext, rejecting replayed or out-of-order sequences.
+pub fn AeadChannel.open(
+    mut ch: AeadChannel,
+    direction: u8,
+    seq: u64,
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { CryptoError } {
+    if seq < ch.rx_next_seq {
+        fail .ReplayDetected { got_seq: seq, min_seq: ch.rx_next_seq }
+    }
+    let nonce = make_nonce(direction, seq)
+    std.crypto.chacha20_poly1305_open(ch.rx_key, nonce, aad, sealed, mut out) catch {
+        _ => fail .AuthFailed
+    }
+    ch.rx_next_seq = seq + 1
+}
+
+/// Computes a deterministic 9-digit Device ID from an Ed25519 public key.
+pub fn device_id_from_pubkey(pubkey: [u8; 32]) -> u32 {
+    let digest = std.crypto.sha256(pubkey)
+    let raw: u64 = digest[0].to_u64()
+        | (digest[1].to_u64() << 8)
+        | (digest[2].to_u64() << 16)
+        | (digest[3].to_u64() << 24)
+    ((raw % 900_000_000) + 100_000_000).to_u32()
+}

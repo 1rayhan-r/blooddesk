@@ -1,0 +1,15 @@
+# Blood build artifacts & local caches
+.blood/
+blooddesk
+blooddesk.exe
+*.exe
+*.pdb
+*.obj
+*.o
+*.lib
+*.exp
+*.wasm
+dist/
+target/
+.DS_Store
+Thumbs.db

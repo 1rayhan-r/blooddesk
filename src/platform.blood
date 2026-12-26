@@ -1,0 +1,177 @@
+namespace blooddesk.platform
+
+/// Captured screen dimensions in physical pixels.
+@derive(Copy, Eq, Show)
+pub struct ScreenSize {
+    pub width: u32
+    pub height: u32
+}
+
+/// Errors from platform screen capture or input injection.
+@derive(Copy, Eq, Show)
+pub enum PlatformError {
+    CaptureFailed { code: i32 }
+    UnsupportedPlatform
+}
+
+/// Native OS bridge implemented in `native/platform_win32.c` (Windows) and `native/platform_posix.c` (POSIX).
+extern service NativeHost {
+    fn screen_size(@ptr mut out_w: [u32], @ptr mut out_h: [u32]) -> i32 = "bd_win_screen_size"
+    fn capture_rgba(
+        @ptr mut dst: [u8],
+        dst_cap: u64,
+        @ptr mut out_w: [u32],
+        @ptr mut out_h: [u32],
+    ) -> i32 = "bd_win_capture_rgba"
+    fn mouse_move(x: u16, y: u16, w: u16, h: u16) -> i32 = "bd_win_mouse_move"
+    fn mouse_button(button: u8, down: u8) -> i32 = "bd_win_mouse_button"
+    fn mouse_wheel(delta_y: i16) -> i32 = "bd_win_mouse_wheel"
+    fn key_event(vk: u16, down: u8) -> i32 = "bd_win_key_event"
+    fn clipboard_get(@ptr mut dst: [u8], dst_cap: u64) -> i32 = "bd_win_clipboard_get"
+    fn clipboard_set(@ptr src: [u8], len: u64) -> i32 = "bd_win_clipboard_set"
+}
+
+/// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
+/// Decouples BloodDesk completely from OS APIs so tests and benchmarks run deterministically anywhere.
+pub service DeskPlatform {
+    fn screen_size() -> ScreenSize fails { PlatformError }
+    fn capture_rgba(mut dst: Vec<u8>) -> ScreenSize fails { PlatformError }
+    fn mouse_move(x: u16, y: u16, w: u16, h: u16)
+    fn mouse_button(button: u8, down: bool)
+    fn mouse_wheel(delta_y: i16)
+    fn key_event(vk: u16, down: bool)
+    fn clipboard_get() -> str
+    fn clipboard_set(text: str)
+}
+
+/// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
+pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
+    fn screen_size() -> ScreenSize fails { PlatformError } {
+        let w: [u32; 1] = [0]
+        let h: [u32; 1] = [0]
+        let rc = NativeHost.screen_size(mut w, mut h)
+        if rc != 0 { fail .CaptureFailed { code: rc } }
+        ScreenSize { width: w[0], height: h[0] }
+    }
+
+    fn capture_rgba(mut dst: Vec<u8>) -> ScreenSize fails { PlatformError } {
+        let w: [u32; 1] = [0]
+        let h: [u32; 1] = [0]
+        let sz_rc = NativeHost.screen_size(mut w, mut h)
+        if sz_rc != 0 { fail .CaptureFailed { code: sz_rc } }
+        let need = w[0].to_u64() * h[0].to_u64() * 4
+        if dst.len() != need {
+            dst.clear()
+            dst.resize_u8(need, 0)
+        }
+        let rc = NativeHost.capture_rgba(mut dst.items.slice_mut(0, need), need, mut w, mut h)
+        if rc < 0 { fail .CaptureFailed { code: rc } }
+        ScreenSize { width: w[0], height: h[0] }
+    }
+
+    fn mouse_move(x: u16, y: u16, w: u16, h: u16) {
+        let _ = NativeHost.mouse_move(x, y, w, h)
+    }
+
+    fn mouse_button(button: u8, down: bool) {
+        let _ = NativeHost.mouse_button(button, if down { 1 } else { 0 })
+    }
+
+    fn mouse_wheel(delta_y: i16) {
+        let _ = NativeHost.mouse_wheel(delta_y)
+    }
+
+    fn key_event(vk: u16, down: bool) {
+        let _ = NativeHost.key_event(vk, if down { 1 } else { 0 })
+    }
+
+    fn clipboard_get() -> str {
+        let buf: Vec<u8> = Vec.filled<u8>(65_536, 0)
+        let n = NativeHost.clipboard_get(mut buf.items.slice_mut(0, 65_536), 65_536)
+        if n <= 0 { return "" }
+        std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+    }
+
+    fn clipboard_set(text: str) {
+        let bytes = std.bytes.of_str(text)
+        let _ = NativeHost.clipboard_set(bytes.view_of(), bytes.len())
+    }
+}
+
+/// Generates a realistic synthetic desktop frame (dark IDE/terminal chrome + animated cursor/activity bar)
+/// used for cross-platform benchmarks, deterministic testing, and headless demos.
+pub fn render_synthetic_desktop(
+    width: u32,
+    height: u32,
+    frame_idx: u32,
+    mut dst: Vec<u8>,
+) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let need = w * h * 4
+    if dst.len() != need {
+        dst.clear()
+        dst.resize_u8(need, 0)
+    }
+    let stride = w * 4
+
+    // Static obsidian background + sidebar + top bar on frame 0; incremental region updates thereafter.
+    if frame_idx == 0 {
+        for y in 0..h {
+            let row = y * stride
+            let is_topbar = y < 44
+            for x in 0..w {
+                let p = row + x * 4
+                if is_topbar {
+                    dst[p] = 22
+                    dst[p + 1] = 24
+                    dst[p + 2] = 32
+                    dst[p + 3] = 255
+                } else if x < 240 {
+                    dst[p] = 17
+                    dst[p + 1] = 19
+                    dst[p + 2] = 26
+                    dst[p + 3] = 255
+                } else {
+                    dst[p] = 12
+                    dst[p + 1] = 13
+                    dst[p + 2] = 18
+                    dst[p + 3] = 255
+                }
+            }
+        }
+        // Accent crimson header strip.
+        let bar_h = if h > 48 { 48 } else { h }
+        for y in 44..bar_h {
+            let row = y * stride
+            for x in 0..w {
+                let p = row + x * 4
+                dst[p] = 220
+                dst[p + 1] = 38
+                dst[p + 2] = 68
+                dst[p + 3] = 255
+            }
+        }
+    }
+
+    // Small moving active region (simulating typing/cursor/terminal scroll ~2-3% dirty screen area).
+    if w > 320 && h > 160 {
+        let bx = 260 + ((frame_idx.to_u64() * 29) % (w - 320))
+        let by = 80 + ((frame_idx.to_u64() * 17) % (h - 140))
+        let bw: u64 = 96
+        let bh: u64 = 48
+        let r: u8 = ((frame_idx * 37) & 0xff).to_u8()
+        let g: u8 = 42
+        let b: u8 = 90
+        for dy in 0..bh {
+            let row = (by + dy) * stride
+            for dx in 0..bw {
+                let p = row + (bx + dx) * 4
+                dst[p] = r
+                dst[p + 1] = g
+                dst[p + 2] = b
+                dst[p + 3] = 255
+            }
+        }
+    }
+}

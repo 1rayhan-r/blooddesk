@@ -1,0 +1,236 @@
+namespace blooddesk.session
+
+/// Maximum consecutive failed PIN/signature attempts before automatic lockout.
+pub const MAX_AUTH_ATTEMPTS: u8 = 3
+
+/// Default peer registration TTL on the rendezvous server (60 seconds in nanoseconds).
+pub const PEER_TTL_NS: u64 = 60_000_000_000
+
+/// Formal lifecycle phases of a BloodDesk remote desktop session.
+@derive(Copy, Eq, Hash, Show)
+pub enum Phase {
+    Disconnected
+    Handshaking
+    Authenticating
+    Connected
+    LockedOut
+    Closed
+}
+
+/// Access role granted upon successful authentication.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessRole {
+    None
+    ViewOnly
+    FullControl
+}
+
+/// Errors raised when an invalid or unauthorized transition is attempted.
+@derive(Copy, Eq, Show)
+pub enum SessionError {
+    InvalidTransition
+    Unauthorized
+    LockedOut
+    ReplaySequence
+}
+
+/// Deterministic, formally model-checked session security state machine.
+@derive(Copy, Eq, Hash, Show)
+pub struct SessionState {
+    pub phase: Phase
+    pub role: AccessRole
+    pub failed_attempts: u8
+    pub last_seq: u32
+    pub frames_sent: u32
+    pub inputs_applied: u32
+}
+
+/// Actions driving the session state machine (used both in production and in `pkg/verify` model checking).
+@derive(Copy, Eq, Hash, Show)
+pub enum SessionAction {
+    ClientHello
+    HostChallenge
+    SubmitValidAuth { full_control: bool }
+    SubmitInvalidAuth
+    SendFrame { seq: u32 }
+    InjectInput { seq: u32 }
+    ToggleControl { allow: bool }
+    Close
+}
+
+/// Creates a fresh disconnected session.
+pub fn SessionState.new() -> SessionState {
+    SessionState {
+        phase: .Disconnected
+        role: .None
+        failed_attempts: 0
+        last_seq: 0
+        frames_sent: 0
+        inputs_applied: 0
+    }
+}
+
+/// Returns true iff this session is permitted to receive desktop frames.
+pub fn SessionState.can_receive_frames(s: SessionState) -> bool {
+    s.phase is .Connected && !(s.role is .None)
+}
+
+/// Returns true iff this session is permitted to inject mouse, keyboard, or clipboard input.
+pub fn SessionState.can_inject_input(s: SessionState) -> bool {
+    s.phase is .Connected && s.role is .FullControl
+}
+
+/// Applies one transition to the session state machine, enforcing all security invariants.
+pub fn SessionState.step(s: SessionState, act: SessionAction) -> SessionState fails { SessionError } {
+    match act {
+        .ClientHello => {
+            if !(s.phase is .Disconnected) { fail .InvalidTransition }
+            SessionState { phase: .Handshaking, ..s }
+        }
+        .HostChallenge => {
+            if !(s.phase is .Handshaking) { fail .InvalidTransition }
+            SessionState { phase: .Authenticating, ..s }
+        }
+        .SubmitValidAuth { full_control } => {
+            if s.phase is .LockedOut { fail .LockedOut }
+            if !(s.phase is .Authenticating) { fail .InvalidTransition }
+            let role: AccessRole = if full_control { .FullControl } else { .ViewOnly }
+            SessionState { phase: .Connected, role, failed_attempts: 0, ..s }
+        }
+        .SubmitInvalidAuth => {
+            if s.phase is .LockedOut { fail .LockedOut }
+            if !(s.phase is .Authenticating) { fail .InvalidTransition }
+            let attempts = s.failed_attempts + 1
+            let next_phase: Phase = if attempts >= MAX_AUTH_ATTEMPTS { .LockedOut } else { .Authenticating }
+            SessionState { phase: next_phase, role: .None, failed_attempts: attempts, ..s }
+        }
+        .SendFrame { seq } => {
+            if !s.can_receive_frames() { fail .Unauthorized }
+            if seq <= s.last_seq { fail .ReplaySequence }
+            SessionState { last_seq: seq, frames_sent: s.frames_sent + 1, ..s }
+        }
+        .InjectInput { seq } => {
+            if !s.can_inject_input() { fail .Unauthorized }
+            if seq <= s.last_seq { fail .ReplaySequence }
+            SessionState { last_seq: seq, inputs_applied: s.inputs_applied + 1, ..s }
+        }
+        .ToggleControl { allow } => {
+            if !(s.phase is .Connected) { fail .Unauthorized }
+            let next_role: AccessRole = if allow { .FullControl } else { .ViewOnly }
+            SessionState { role: next_role, ..s }
+        }
+        .Close => {
+            if s.phase is .Closed { fail .InvalidTransition }
+            SessionState { phase: .Closed, role: .None, ..s }
+        }
+    }
+}
+
+/// Active peer record in BloodDesk's unified Rendezvous + Relay server (`hbbs` + `hbbr`).
+@derive(Eq, Show)
+pub struct PeerRecord {
+    pub device_id: u32
+    pub host: str
+    pub port: u16
+    pub pubkey_hex: str
+    pub last_seen_ns: u64
+    pub relay_ready: bool
+}
+
+/// Relay ticket issued when direct NAT traversal fails and traffic falls back to encrypted relay.
+@derive(Copy, Eq, Show)
+pub struct RelayTicket {
+    pub token: u64
+    pub host_id: u32
+    pub client_id: u32
+    pub issued_at_ns: u64
+}
+
+/// Unified Rendezvous & Relay directory (replaces RustDesk's separate `hbbs` + `hbbr` state).
+pub struct RendezvousDirectory {
+    priv peers: Map<u32, PeerRecord>
+    priv tickets: Map<u64, RelayTicket>
+    priv next_token: u64
+}
+
+pub fn RendezvousDirectory.new() -> RendezvousDirectory {
+    RendezvousDirectory {
+        peers: Map.new()
+        tickets: Map.new()
+        next_token: 1000
+    }
+}
+
+/// Registers or refreshes a peer heartbeat.
+pub fn RendezvousDirectory.register(
+    mut dir: RendezvousDirectory,
+    device_id: u32,
+    host: str,
+    port: u16,
+    pubkey_hex: str,
+    now_ns: u64,
+) {
+    let rec = PeerRecord {
+        device_id
+        host: host.clone()
+        port
+        pubkey_hex: pubkey_hex.clone()
+        last_seen_ns: now_ns
+        relay_ready: true
+    }
+    dir.peers.insert(device_id, move rec)
+}
+
+/// Looks up an active, non-expired peer by its 9-digit Device ID.
+pub fn RendezvousDirectory.lookup(dir: RendezvousDirectory, device_id: u32, now_ns: u64) -> Option<PeerRecord> {
+    match dir.peers.get_view(device_id) {
+        .Some(rec) => {
+            if now_ns >= rec.last_seen_ns && (now_ns - rec.last_seen_ns) <= PEER_TTL_NS {
+                .Some(rec.to_owned())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Issues a one-time relay pairing ticket between a connecting client and an online host.
+pub fn RendezvousDirectory.allocate_relay(
+    mut dir: RendezvousDirectory,
+    host_id: u32,
+    client_id: u32,
+    now_ns: u64,
+) -> Option<RelayTicket> {
+    if dir.lookup(host_id, now_ns) is .None {
+        return .None
+    }
+    let token = dir.next_token
+    dir.next_token += 1
+    let ticket = RelayTicket { token, host_id, client_id, issued_at_ns: now_ns }
+    dir.tickets.insert(token, ticket)
+    .Some(ticket)
+}
+
+/// Consumes a relay ticket once both peers have bound to the relay bridge.
+pub fn RendezvousDirectory.claim_relay(mut dir: RendezvousDirectory, token: u64) -> Option<RelayTicket> {
+    dir.tickets.remove(token)
+}
+
+/// Evicts stale peers whose heartbeat exceeded `PEER_TTL_NS`, returning the number removed.
+pub fn RendezvousDirectory.evict_stale(mut dir: RendezvousDirectory, now_ns: u64) -> u64 {
+    let expired: Vec<u32> = []
+    dir.peers.for_each { id, rec =>
+        if now_ns >= rec.last_seen_ns && (now_ns - rec.last_seen_ns) > PEER_TTL_NS {
+            expired.push(id)
+        }
+    }
+    for i in 0..expired.len() {
+        let _ = dir.peers.remove(expired[i])
+    }
+    expired.len()
+}
+
+pub fn RendezvousDirectory.active_count(dir: RendezvousDirectory) -> u64 {
+    dir.peers.len()
+}
