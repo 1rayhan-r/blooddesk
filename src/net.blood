@@ -251,6 +251,7 @@ Waiting for browser viewer or BloodDesk peer (Ctrl+C to stop)...
 
     let html = blooddesk.web.viewer_html(device_id_label, sz.width, sz.height)
     let http_page = blooddesk.web.build_http_response("200 OK", "text/html; charset=utf-8", html)
+    let manifest_page = blooddesk.web.build_http_response("200 OK", "application/manifest+json", blooddesk.web.viewer_manifest())
     let not_found = blooddesk.web.build_http_response("404 Not Found", "text/plain", "Not Found")
 
     let req_buf = std.bytes.Bytes.with_capacity(8192)
@@ -294,6 +295,8 @@ Waiting for browser viewer or BloodDesk peer (Ctrl+C to stop)...
                     let _ = send_bytes_quiet(client, std.bytes.of_str(not_found).view_of())
                 }
             }
+        } else if req_text.starts_with("GET /manifest.webmanifest") {
+            let _ = send_bytes_quiet(client, std.bytes.of_str(manifest_page).view_of())
         } else if req_text.starts_with("GET / ") || req_text.starts_with("GET /index.html") {
             let _ = send_bytes_quiet(client, std.bytes.of_str(http_page).view_of())
         } else {
