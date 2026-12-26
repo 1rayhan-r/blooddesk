@@ -334,12 +334,17 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
 
   function connect() {
     errEl.textContent = '';
+    const pin = new TextEncoder().encode(pinInput.value.trim());
+    if (ws && ws.readyState === 1) {
+      sendPacket(4, pin);
+      return;
+    }
+    if (ws && ws.readyState === 0) return;
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     ws = new WebSocket(proto + location.host + '/ws');
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
-      const pin = new TextEncoder().encode(pinInput.value.trim());
-      sendPacket(4, pin);
+      sendPacket(4, new TextEncoder().encode(pinInput.value.trim()));
     };
     ws.onmessage = async (ev) => {
       if (!(ev.data instanceof ArrayBuffer)) return;
