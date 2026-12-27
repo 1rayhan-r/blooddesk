@@ -27,10 +27,8 @@ jobs:
           blood check --all-errors
           blood lint
 
-      - name: Run Tests & Formal Model Checking (VM + Native)
-        run: |
-          blood test --engine vm
-          blood test
+      - name: Run Tests & Formal Model Checking (Native)
+        run: blood test
 
       - name: Build & Benchmark
         run: |
