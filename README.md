@@ -34,6 +34,10 @@
 
 ## Interface
 
+<p align="center">
+  <img src="assets/blood-showcase.jpg" alt="BloodDesk — Desktop & Android in Darkroom Cinema" width="100%" />
+</p>
+
 <table>
   <tr>
     <td width="50%" align="center">
