@@ -313,7 +313,7 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
     let fb_half: Vec<u8> = Vec.filled<u8>(half_w.to_u64() * half_h.to_u64() * 4, 0)
     let enc = blooddesk.codec.TileEncoder.new(sz.width, sz.height, .DeflateRaw)?
     let enc_half = blooddesk.codec.TileEncoder.new(half_w, half_h, .DeflateRaw)?
-    enc_half.set_quant_mask(0xf8)
+    let jpeg_scratch: Vec<u8> = Vec.filled<u8>(1_048_576, 0)
     let tile_payload = std.bytes.Bytes.with_capacity(512_000)
     let bdk_frame = std.bytes.Bytes.with_capacity(512_000)
     let ws_out = std.bytes.Bytes.with_capacity(512_000)
@@ -346,6 +346,7 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
                             mut fb_half,
                             mut enc,
                             mut enc_half,
+                            mut jpeg_scratch,
                             mut tile_payload,
                             mut bdk_frame,
                             mut ws_out,
@@ -379,6 +380,7 @@ priv fn serve_ws_session(
     mut fb_half: Vec<u8>,
     mut enc: blooddesk.codec.TileEncoder,
     mut enc_half: blooddesk.codec.TileEncoder,
+    mut jpeg_scratch: Vec<u8>,
     mut tile_payload: std.bytes.Bytes,
     mut bdk_frame: std.bytes.Bytes,
     mut ws_out: std.bytes.Bytes,
@@ -405,13 +407,22 @@ priv fn serve_ws_session(
     sess = sess.step(.HostChallenge) ?? sess
     let pin_bytes = std.bytes.of_str(pin)
 
-    // Quality preset: 0 = Lossless native, 1 = Balanced HD (5-bit quant), 2 = Turbo 4G (1/2 res + 5-bit quant)
-    let quality: u8 = if default_wan && full_w >= 1920 { 2 } else { 0 }
-    enc.set_quant_mask(if quality == 1 { 0xf8 } else { 0xff })
+    // Quality preset: 0 = Lossless native DeflateRaw, 1 = HD Full-Res Adaptive JPEG, 2 = Turbo 4G Half-Res Adaptive JPEG
+    let quality: u8 = if default_wan && full_w >= 1280 { 2 } else { 1 }
+    let dyn_jpg_q: u8 = if quality == 2 { 66 } else { 76 }
+    let last_sent_q: u8 = dyn_jpg_q
+    enc.set_quant_mask(0xff)
     enc.force_keyframe()
     enc_half.force_keyframe()
     let qos = blooddesk.codec.QosController.new(target_fps, .DeflateRaw)
     let seq: u32 = 1
+    let sent_video_id: u32 = 0
+    let acked_video_id: u32 = 0
+    let last_video_send_ns: u64 = 0
+    let last_motion_ns: u64 = std.perf.now_ns()
+    let last_rx_ns: u64 = std.perf.now_ns()
+    let ewma_ack_ms: u64 = 40
+    let need_sharpen = false
     let ws_buf: Vec<u8> = []
     let alive = true
 
@@ -432,6 +443,7 @@ priv fn serve_ws_session(
                 draining = false
             } else {
                 ws_buf.push_bytes(rx_chunk.view_of())
+                last_rx_ns = std.perf.now_ns()
                 if got < 4096 { draining = false }
             }
         }
@@ -480,6 +492,26 @@ priv fn serve_ws_session(
                                             let _ = send_ws_bdk_checked(client, .AuthReject, 0, seq, reject_msg.view_of(), mut bdk_frame, mut ws_out)
                                             seq += 1
                                             if sess.phase is .LockedOut { alive = false }
+                                        }
+                                    }
+                                    .FrameAck => {
+                                        if pl.len >= 4 {
+                                            let ack_r = try blooddesk.proto.read_u32_le(pl, 0)
+                                            if ack_r is .Ok(ack_id) && ack_id > acked_video_id {
+                                                acked_video_id = ack_id
+                                                let now_ack = std.perf.now_ns()
+                                                if last_video_send_ns > 0 && now_ack >= last_video_send_ns {
+                                                    let sample_ms = (now_ack - last_video_send_ns) / 1_000_000
+                                                    ewma_ack_ms = (ewma_ack_ms * 3 + sample_ms) / 4
+                                                    // RustDesk video_qos.rs rule: adapt JPEG quality first to preserve smooth FPS!
+                                                    if ewma_ack_ms > 120 {
+                                                        dyn_jpg_q = if dyn_jpg_q > 46 { dyn_jpg_q - 8 } else { 38 }
+                                                    } else if ewma_ack_ms < 55 {
+                                                        let max_q: u8 = if quality == 2 { 82 } else { 86 }
+                                                        if dyn_jpg_q + 4 <= max_q { dyn_jpg_q += 4 } else { dyn_jpg_q = max_q }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     .Ping => {
@@ -546,14 +578,14 @@ priv fn serve_ws_session(
                                         if sess.can_receive_frames() && pl.len >= 1 {
                                             let q = if pl[0] > 2 { 2 } else { pl[0] }
                                             quality = q
+                                            dyn_jpg_q = if q == 2 { 66 } else { 78 }
+                                            need_sharpen = false
                                             if q == 0 {
                                                 enc.set_quant_mask(0xff)
                                                 enc.force_keyframe()
                                             } else if q == 1 {
-                                                enc.set_quant_mask(0xf8)
                                                 enc.force_keyframe()
                                             } else {
-                                                enc_half.set_quant_mask(0xf8)
                                                 enc_half.force_keyframe()
                                             }
                                         }
@@ -576,42 +608,79 @@ priv fn serve_ws_session(
             }
         }
 
-        // 2. If authenticated, capture real desktop and push dirty 64x64 tiles with live quality & adaptive QoS.
-        if alive && sess.can_receive_frames() {
+        // Dead-socket watchdog: reclaim session cleanly after 15s of complete silence so mobile reconnects instantly.
+        let now_loop = std.perf.now_ns()
+        if sess.can_receive_frames() && now_loop > last_rx_ns && (now_loop - last_rx_ns) > 15_000_000_000 {
+            alive = false
+            break
+        }
+
+        // 2. Receipt-driven backpressure (RustDesk video_qos.rs): max 2 frames in flight eliminates TCP bufferbloat!
+        let in_flight: u32 = if sent_video_id >= acked_video_id { sent_video_id - acked_video_id } else { 0 }
+        let ack_timed_out = last_video_send_ns == 0 || (now_loop - last_video_send_ns) >= 450_000_000
+        let can_send_video = in_flight < 2 || ack_timed_out
+
+        if alive && sess.can_receive_frames() && can_send_video {
             let t0 = std.perf.now_ns()
             let cap_res = try blooddesk.platform.DeskPlatform.capture_rgba(mut fb)
             if cap_res is .Ok(_) {
                 tile_payload.clear()
-                let enc_res = if quality == 2 && full_w >= 640 && full_h >= 360 {
-                    let _ = blooddesk.codec.downscale_2x_rgba(fb.view_of(), full_w, full_h, mut fb_half)
-                    try enc_half.encode_frame(fb_half.view_of(), false, mut tile_payload)
-                } else {
-                    try enc.encode_frame(fb.view_of(), false, mut tile_payload)
-                }
-                if enc_res is .Ok(stats) {
-                    if stats.dirty_tiles > 0 {
-                        let kind: blooddesk.proto.PacketKind = if stats.dirty_tiles == stats.total_tiles {
-                            .KeyFrame
-                        } else {
-                            .TileDelta
+                if quality == 0 {
+                    // RAW Lossless native DeflateRaw + 4B Solid tiles
+                    let enc_res = try enc.encode_frame(fb.view_of(), false, mut tile_payload)
+                    if enc_res is .Ok(stats) {
+                        if stats.dirty_tiles > 0 {
+                            let kind: blooddesk.proto.PacketKind = if stats.dirty_tiles == stats.total_tiles {
+                                .KeyFrame
+                            } else {
+                                .TileDelta
+                            }
+                            let ok = send_ws_bdk_checked(client, kind, 0, seq, tile_payload.view_of(), mut bdk_frame, mut ws_out)
+                            if !ok { alive = false }
+                            sent_video_id = seq
+                            last_video_send_ns = std.perf.now_ns()
+                            seq += 1
                         }
-                        let ok = send_ws_bdk_checked(client, kind, 0, seq, tile_payload.view_of(), mut bdk_frame, mut ws_out)
-                        if !ok { alive = false }
-                        seq += 1
+                        let frame_us = (std.perf.now_ns() - t0) / 1000
+                        let _ = qos.on_frame_ack(frame_us, 0)
                     }
-                    let frame_us = (std.perf.now_ns() - t0) / 1000
-                    let need_key = qos.on_frame_ack(frame_us, 0)
-                    if need_key {
-                        enc.force_keyframe()
-                        enc_half.force_keyframe()
+                } else {
+                    // Adaptive Merged Dirty-Rect Baseline JPEG (25-40x smaller than DEFLATE!)
+                    let use_half = quality == 2 && full_w >= 1280 && full_h >= 720
+                    let sharpen_now = need_sharpen && in_flight == 0 && (now_loop - last_motion_ns) >= 350_000_000
+                    let use_q: u8 = if sharpen_now { 88 } else { dyn_jpg_q }
+
+                    let j_res = if use_half {
+                        let _ = blooddesk.platform.DeskPlatform.downscale_2x(fb.view_of(), full_w, full_h, mut fb_half)
+                        try enc_half.encode_jpeg_delta(fb_half.view_of(), sharpen_now, use_q, mut jpeg_scratch, mut tile_payload)
+                    } else {
+                        try enc.encode_jpeg_delta(fb.view_of(), sharpen_now, use_q, mut jpeg_scratch, mut tile_payload)
+                    }
+                    if j_res is .Ok(jst) {
+                        if jst.rect_count > 0 {
+                            let ok = send_ws_bdk_checked(client, .JpegFrame, 0, seq, tile_payload.view_of(), mut bdk_frame, mut ws_out)
+                            if !ok { alive = false }
+                            sent_video_id = seq
+                            last_video_send_ns = std.perf.now_ns()
+                            last_sent_q = use_q
+                            if sharpen_now {
+                                need_sharpen = false
+                            } else {
+                                last_motion_ns = last_video_send_ns
+                                if last_sent_q < 84 { need_sharpen = true }
+                            }
+                            seq += 1
+                        }
+                        let frame_us = (std.perf.now_ns() - t0) / 1000
+                        let _ = qos.on_frame_ack(frame_us, 0)
                     }
                 }
             }
         }
 
-        // Precise frame-pacing: subtract capture+encode elapsed time so we never double-wait.
+        // Ultra-responsive input polling: sleep only 2 ms when backpressured so mouse/key latency stays instant!
         let elapsed_ns = std.perf.now_ns() - loop_t0
-        let target_ns = qos.frame_interval_ns()
+        let target_ns = if !can_send_video { 2_000_000 } else { qos.frame_interval_ns() }
         if elapsed_ns < target_ns {
             let rem = (target_ns - elapsed_ns).to_i64()
             std.sys.Clock.sleep(std.time.Duration { ns: rem })

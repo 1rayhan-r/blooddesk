@@ -585,18 +585,53 @@ pub fn viewer_html(
     tilesEl.textContent = String(dirty);
   }
 
-  async function processFrameQueue(dv, plen) {
+  async function decodeJpegFrame(dv, payloadOff, payloadLen) {
+    if (payloadLen < 8) return;
+    const w = dv.getUint16(payloadOff, true);
+    const h = dv.getUint16(payloadOff + 2, true);
+    const count = dv.getUint16(payloadOff + 6, true);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    let pos = payloadOff + 8;
+    const end = payloadOff + payloadLen;
+    const jobs = [];
+    for (let i = 0; i < count && pos + 12 <= end; i++) {
+      const rx = dv.getUint16(pos, true);
+      const ry = dv.getUint16(pos + 2, true);
+      const jlen = dv.getUint32(pos + 8, true);
+      pos += 12;
+      if (pos + jlen > end) break;
+      const blob = new Blob([new Uint8Array(dv.buffer, dv.byteOffset + pos, jlen)], { type: 'image/jpeg' });
+      jobs.push(createImageBitmap(blob).then((bmp) => ({ rx, ry, bmp })));
+      pos += jlen;
+    }
+    const decoded = await Promise.all(jobs);
+    for (const item of decoded) {
+      ctx.drawImage(item.bmp, item.rx, item.ry);
+      item.bmp.close();
+    }
+    frames++;
+    tilesEl.textContent = String(count);
+  }
+
+  async function processFrameQueue(kind, seq, dv, plen) {
     if (decoding) {
-      pendingFrame = { dv, plen };
+      pendingFrame = { kind, seq, dv, plen };
       return;
     }
     decoding = true;
     try {
-      await decodeTileFrame(dv, 16, plen);
-      while (pendingFrame) {
-        const next = pendingFrame;
+      let cur = { kind, seq, dv, plen };
+      while (cur) {
+        if (cur.kind === 12) await decodeJpegFrame(cur.dv, 16, cur.plen);
+        else await decodeTileFrame(cur.dv, 16, cur.plen);
+        const ack = new Uint8Array(4);
+        new DataView(ack.buffer).setUint32(0, cur.seq, true);
+        sendPacket(13, ack);
+        cur = pendingFrame;
         pendingFrame = null;
-        await decodeTileFrame(next.dv, 16, next.plen);
       }
     } finally {
       decoding = false;
@@ -667,8 +702,9 @@ pub fn viewer_html(
         const sent = dv.getFloat64(16, true);
         const ms = Math.max(0.1, performance.now() - sent);
         rttEl.textContent = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
-      } else if (kind === 10 || kind === 11) {
-        await processFrameQueue(dv, plen);
+      } else if (kind === 10 || kind === 11 || kind === 12) {
+        const seq = dv.getUint32(8, true);
+        await processFrameQueue(kind, seq, dv, plen);
       }
       const now = performance.now();
       if (now - lastStat >= 1000) {

@@ -974,9 +974,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener, 
             imeModeBtn.setText(I18n.t("Vivo", "Live"));
             imeModeBtn.setBackground(rippleBox(COL_CRIMSON, COL_CRIMSON, dp(8)));
             imeSendBtn.setVisibility(View.GONE);
-            // VISIBLE_PASSWORD disables broken Gboard composing glitches while keeping full QWERTY + ñ + symbols!
+            // Keep full native Spanish/English QWERTY (ñ, accents, symbols, voice) without suggestion glitches.
             imeInput.setInputType(InputType.TYPE_CLASS_TEXT
-                    | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
             imeInput.setHint(I18n.t("Escribe en directo en tu PC...", "Type live on your PC..."));
             resetLiveSentinel();
@@ -1668,12 +1667,15 @@ public final class MainActivity extends Activity implements BdkClient.Listener, 
 
     @Override public void onResize(int w, int h) { surfaceView.resizeBitmap(w, h); }
     @Override public void onTile(int x0, int y0, int tw, int th, int[] argb) { surfaceView.blitTile(x0, y0, tw, th, argb); }
+    @Override public void onJpegRect(int x, int y, int w, int h, byte[] data, int off, int len) { surfaceView.blitJpegRect(x, y, data, off, len); }
     @Override public void onFrameComplete(int w, int h, int d, int us, int b) { surfaceView.present(); }
 
     @Override
     public void onStats(final int fps, final int kbps, final int rttMs, final int lastDirty, final int lastDecodeUs) {
+        final String qTag = qualityPreset == BdkClient.QUALITY_4G ? "4G"
+                : (qualityPreset == BdkClient.QUALITY_HD ? "HD" : "RAW");
         runOnUiThread(() -> telemetryView.setText(
-                fps + " fps · " + (rttMs > 0 ? rttMs + " ms" : "-- ms")));
+                fps + " fps · " + (rttMs > 0 ? rttMs + " ms" : "--") + " · " + kbps + " KB/s · " + qTag));
     }
 
     @Override

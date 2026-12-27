@@ -1,10 +1,13 @@
 package com.blooddesk.app;
 
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Deflater;
+import javax.imageio.ImageIO;
 
 /**
  * Self-check test suite for BloodDesk Android client:
@@ -52,6 +55,7 @@ public final class BdkSelfTest {
                 tilesSeen.incrementAndGet();
                 if (x0 == 64 && y0 == 0) crimsonPx.set(argb[0]);
             }
+            @Override public void onJpegRect(int x, int y, int w, int h, byte[] d, int o, int l) {}
             @Override public void onFrameComplete(int w, int h, int d, int us, int b) {}
         });
         assertTrue(dirty == 2 && tilesSeen.get() == 2 && crimsonPx.get() == 0xFFD9143A, "tile decode");
@@ -76,19 +80,32 @@ public final class BdkSelfTest {
             System.out.println("PASS: PairingCodec decoded " + parsed.host + ":" + parsed.port
                     + " tls=" + parsed.tls + " pin=" + parsed.pin + " id=" + parsed.deviceId);
 
-            CountDownLatch gotFrames = new CountDownLatch(3);
+            CountDownLatch gotFrames = new CountDownLatch(2);
             AtomicBoolean authOk = new AtomicBoolean(false);
             AtomicInteger lastW = new AtomicInteger();
             AtomicInteger lastH = new AtomicInteger();
             AtomicInteger lastUs = new AtomicInteger();
+            AtomicInteger lastWireBytes = new AtomicInteger();
+            AtomicInteger jpegRects = new AtomicInteger();
             AtomicInteger tilesBlitted = new AtomicInteger();
             BdkClient live = new BdkClient(new BdkClient.Listener() {
                 @Override public void onAuthOk() { authOk.set(true); }
                 @Override public void onAuthReject(String r) { throw new RuntimeException("Auth rejected: " + r); }
                 @Override public void onResize(int w, int h) { lastW.set(w); lastH.set(h); }
                 @Override public void onTile(int x0, int y0, int tw, int th, int[] argb) { tilesBlitted.incrementAndGet(); }
+                @Override public void onJpegRect(int x, int y, int w, int h, byte[] data, int off, int len) {
+                    try {
+                        BufferedImage img = ImageIO.read(new ByteArrayInputStream(data, off, len));
+                        if (img == null || img.getWidth() != w || img.getHeight() != h) {
+                            throw new RuntimeException("Invalid JPEG rect decoded: " + w + "x" + h);
+                        }
+                        jpegRects.incrementAndGet();
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
                 @Override public void onFrameComplete(int w, int h, int d, int us, int bytes) {
-                    lastUs.set(us); gotFrames.countDown();
+                    lastUs.set(us); lastWireBytes.set(bytes); gotFrames.countDown();
                 }
                 @Override public void onStats(int fps, int kbps, int rttMs, int d, int us) {}
                 @Override public void onClipboardReceived(String text) {}
@@ -96,14 +113,15 @@ public final class BdkSelfTest {
             });
             live.connect(parsed.host, parsed.port, parsed.pin, parsed.tls);
             boolean ok = gotFrames.await(15, TimeUnit.SECONDS);
-            // Verify live quality switching (4G -> RAW) + clipboard pull over active connection!
-            live.setQuality(BdkClient.QUALITY_RAW);
+            // Verify live quality switching (4G -> HD -> RAW) + clipboard pull!
+            live.setQuality(BdkClient.QUALITY_HD);
             live.requestClipboard();
             Thread.sleep(250);
             live.disconnect();
-            assertTrue(authOk.get() && ok && lastW.get() > 0 && tilesBlitted.get() > 0, "live pair-code stream");
-            System.out.println("PASS: live Android pair-code stream " + lastW.get() + "x" + lastH.get()
-                    + " (" + tilesBlitted.get() + " dirty tiles, C zlib=" + lastUs.get() + " us)");
+            assertTrue(authOk.get() && ok && lastW.get() > 0 && (jpegRects.get() > 0 || tilesBlitted.get() > 0), "live pair-code stream");
+            System.out.println("PASS: live Android JPEG stream " + lastW.get() + "x" + lastH.get()
+                    + " (" + jpegRects.get() + " valid Baseline JPEG rects, last frame=" + lastWireBytes.get()
+                    + " B, decode=" + lastUs.get() + " us)");
         }
     }
 

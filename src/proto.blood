@@ -28,6 +28,8 @@ pub enum PacketKind {
     AuthReject
     KeyFrame
     TileDelta
+    JpegFrame
+    FrameAck
     MouseMove
     MouseButton
     MouseWheel
@@ -130,6 +132,8 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .AuthReject => 6
         .KeyFrame => 10
         .TileDelta => 11
+        .JpegFrame => 12
+        .FrameAck => 13
         .MouseMove => 20
         .MouseButton => 21
         .MouseWheel => 22
@@ -163,6 +167,8 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         6 => .AuthReject
         10 => .KeyFrame
         11 => .TileDelta
+        12 => .JpegFrame
+        13 => .FrameAck
         20 => .MouseMove
         21 => .MouseButton
         22 => .MouseWheel

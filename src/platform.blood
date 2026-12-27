@@ -30,6 +30,25 @@ extern service NativeHost {
     fn key_unicode(utf16: u16, down: u8) -> i32 = "bd_win_key_unicode"
     fn clipboard_get(@ptr mut dst: [u8], dst_cap: u64) -> i32 = "bd_win_clipboard_get"
     fn clipboard_set(@ptr src: [u8], len: u64) -> i32 = "bd_win_clipboard_set"
+    fn jpeg_encode_rect(
+        @ptr rgba: [u8],
+        img_w: u32,
+        img_h: u32,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+        quality: i32,
+        @ptr mut out_buf: [u8],
+        out_cap: u64,
+    ) -> i32 = "bd_jpeg_encode_rect_rgba"
+    fn downscale_2x(
+        @ptr src: [u8],
+        src_w: u32,
+        src_h: u32,
+        @ptr mut dst: [u8],
+        dst_cap: u64,
+    ) -> i32 = "bd_rgba_downscale_2x"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -44,6 +63,18 @@ pub service DeskPlatform {
     fn key_unicode(utf16: u16, down: bool)
     fn clipboard_get() -> str
     fn clipboard_set(text: str)
+    fn jpeg_encode_rect(
+        rgba: [u8],
+        img_w: u32,
+        img_h: u32,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+        quality: u8,
+        mut out_buf: Vec<u8>,
+    ) -> u64
+    fn downscale_2x(src: [u8], src_w: u32, src_h: u32, mut dst: Vec<u8>) -> (u32, u32)
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -101,6 +132,48 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
     fn clipboard_set(text: str) {
         let bytes = std.bytes.of_str(text)
         let _ = NativeHost.clipboard_set(bytes.view_of(), bytes.len())
+    }
+
+    fn jpeg_encode_rect(
+        rgba: [u8],
+        img_w: u32,
+        img_h: u32,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+        quality: u8,
+        mut out_buf: Vec<u8>,
+    ) -> u64 {
+        let cap: u64 = 1_048_576
+        if out_buf.len() < cap {
+            out_buf.resize_u8(cap, 0)
+        }
+        let n = NativeHost.jpeg_encode_rect(
+            rgba,
+            img_w,
+            img_h,
+            rx,
+            ry,
+            rw,
+            rh,
+            quality.to_i32(),
+            mut out_buf.items.slice_mut(0, cap),
+            cap,
+        )
+        if n <= 0 { 0 } else { n.to_u64() }
+    }
+
+    fn downscale_2x(src: [u8], src_w: u32, src_h: u32, mut dst: Vec<u8>) -> (u32, u32) {
+        let dw = src_w / 2
+        let dh = src_h / 2
+        let need = dw.to_u64() * dh.to_u64() * 4
+        if dst.len() != need {
+            dst.clear()
+            dst.resize_u8(need, 0)
+        }
+        let _ = NativeHost.downscale_2x(src, src_w, src_h, mut dst.items.slice_mut(0, need), need)
+        (dw, dh)
     }
 }
 

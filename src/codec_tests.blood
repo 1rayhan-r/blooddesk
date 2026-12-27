@@ -115,29 +115,83 @@ test "property: arbitrary tile mutations decode bit-exact" {
 }
 
 test "turbo 4g 2x box downscale and 5-bit perceptual quant reduce wire size cleanly" {
-    let w: u32 = 128
-    let h: u32 = 128
-    let src: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
-    for y in 0..h.to_u64() {
-        for x in 0..w.to_u64() {
-            let p = (y * w.to_u64() + x) * 4
-            src[p] = ((x * 2 + y) & 0xff).to_u8()
-            src[p + 1] = ((x + y * 3) & 0xff).to_u8()
-            src[p + 2] = ((x ^ y) & 0xff).to_u8()
-            src[p + 3] = 255
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let w: u32 = 128
+        let h: u32 = 128
+        let src: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let p = (y * w.to_u64() + x) * 4
+                src[p] = ((x * 2 + y) & 0xff).to_u8()
+                src[p + 1] = ((x + y * 3) & 0xff).to_u8()
+                src[p + 2] = ((x ^ y) & 0xff).to_u8()
+                src[p + 3] = 255
+            }
         }
+        let half: Vec<u8> = []
+        let (dw, dh) = blooddesk.platform.DeskPlatform.downscale_2x(src.view_of(), w, h, mut half)
+        assert dw == 64 && dh == 64 && half.len() == 64 * 64 * 4
+
+        let enc_full = TileEncoder.new(w, h, .DeflateRaw)?
+        let wire_full = std.bytes.Bytes.with_capacity(65_536)
+        let sf = enc_full.encode_frame(src.view_of(), true, mut wire_full)?
+
+        let enc_4g = TileEncoder.new(dw, dh, .DeflateRaw)?
+        enc_4g.set_quant_mask(0xf8)
+        let wire_4g = std.bytes.Bytes.with_capacity(65_536)
+        let s4 = enc_4g.encode_frame(half.view_of(), true, mut wire_4g)?
+        assert s4.dirty_tiles == 1 && s4.wire_bytes < sf.wire_bytes
     }
-    let half: Vec<u8> = []
-    let (dw, dh) = downscale_2x_rgba(src.view_of(), w, h, mut half)
-    assert dw == 64 && dh == 64 && half.len() == 64 * 64 * 4
+}
 
-    let enc_full = TileEncoder.new(w, h, .DeflateRaw)?
-    let wire_full = std.bytes.Bytes.with_capacity(65_536)
-    let sf = enc_full.encode_frame(src.view_of(), true, mut wire_full)?
+test "merged dirty-rect baseline jpeg achieves >15x compression with valid SOI/EOI markers" {
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let w: u32 = 320
+        let h: u32 = 192
+        let src: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let p = (y * w.to_u64() + x) * 4
+                src[p] = ((x * 2 + y) & 0xff).to_u8()
+                src[p + 1] = ((x + y * 2) & 0xff).to_u8()
+                src[p + 2] = ((x * 3) & 0xff).to_u8()
+                src[p + 3] = 255
+            }
+        }
+        let enc = TileEncoder.new(w, h, .DeflateRaw)?
+        let jbuf: Vec<u8> = []
+        let wire = std.bytes.Bytes.with_capacity(65_536)
 
-    let enc_4g = TileEncoder.new(dw, dh, .DeflateRaw)?
-    enc_4g.set_quant_mask(0xf8)
-    let wire_4g = std.bytes.Bytes.with_capacity(65_536)
-    let s4 = enc_4g.encode_frame(half.view_of(), true, mut wire_4g)?
-    assert s4.dirty_tiles == 1 && s4.wire_bytes < sf.wire_bytes
+        // Keyframe -> 1 full Baseline JPEG with valid FF D8 ... FF D9 markers and huge ratio.
+        let kst = enc.encode_jpeg_delta(src.view_of(), true, 68, mut jbuf, mut wire)?
+        assert kst.rect_count == 1
+        assert kst.wire_bytes < (w.to_u64() * h.to_u64() * 4) / 15
+        let wv = wire.view_of()
+        assert wv[20] == 0xff && wv[21] == 0xd8
+        assert wv[wv.len - 2] == 0xff && wv[wv.len - 1] == 0xd9
+
+        // Unchanged frame -> 0 rects!
+        wire.clear()
+        let ist = enc.encode_jpeg_delta(src.view_of(), false, 68, mut jbuf, mut wire)?
+        assert ist.rect_count == 0 && ist.dirty_tiles == 0
+
+        // Small edit in one tile -> 1 tiny merged rect!
+        for dy in 10..24 {
+            for dx in 10..24 {
+                let p = (dy * w.to_u64() + dx) * 4
+                src[p] = 220
+                src[p + 1] = 20
+                src[p + 2] = 60
+            }
+        }
+        wire.clear()
+        let dst_st = enc.encode_jpeg_delta(src.view_of(), false, 68, mut jbuf, mut wire)?
+        assert dst_st.rect_count == 1 && dst_st.dirty_tiles == 1 && dst_st.wire_bytes < 2500
+    }
 }

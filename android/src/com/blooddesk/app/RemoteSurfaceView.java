@@ -2,6 +2,7 @@ package com.blooddesk.app;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -52,12 +53,15 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private final RectF railRect = new RectF();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object frameLock = new Object();
+    private final Object surfaceLock = new Object();
+    private final BitmapFactory.Options jpegOpts = new BitmapFactory.Options();
     private final ScaleGestureDetector scaleDetector;
     private final Runnable longPressTask;
     private final Runnable animTick;
 
     private volatile boolean surfaceReady;
     private Bitmap bitmap;
+    private Canvas backCanvas;
     private int remoteW;
     private int remoteH;
 
@@ -116,6 +120,7 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     public RemoteSurfaceView(Context ctx, InputSink sink) {
         super(ctx);
         this.sink = sink;
+        this.jpegOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
 
         cursorFill.setStyle(Paint.Style.FILL);
         cursorFill.setColor(Color.WHITE);
@@ -327,6 +332,7 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
                 float ny = (remoteH > 0 && cursorInitialized) ? (curPxY / remoteH) : 0.5f;
                 if (bitmap != null) bitmap.recycle();
                 bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                backCanvas = new Canvas(bitmap);
                 remoteW = w;
                 remoteH = h;
                 srcRect.set(0, 0, w, h);
@@ -342,6 +348,21 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
             if (bitmap != null && x0 + tw <= remoteW && y0 + th <= remoteH) {
                 bitmap.setPixels(argb, 0, tw, x0, y0, tw, th);
             }
+        }
+    }
+
+    /** Hardware-accelerated libjpeg-turbo NEON decode + zero-contention blit onto back framebuffer. */
+    public void blitJpegRect(int x, int y, byte[] data, int off, int len) {
+        Bitmap decoded = BitmapFactory.decodeByteArray(data, off, len, jpegOpts);
+        if (decoded == null) return;
+        try {
+            synchronized (frameLock) {
+                if (backCanvas != null && bitmap != null && !bitmap.isRecycled()) {
+                    backCanvas.drawBitmap(decoded, x, y, null);
+                }
+            }
+        } finally {
+            decoded.recycle();
         }
     }
 
@@ -365,80 +386,83 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
 
     private void drawNow() {
         if (!surfaceReady) return;
-        SurfaceHolder holder = getHolder();
-        Canvas canvas = null;
-        try {
-            canvas = holder.lockHardwareCanvas();
-            if (canvas == null) return;
-            int vw = canvas.getWidth();
-            int vh = canvas.getHeight();
-            canvas.drawColor(Color.rgb(6, 6, 8));
+        synchronized (surfaceLock) {
+            if (!surfaceReady) return;
+            SurfaceHolder holder = getHolder();
+            Canvas canvas = null;
+            try {
+                canvas = holder.lockHardwareCanvas();
+                if (canvas == null) return;
+                int vw = canvas.getWidth();
+                int vh = canvas.getHeight();
+                canvas.drawColor(Color.rgb(6, 6, 8));
 
-            synchronized (frameLock) {
-                if (bitmap != null && remoteW > 0 && remoteH > 0) {
-                    computeDstRect(vw, vh, remoteW, remoteH, dstRect);
-                    canvas.drawBitmap(bitmap, srcRect, dstRect, blitPaint);
+                synchronized (frameLock) {
+                    if (bitmap != null && !bitmap.isRecycled() && remoteW > 0 && remoteH > 0) {
+                        computeDstRect(vw, vh, remoteW, remoteH, dstRect);
+                        canvas.drawBitmap(bitmap, srcRect, dstRect, blitPaint);
 
-                    float dens = getResources().getDisplayMetrics().density;
+                        float dens = getResources().getDisplayMetrics().density;
 
-                    // Draw high-visibility scalable cursor in Trackpad mode (or when Drag locked)
-                    if (trackpadMode || dragLocked) {
-                        float cx = dstRect.left + (curPxX / remoteW) * dstRect.width();
-                        float cy = dstRect.top + (curPxY / remoteH) * dstRect.height();
-                        float s = dens * cursorScale;
-                        cursorPath.reset();
-                        cursorPath.moveTo(cx, cy);
-                        cursorPath.lineTo(cx, cy + 16f * s);
-                        cursorPath.lineTo(cx + 4.8f * s, cy + 12.2f * s);
-                        cursorPath.lineTo(cx + 9.2f * s, cy + 17.5f * s);
-                        cursorPath.lineTo(cx + 11.6f * s, cy + 15.8f * s);
-                        cursorPath.lineTo(cx + 7.4f * s, cy + 10.6f * s);
-                        cursorPath.lineTo(cx + 12.6f * s, cy + 10.6f * s);
-                        cursorPath.close();
+                        // Draw high-visibility scalable cursor in Trackpad mode (or when Drag locked)
+                        if (trackpadMode || dragLocked) {
+                            float cx = dstRect.left + (curPxX / remoteW) * dstRect.width();
+                            float cy = dstRect.top + (curPxY / remoteH) * dstRect.height();
+                            float s = dens * cursorScale;
+                            cursorPath.reset();
+                            cursorPath.moveTo(cx, cy);
+                            cursorPath.lineTo(cx, cy + 16f * s);
+                            cursorPath.lineTo(cx + 4.8f * s, cy + 12.2f * s);
+                            cursorPath.lineTo(cx + 9.2f * s, cy + 17.5f * s);
+                            cursorPath.lineTo(cx + 11.6f * s, cy + 15.8f * s);
+                            cursorPath.lineTo(cx + 7.4f * s, cy + 10.6f * s);
+                            cursorPath.lineTo(cx + 12.6f * s, cy + 10.6f * s);
+                            cursorPath.close();
 
-                        cursorInner.setColor(dragLocked ? Color.rgb(16, 185, 129) : Color.rgb(217, 20, 58));
-                        canvas.drawPath(cursorPath, cursorOuter);
-                        canvas.drawPath(cursorPath, cursorFill);
-                        canvas.drawPath(cursorPath, cursorInner);
-                    }
+                            cursorInner.setColor(dragLocked ? Color.rgb(16, 185, 129) : Color.rgb(217, 20, 58));
+                            canvas.drawPath(cursorPath, cursorOuter);
+                            canvas.drawPath(cursorPath, cursorFill);
+                            canvas.drawPath(cursorPath, cursorInner);
+                        }
 
-                    // Long-press right-click radial progress ring (Direct Touch mode)
-                    if (lpProgressActive) {
-                        float elapsed = Math.min(1f, (System.currentTimeMillis() - lpStartMs) / 420f);
-                        float r = 22f * dens;
-                        RectF oval = new RectF(lpX - r, lpY - r, lpX + r, lpY + r);
-                        canvas.drawArc(oval, -90f, 360f * elapsed, false, lpRingPaint);
-                    }
+                        // Long-press right-click radial progress ring (Direct Touch mode)
+                        if (lpProgressActive) {
+                            float elapsed = Math.min(1f, (System.currentTimeMillis() - lpStartMs) / 420f);
+                            float r = 22f * dens;
+                            RectF oval = new RectF(lpX - r, lpY - r, lpX + r, lpY + r);
+                            canvas.drawArc(oval, -90f, 360f * elapsed, false, lpRingPaint);
+                        }
 
-                    // Subtle crimson tap confirmation ring
-                    long age = System.currentTimeMillis() - rippleTimeMs;
-                    if (rippleX >= 0f && age >= 0 && age < 240L) {
-                        float t = age / 240f;
-                        int alpha = (int) ((1f - t) * 210f);
-                        ripplePaint.setColor(Color.argb(alpha, 239, 35, 74));
-                        float r = (6f + t * 22f) * dens;
-                        canvas.drawCircle(rippleX, rippleY, r, ripplePaint);
-                    }
+                        // Subtle crimson tap confirmation ring
+                        long age = System.currentTimeMillis() - rippleTimeMs;
+                        if (rippleX >= 0f && age >= 0 && age < 240L) {
+                            float t = age / 240f;
+                            int alpha = (int) ((1f - t) * 210f);
+                            ripplePaint.setColor(Color.argb(alpha, 239, 35, 74));
+                            float r = (6f + t * 22f) * dens;
+                            canvas.drawCircle(rippleX, rippleY, r, ripplePaint);
+                        }
 
-                    // Tactile right-edge thumb scroll rail
-                    if (scrollRailEnabled && vw > 0 && vh > 0) {
-                        float rw = 6f * dens;
-                        float pad = 8f * dens;
-                        float rh = Math.min(vh * 0.44f, 220f * dens);
-                        float top = (vh - rh) * 0.5f;
-                        railRect.set(vw - pad - rw, top, vw - pad, top + rh);
-                        canvas.drawRoundRect(railRect, rw, rw, railTrackPaint);
-                        float th = Math.max(28f * dens, rh * 0.24f);
-                        float ty = top + (rh - th) * railThumbPos;
-                        railThumbPaint.setAlpha(scrollingOnRail ? 235 : 130);
-                        canvas.drawRoundRect(railRect.left, ty, railRect.right, ty + th, rw, rw, railThumbPaint);
+                        // Tactile right-edge thumb scroll rail
+                        if (scrollRailEnabled && vw > 0 && vh > 0) {
+                            float rw = 6f * dens;
+                            float pad = 8f * dens;
+                            float rh = Math.min(vh * 0.44f, 220f * dens);
+                            float top = (vh - rh) * 0.5f;
+                            railRect.set(vw - pad - rw, top, vw - pad, top + rh);
+                            canvas.drawRoundRect(railRect, rw, rw, railTrackPaint);
+                            float th = Math.max(28f * dens, rh * 0.24f);
+                            float ty = top + (rh - th) * railThumbPos;
+                            railThumbPaint.setAlpha(scrollingOnRail ? 235 : 130);
+                            canvas.drawRoundRect(railRect.left, ty, railRect.right, ty + th, rw, rw, railThumbPaint);
+                        }
                     }
                 }
-            }
-        } catch (IllegalStateException ignored) {
-        } finally {
-            if (canvas != null) {
-                try { holder.unlockCanvasAndPost(canvas); } catch (IllegalStateException ignored) {}
+            } catch (IllegalStateException ignored) {
+            } finally {
+                if (canvas != null) {
+                    try { holder.unlockCanvasAndPost(canvas); } catch (IllegalStateException ignored) {}
+                }
             }
         }
     }
@@ -670,6 +694,15 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     }
 
     @Override public void surfaceCreated(SurfaceHolder holder) { surfaceReady = true; drawNow(); }
-    @Override public void surfaceChanged(SurfaceHolder holder, int f, int w, int h) { drawNow(); }
-    @Override public void surfaceDestroyed(SurfaceHolder holder) { surfaceReady = false; }
+    @Override public void surfaceChanged(SurfaceHolder holder, int f, int w, int h) {
+        if (w > h && zoom > 1.05f) {
+            // Reset portrait zoom cleanly when rotating to Landscape so full desktop fits crisply!
+            zoom = 1.0f; targetZoom = 1.0f; panX = 0f; panY = 0f; targetPanX = 0f; targetPanY = 0f;
+            sink.onZoomChanged(1.0f);
+        }
+        drawNow();
+    }
+    @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        synchronized (surfaceLock) { surfaceReady = false; }
+    }
 }

@@ -32,6 +32,8 @@ public final class BdkClient {
     public static final int KIND_AUTH_REJECT = 6;
     public static final int KIND_KEYFRAME = 10;
     public static final int KIND_TILE_DELTA = 11;
+    public static final int KIND_JPEG_FRAME = 12;
+    public static final int KIND_FRAME_ACK = 13;
     public static final int KIND_MOUSE_MOVE = 20;
     public static final int KIND_MOUSE_BUTTON = 21;
     public static final int KIND_MOUSE_WHEEL = 22;
@@ -63,6 +65,7 @@ public final class BdkClient {
     public interface TileSink {
         void onResize(int width, int height);
         void onTile(int x0, int y0, int tw, int th, int[] argbBuf);
+        void onJpegRect(int x, int y, int w, int h, byte[] data, int off, int len);
         void onFrameComplete(int width, int height, int dirtyTiles, int decodeUs, int wireBytes);
     }
 
@@ -227,6 +230,12 @@ public final class BdkClient {
         enqueueBdk(KIND_SET_QUALITY, new byte[] { (byte) clamped });
     }
 
+    public void sendFrameAck(int frameSeq) {
+        byte[] b = new byte[4];
+        putU32LE(b, 0, frameSeq);
+        enqueueBdk(KIND_FRAME_ACK, b);
+    }
+
     public void sendPing() {
         long now = System.nanoTime();
         byte[] b = new byte[8];
@@ -348,6 +357,7 @@ public final class BdkClient {
                 bytesRx += data.length;
                 if (data[0] != 'B' || data[1] != 'D' || data[2] != 'K' || data[3] != '1') continue;
                 int kind = data[4] & 0xFF;
+                int pktSeq = getU32LE(data, 8);
                 int plen = getU32LE(data, 12);
                 if (16 + plen > data.length) continue;
 
@@ -370,10 +380,22 @@ public final class BdkClient {
                     for (int i = 0; i < 8; i++) sentNs |= ((long) (data[16 + i] & 0xFF)) << (i * 8);
                     long rttNs = Math.max(0L, System.nanoTime() - sentNs);
                     lastRttMs = (int) Math.max(1L, Math.round(rttNs / 1_000_000.0));
+                } else if (kind == KIND_JPEG_FRAME) {
+                    long t0 = System.nanoTime();
+                    int rects = decodeJpegFrame(data, 16, plen, listener);
+                    int decodeUs = (int) ((System.nanoTime() - t0) / 1000L);
+                    sendFrameAck(pktSeq);
+                    if (rects >= 0) {
+                        frames++;
+                        lastDirty = rects;
+                        lastDecodeUs = decodeUs;
+                        if (listener != null) listener.onFrameComplete(fbW, fbH, rects, decodeUs, data.length);
+                    }
                 } else if (kind == KIND_KEYFRAME || kind == KIND_TILE_DELTA) {
                     long t0 = System.nanoTime();
                     int dirty = decodeTileFrame(data, 16, plen, listener);
                     int decodeUs = (int) ((System.nanoTime() - t0) / 1000L);
+                    sendFrameAck(pktSeq);
                     if (dirty >= 0) {
                         frames++;
                         lastDirty = dirty;
@@ -440,6 +462,34 @@ public final class BdkClient {
         if (gotAccept == null || !gotAccept.equals(expectedAccept)) {
             throw new IOException("Invalid Sec-WebSocket-Accept header");
         }
+    }
+
+    /** Decodes a merged dirty-rect Baseline JPEG frame (`PacketKind.JpegFrame = 12`). */
+    public int decodeJpegFrame(byte[] buf, int off, int len, TileSink sink) {
+        if (len < 8) return -1;
+        int w = getU16LE(buf, off);
+        int h = getU16LE(buf, off + 2);
+        int count = getU16LE(buf, off + 6);
+        if (w <= 0 || h <= 0) return -1;
+        if (fbW != w || fbH != h) {
+            fbW = w;
+            fbH = h;
+            if (sink != null) sink.onResize(w, h);
+        }
+        int pos = off + 8;
+        int end = off + len;
+        for (int i = 0; i < count && pos + 12 <= end; i++) {
+            int rx = getU16LE(buf, pos);
+            int ry = getU16LE(buf, pos + 2);
+            int rw = getU16LE(buf, pos + 4);
+            int rh = getU16LE(buf, pos + 6);
+            int jlen = getU32LE(buf, pos + 8);
+            pos += 12;
+            if (jlen <= 0 || pos + jlen > end) break;
+            if (sink != null) sink.onJpegRect(rx, ry, rw, rh, buf, pos, jlen);
+            pos += jlen;
+        }
+        return count;
     }
 
     /**
