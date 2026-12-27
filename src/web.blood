@@ -380,6 +380,8 @@ pub fn viewer_html(
     <div class="actions">
       <button class="btn active-ctrl" id="ctrlBtn" type="button">Control</button>
       <button class="btn" id="qualBtn" type="button" title="Switch quality: 4G / HD / RAW">4G</button>
+      <button class="btn" id="zOutBtn" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+      <button class="btn" id="zInBtn" type="button" title="Zoom in" aria-label="Zoom in">+</button>
       <button class="btn hide-sm" id="qrBtn" type="button" title="Pair Android via QR">QR</button>
       <button class="btn hide-sm" id="clipBtn" type="button" title="Sync clipboard">Clip</button>
       <button class="btn hide-sm" id="scaleBtn" type="button" title="Toggle Fit / 1:1">Fit</button>
@@ -758,8 +760,15 @@ pub fn viewer_html(
     sendPacket(23, b);
   });
 
-  // Android & mobile touch gestures: tap=left-click, long-press=right-click, 1-finger drag=move, 2-finger drag=scroll.
-  let tStart = 0, tMoved = false, tX = 0, tY = 0, t2Y = 0, lpTimer = 0;
+  // Accessible mobile touch + pinch-to-zoom (1x-5x) + 2-finger pan/scroll + Unicode mobile keyboard.
+  let tStart = 0, tMoved = false, tX = 0, tY = 0, t2X = 0, t2Y = 0, tPinch0 = 0, lpTimer = 0;
+  let webZoom = 1, webPanX = 0, webPanY = 0;
+  function applyWebZoom() {
+    if (webZoom <= 1.02) { webZoom = 1; webPanX = 0; webPanY = 0; }
+    canvas.style.transform = webZoom > 1 ? ('translate(' + webPanX + 'px,' + webPanY + 'px) scale(' + webZoom + ')') : '';
+  }
+  document.getElementById('zInBtn').onclick = () => { webZoom = Math.min(5, +(webZoom * 1.4).toFixed(2)); applyWebZoom(); showToast('Zoom ' + webZoom.toFixed(1) + '×'); };
+  document.getElementById('zOutBtn').onclick = () => { webZoom = Math.max(1, +(webZoom / 1.4).toFixed(2)); applyWebZoom(); showToast('Zoom ' + webZoom.toFixed(1) + '×'); };
   function sendMovePt(clientX, clientY) {
     const r = canvas.getBoundingClientRect();
     const x = Math.max(0, Math.min(canvas.width - 1, Math.round((clientX - r.left) * canvas.width / r.width)));
@@ -787,7 +796,9 @@ pub fn viewer_html(
       }, 450);
     } else if (e.touches.length === 2) {
       tMoved = true;
+      t2X = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
       t2Y = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
+      tPinch0 = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
     }
   }, { passive: false });
   canvas.addEventListener('touchmove', (e) => {
@@ -799,14 +810,27 @@ pub fn viewer_html(
       if (Math.hypot(t.clientX - tX, t.clientY - tY) > 8) { tMoved = true; clearTimeout(lpTimer); }
       if (now - lastMoveSent >= 12) { lastMoveSent = now; sendMovePt(t.clientX, t.clientY); }
     } else if (e.touches.length === 2) {
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
       const midY = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
-      const dy = midY - t2Y;
-      if (Math.abs(dy) >= 12) {
-        t2Y = midY;
-        const b = new Uint8Array(4);
-        const dv = new DataView(b.buffer);
-        dv.setInt16(0, 0, true); dv.setInt16(2, dy > 0 ? 120 : -120, true);
-        sendPacket(22, b);
+      const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      if (tPinch0 > 10 && Math.abs(dist - tPinch0) > 6) {
+        webZoom = Math.max(1, Math.min(5, webZoom * (dist / tPinch0)));
+        tPinch0 = dist;
+        applyWebZoom();
+      }
+      if (webZoom > 1.05) {
+        webPanX += midX - t2X; webPanY += midY - t2Y;
+        t2X = midX; t2Y = midY;
+        applyWebZoom();
+      } else {
+        const dy = midY - t2Y;
+        if (Math.abs(dy) >= 12) {
+          t2Y = midY;
+          const b = new Uint8Array(4);
+          const dv = new DataView(b.buffer);
+          dv.setInt16(0, 0, true); dv.setInt16(2, dy > 0 ? 120 : -120, true);
+          sendPacket(22, b);
+        }
       }
     }
   }, { passive: false });
@@ -818,13 +842,24 @@ pub fn viewer_html(
       sendPacket(21, new Uint8Array([0, 0]));
     }
   });
+  kbTrap.addEventListener('keydown', (e) => {
+    if (!allowControl) return;
+    if (e.key === 'Backspace' || e.key === 'Enter') {
+      const vk = e.key === 'Backspace' ? 8 : 13;
+      const d = new Uint8Array(6), u = new Uint8Array(6);
+      new DataView(d.buffer).setUint16(0, vk, true); d[4] = 1;
+      new DataView(u.buffer).setUint16(0, vk, true); u[4] = 0;
+      sendPacket(23, d); sendPacket(23, u);
+    }
+  });
   kbTrap.addEventListener('input', () => {
     if (!allowControl) { kbTrap.value = ''; return; }
     for (const ch of kbTrap.value) {
-      const code = ch.toUpperCase().charCodeAt(0);
+      const code = ch.charCodeAt(0);
       const down = new Uint8Array(6), up = new Uint8Array(6);
-      new DataView(down.buffer).setUint16(0, code, true); down[4] = 1;
-      new DataView(up.buffer).setUint16(0, code, true); up[4] = 0;
+      const dd = new DataView(down.buffer), du = new DataView(up.buffer);
+      dd.setUint16(0, code, true); dd.setUint16(2, 0xffff, true); down[4] = 1;
+      du.setUint16(0, code, true); du.setUint16(2, 0xffff, true); up[4] = 0;
       sendPacket(23, down); sendPacket(23, up);
     }
     kbTrap.value = '';
