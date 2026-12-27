@@ -29,7 +29,7 @@ export const RemotionRoot: React.FC = () => {
           fps={30}
           durationInFrames={110}
           defaultProps={{
-            subtitle: "Remote desktop stripped to bare metal. Arterial latency.",
+            subtitle: "Remote desktop forged in Blood. Arterial speed, zero bloat.",
             style: { backgroundColor: "#09090C" },
           }}
         />

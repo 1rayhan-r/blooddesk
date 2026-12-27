@@ -24,7 +24,7 @@ export const BloodDeskPromo = () => {
         <TransitionSeries.Sequence name="Opening Hook" durationInFrames={110}>
           <OpeningHook
             name="Opening Hook Scene"
-            subtitle="Remote desktop stripped to bare metal. Arterial latency."
+            subtitle="Remote desktop forged in Blood. Arterial speed, zero bloat."
             style={{ backgroundColor: "#09090C" }}
           />
         </TransitionSeries.Sequence>

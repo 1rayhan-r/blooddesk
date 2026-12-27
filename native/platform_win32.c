@@ -110,16 +110,23 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
         return -5;
     }
 
-    // Fast word-wise BGRA -> RGBA swizzle (forces alpha = 0xFF).
-    const uint32_t *src32 = (const uint32_t *)g_bits;
-    uint32_t *dst32 = (uint32_t *)dst;
+    // 64-bit SWAR BGRA -> RGBA swizzle (2 pixels per iteration, forces alpha = 0xFF).
+    // Under Clang -O3 this vectorizes cleanly and cuts loop overhead in half on 3440x1440 frames.
+    const uint64_t *restrict src64 = (const uint64_t *)g_bits;
+    uint64_t *restrict dst64 = (uint64_t *)dst;
     size_t pixels = (size_t)w * (size_t)h;
-    for (size_t i = 0; i < pixels; i++) {
-        uint32_t px = src32[i];
-        uint32_t b = px & 0xFFu;
-        uint32_t g = (px >> 8) & 0xFFu;
-        uint32_t r = (px >> 16) & 0xFFu;
-        dst32[i] = r | (g << 8) | (b << 16) | 0xFF000000u;
+    size_t pairs = pixels >> 1;
+    for (size_t i = 0; i < pairs; i++) {
+        uint64_t v = src64[i];
+        uint64_t rb = ((v & 0x00FF000000FF0000ull) >> 16)
+                    | ((v & 0x000000FF000000FFull) << 16);
+        uint64_t g  = (v & 0x0000FF000000FF00ull);
+        dst64[i] = rb | g | 0xFF000000FF000000ull;
+    }
+    if (pixels & 1u) {
+        uint32_t px = ((const uint32_t *)g_bits)[pixels - 1];
+        ((uint32_t *)dst)[pixels - 1] =
+            ((px & 0x00FF0000u) >> 16) | (px & 0x0000FF00u) | ((px & 0x000000FFu) << 16) | 0xFF000000u;
     }
 
     return (int32_t)need;

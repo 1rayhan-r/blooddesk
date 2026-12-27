@@ -20,15 +20,29 @@ pub fn recv_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, want: u64) -> bool ne
     true
 }
 
-/// Sends an entire byte slice over a TCP socket, handling partial writes cleanly.
-pub fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+/// Sends an entire byte slice over a TCP socket, handling partial writes and non-blocking WouldBlock cleanly.
+pub fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let tx = std.bytes.Bytes.with_capacity(data.len)
     tx.push_bytes(data)
     let sent: u64 = 0
+    let retries: u32 = 0
     while sent < tx.len() {
-        let n = std.sys.Net.send_from(fd, tx, sent)?
-        if n == 0 { break }
-        sent += n
+        let step = try std.sys.Net.send_from(fd, tx, sent)
+        match step {
+            .Ok(n) => {
+                if n == 0 { break }
+                sent += n
+                retries = 0
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock && retries < 200 {
+                    retries += 1
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                } else {
+                    fail err
+                }
+            }
+        }
     }
 }
 
@@ -56,7 +70,7 @@ pub fn send_bdk_packet(
     flags: u8,
     seq: u32,
     payload: [u8],
-) needs { std.sys.Net } fails { std.sys.IoError, blooddesk.proto.ProtoError } {
+) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, blooddesk.proto.ProtoError } {
     let frame = std.bytes.Bytes.with_capacity(blooddesk.proto.HEADER_LEN + payload.len)
     blooddesk.proto.encode_frame_into(mut frame, kind, flags, seq, payload)?
     send_all(fd, frame.view_of())?
@@ -173,7 +187,7 @@ pub fn serve_rendezvous(
 pub fn probe_peer(
     server_addr: str,
     target_device_id: u32,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Random } fails {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails {
     std.sys.IoError,
     std.os.Errno,
     std.Malformed,
@@ -336,6 +350,7 @@ priv fn serve_ws_session(
     let sess = blooddesk.session.SessionState.new()
     sess = sess.step(.ClientHello) ?? sess
     sess = sess.step(.HostChallenge) ?? sess
+    let pin_bytes = std.bytes.of_str(pin)
 
     enc.force_keyframe()
     let qos = blooddesk.codec.QosController.new(target_fps, .DeflateRaw)
@@ -344,18 +359,27 @@ priv fn serve_ws_session(
     let alive = true
 
     while alive {
-        // 1. Drain any incoming WebSocket control/input frames without blocking the frame loop.
-        rx_chunk.clear()
-        let got = std.sys.Net.recv_upto(client, mut rx_chunk, 4096) catch {
-            std.sys.IoError { kind, .. } if kind is .WouldBlock => 0
-            std.sys.IoError { .. } => {
-                alive = false
-                0
+        let loop_t0 = std.perf.now_ns()
+        // 1. Drain all pending WebSocket control/input frames without blocking the frame loop.
+        let draining = true
+        while alive && draining {
+            rx_chunk.clear()
+            let got = std.sys.Net.recv_upto(client, mut rx_chunk, 4096) catch {
+                std.sys.IoError { kind, .. } if kind is .WouldBlock => 0
+                std.sys.IoError { .. } => {
+                    alive = false
+                    0
+                }
+            }
+            if !alive || got == 0 {
+                draining = false
+            } else {
+                ws_buf.push_bytes(rx_chunk.view_of())
+                if got < 4096 { draining = false }
             }
         }
         if !alive { break }
-        if got > 0 {
-            ws_buf.push_bytes(rx_chunk.view_of())
+        if ws_buf.len() >= 2 {
             while ws_buf.len() >= 2 {
                 let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of(), 1_048_576)
                 match move parsed {
@@ -374,8 +398,7 @@ priv fn serve_ws_session(
                             if res is .Ok((hdr, pl)) {
                                 match hdr.kind {
                                     .AuthProof => {
-                                        let supplied = std.text.from_utf8_slice(pl) ?? ""
-                                        if supplied == pin {
+                                        if blooddesk.crypto.ct_eq_bytes(pl, pin_bytes.view_of()) {
                                             sess = sess.step(.SubmitValidAuth { full_control: true }) ?? sess
                                             if !send_ws_bdk_checked(client, .AuthOk, 0, seq, [], mut bdk_frame, mut ws_out) {
                                                 alive = false
@@ -391,10 +414,22 @@ priv fn serve_ws_session(
                                             }
                                         } else {
                                             sess = sess.step(.SubmitInvalidAuth) ?? sess
-                                            let _ = send_ws_bdk_checked(client, .AuthReject, 0, seq, [], mut bdk_frame, mut ws_out)
+                                            let reject_msg = if sess.phase is .LockedOut {
+                                                std.bytes.of_str("locked")
+                                            } else {
+                                                std.bytes.of_str("invalid")
+                                            }
+                                            let _ = send_ws_bdk_checked(client, .AuthReject, 0, seq, reject_msg.view_of(), mut bdk_frame, mut ws_out)
                                             seq += 1
                                             if sess.phase is .LockedOut { alive = false }
                                         }
+                                    }
+                                    .Ping => {
+                                        if !send_ws_bdk_checked(client, .Pong, 0, seq, pl, mut bdk_frame, mut ws_out) {
+                                            alive = false
+                                            break
+                                        }
+                                        seq += 1
                                     }
                                     .MouseMove => {
                                         if sess.can_inject_input() {
@@ -477,12 +512,17 @@ priv fn serve_ws_session(
             }
         }
 
-        let sleep_ns = qos.frame_interval_ns().to_i64()
-        std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns })
+        // Precise frame-pacing: subtract capture+encode elapsed time so we never double-wait.
+        let elapsed_ns = std.perf.now_ns() - loop_t0
+        let target_ns = qos.frame_interval_ns()
+        if elapsed_ns < target_ns {
+            let rem = (target_ns - elapsed_ns).to_i64()
+            std.sys.Clock.sleep(std.time.Duration { ns: rem })
+        }
     }
 }
 
-priv fn send_bytes_quiet(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+priv fn send_bytes_quiet(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
     try {
         send_all(fd, data)?
         true
@@ -497,7 +537,7 @@ priv fn send_bdk_quiet(
     flags: u8,
     seq: u32,
     payload: [u8],
-) -> bool needs { std.sys.Net } {
+) -> bool needs { std.sys.Net, std.sys.Clock } {
     try {
         send_bdk_packet(fd, kind, flags, seq, payload)?
         true
@@ -515,7 +555,7 @@ priv fn send_ws_bdk_checked(
     payload: [u8],
     mut bdk_frame: std.bytes.Bytes,
     mut ws_out: std.bytes.Bytes,
-) -> bool needs { std.sys.Net } {
+) -> bool needs { std.sys.Net, std.sys.Clock } {
     bdk_frame.clear()
     let enc_ok = try blooddesk.proto.encode_frame_into(mut bdk_frame, kind, flags, seq, payload)
     if enc_ok is .Err(_) { return false }

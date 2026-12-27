@@ -11,5 +11,6 @@ blooddesk.exe
 *.wasm
 dist/
 target/
+android/build/
 .DS_Store
 Thumbs.db

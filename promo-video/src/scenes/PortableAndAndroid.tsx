@@ -118,11 +118,11 @@ const PortableAndAndroidInner = ({
           name="Portable Supporting Copy"
           style={{
             fontFamily: displayFont,
-            fontSize: 38,
+            fontSize: 36,
             lineHeight: 1.35,
-            color: "rgba(244, 244, 246, 0.85)",
-            marginTop: 28,
-            maxWidth: 680,
+            color: "rgba(244, 244, 246, 0.86)",
+            marginTop: 26,
+            maxWidth: 700,
             opacity: interpolate(frame, [20, 38], [0, 1], {
               extrapolateLeft: "clamp",
               extrapolateRight: "clamp",
@@ -134,8 +134,9 @@ const PortableAndAndroidInner = ({
             }),
           }}
         >
-          Carry one 1.2 MB portable binary on a thumb drive. Control your PC
-          from Android with direct touch gestures and instant latency.
+          1.2 MB portable Windows host on any USB stick. Native{" "}
+          <strong style={{ color: "#FF3358" }}>28.5 KB signed Android APK</strong>{" "}
+          with TCP_NODELAY and 139 µs C zlib dirty-tile decode.
         </Interactive.Div>
 
         <Interactive.Div
@@ -144,7 +145,7 @@ const PortableAndAndroidInner = ({
             display: "flex",
             flexWrap: "wrap",
             gap: 16,
-            marginTop: 42,
+            marginTop: 40,
             fontFamily: monoFont,
             fontSize: 21,
             letterSpacing: "0.08em",
@@ -162,7 +163,7 @@ const PortableAndAndroidInner = ({
               backgroundColor: "rgba(217, 20, 58, 0.16)",
             }}
           >
-            1.2 MB PORTABLE
+            28.5 KB ANDROID APK
           </span>
           <span
             style={{
@@ -171,7 +172,7 @@ const PortableAndAndroidInner = ({
               backgroundColor: "rgba(14,16,22,0.86)",
             }}
           >
-            ANDROID TOUCH PWA
+            139 µs C ZLIB
           </span>
           <span
             style={{
@@ -180,7 +181,7 @@ const PortableAndAndroidInner = ({
               backgroundColor: "rgba(14,16,22,0.86)",
             }}
           >
-            0 DEPS
+            1.2 MB USB .EXE
           </span>
         </Interactive.Div>
       </div>

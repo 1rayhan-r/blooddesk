@@ -160,15 +160,22 @@ const ClosingCTAInner = ({
         >
           <div
             style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 16,
               fontFamily: monoFont,
-              fontSize: 22,
-              letterSpacing: "0.14em",
-              color: "rgba(244, 244, 246, 0.72)",
+              fontSize: 21,
+              letterSpacing: "0.12em",
+              color: "rgba(244, 244, 246, 0.78)",
             }}
           >
-            1.2 MB SINGLE BINARY · 5.4 MiB RAM · ANDROID + BROWSER · MIT LICENSE
+            <CanvasImage
+              src={staticFile("logo.png")}
+              style={{ width: 34, height: 34, border: "1px solid rgba(217,20,58,0.6)" }}
+            />
+            <span>1.2 MB PORTABLE .EXE · 28.5 KB ANDROID APK · 5.4 MiB RAM · WRITTEN IN BLOOD</span>
           </div>
-          <ArterialPulseLine width={420} delayFrames={20} />
+          <ArterialPulseLine width={320} delayFrames={20} />
         </div>
       </div>
     </>

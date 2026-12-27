@@ -149,10 +149,10 @@ pub fn build_ws_upgrade_response(client_key: str) -> str {
     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
 }
 
-/// Builds a compact HTTP/1.1 200 OK response for a given content type and body.
+/// Builds a compact hardened HTTP/1.1 response with strict security headers.
 pub fn build_http_response(status: str, content_type: str, body: str) -> str {
     let blen = body.len()
-    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $blen\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n$body"
+    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $blen\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\nConnection: close\r\n\r\n$body"
 }
 
 /// Builds the PWA Web App Manifest so Android Chrome can install BloodDesk full-screen.
@@ -161,8 +161,8 @@ pub fn viewer_manifest() -> str {
 }
 
 /// Returns the embedded, zero-dependency, zero-install BloodDesk HTML5 Canvas Web Viewer.
-/// Uses the browser's built-in `DecompressionStream('deflate-raw')` to decode 64x64 dirty tiles
-/// straight from the BloodDesk host WebSocket with zero external JS libraries or CDNs.
+/// Uses parallel `DecompressionStream('deflate-raw')` tile decoding, live RTT ping telemetry,
+/// desktop + Android touch gestures, clipboard push, and tactile darkroom instrument chrome.
 pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
     let head = """
 <!doctype html>
@@ -173,115 +173,291 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
 <meta name="theme-color" content="#D9143A" />
 <meta name="mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="/manifest.webmanifest" />
-<title>BloodDesk · Zero-Install Remote Desktop</title>
+<title>BloodDesk · $device_id_label</title>
 <style>
   :root {
-    --bg: #0b0c10; --panel: #13151d; --border: #242836;
-    --accent: #e11d48; --accent2: #fb7185; --text: #f3f4f6; --muted: #9ca3af;
+    --bg: #09090c;
+    --surface: #121318;
+    --surface-2: #191b22;
+    --hairline: rgba(255, 255, 255, 0.08);
+    --hairline-hi: rgba(255, 255, 255, 0.16);
+    --text: #f3f4f6;
+    --secondary: #a1a6b3;
+    --muted: #6b7280;
+    --crimson: #d9143a;
+    --crimson-hi: #ef234a;
+    --crimson-tint: rgba(217, 20, 58, 0.14);
     --ok: #10b981;
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    background: var(--bg); color: var(--text);
+  html, body {
+    height: 100%; background: var(--bg); color: var(--text);
     font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+    -webkit-font-smoothing: antialiased; overflow: hidden;
   }
+  body { display: flex; flex-direction: column; }
   header {
-    height: 48px; padding: 0 16px; background: var(--panel);
-    border-bottom: 1px solid var(--border);
+    height: 48px; padding: 0 16px; background: var(--surface);
+    border-bottom: 1px solid var(--hairline);
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    flex-shrink: 0;
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .02em; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
-  .dot.live { background: var(--ok); box-shadow: 0 0 12px var(--ok); }
-  .badge { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); background: #1c1f2b; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); }
-  .hud { display: flex; align-items: center; gap: 10px; font-family: ui-monospace, monospace; font-size: 12px; }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .mark { width: 22px; height: 22px; flex-shrink: 0; }
+  .wordmark { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
+  .wordmark span { color: var(--crimson-hi); }
+  .divider { width: 1px; height: 16px; background: var(--hairline); flex-shrink: 0; }
+  .state-wrap { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--secondary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); transition: background-color 180ms var(--ease-out); flex-shrink: 0; }
+  .dot.live { background: var(--ok); }
+  .dot.err { background: var(--crimson-hi); }
+  .hud { display: flex; align-items: center; gap: 8px; }
+  .telemetry {
+    display: flex; align-items: center; gap: 12px;
+    padding: 0 12px; height: 32px;
+    background: var(--bg); border: 1px solid var(--hairline); border-radius: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px; font-variant-numeric: tabular-nums; color: var(--secondary);
+    white-space: nowrap;
+  }
+  .telemetry b { font-weight: 500; color: var(--text); }
+  .t-sep { width: 1px; height: 12px; background: var(--hairline); }
+  .actions { display: flex; align-items: center; gap: 6px; }
   .btn {
-    background: #1c1f2b; color: var(--text); border: 1px solid var(--border);
-    padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600;
+    height: 32px; padding: 0 12px; border-radius: 8px;
+    background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--hairline);
+    font-size: 12px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 140ms var(--ease-out), color 140ms var(--ease-out);
+    user-select: none; white-space: nowrap;
   }
-  .btn:hover { border-color: var(--accent); }
-  .btn.primary { background: var(--accent); border-color: var(--accent); }
-  main { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; background: #07080b; overflow: hidden; }
-  canvas { max-width: 100%; max-height: 100%; object-fit: contain; cursor: crosshair; touch-action: none; box-shadow: 0 20px 60px rgba(0,0,0,.7); outline: none; }
+  .btn:active { transform: scale(0.97); }
+  .btn:focus-visible { outline: 2px solid var(--crimson-hi); outline-offset: 2px; }
+  .btn.active-ctrl { background: var(--crimson-tint); border-color: rgba(217, 20, 58, 0.45); color: #ffd4dc; }
+  .btn.primary { background: var(--crimson); border-color: var(--crimson); color: #fff; font-weight: 600; }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--secondary); }
+  @media (hover: hover) and (pointer: fine) {
+    .btn:hover { background: #20232d; border-color: var(--hairline-hi); }
+    .btn.primary:hover { background: var(--crimson-hi); border-color: var(--crimson-hi); }
+    .btn.active-ctrl:hover { background: rgba(217, 20, 58, 0.22); }
+    .btn.ghost:hover { background: var(--surface-2); color: var(--text); }
+  }
+  main {
+    flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
+    background: #060608; overflow: hidden;
+  }
+  canvas {
+    max-width: 100%; max-height: 100%; object-fit: contain;
+    cursor: crosshair; touch-action: none; outline: none;
+    background: #060608;
+  }
+  canvas.scale-actual { max-width: none; max-height: none; }
+  main.scroll-stage { overflow: auto; align-items: flex-start; justify-content: flex-start; }
   #kbTrap { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
   #overlay {
-    position: absolute; inset: 0; background: rgba(11,12,16,.92);
-    display: flex; align-items: center; justify-content: center; z-index: 10;
+    position: absolute; inset: 0; background: rgba(9, 9, 12, 0.9);
+    display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 10;
+    transition: opacity 200ms var(--ease-out);
   }
+  #overlay.hidden { opacity: 0; pointer-events: none; }
   .card {
-    width: 360px; background: var(--panel); border: 1px solid var(--border);
-    border-radius: 14px; padding: 28px; box-shadow: 0 24px 70px rgba(0,0,0,.65);
+    width: 100%; max-width: 384px; background: var(--surface);
+    border: 1px solid var(--hairline-hi); border-radius: 16px; padding: 24px;
+    transition: transform 220ms var(--ease-out), opacity 220ms var(--ease-out);
   }
-  .card h2 { font-size: 20px; margin-bottom: 6px; }
-  .card p { color: var(--muted); font-size: 13px; margin-bottom: 18px; line-height: 1.45; }
-  input {
-    width: 100%; padding: 11px 12px; border-radius: 8px; background: #0c0e14;
-    border: 1px solid var(--border); color: var(--text); font-size: 16px;
-    font-family: ui-monospace, monospace; letter-spacing: .16em; text-align: center; margin-bottom: 12px;
+  #overlay.hidden .card { transform: scale(0.96); opacity: 0; }
+  .card-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+  .card-logo {
+    width: 40px; height: 40px; border-radius: 10px; background: var(--bg);
+    border: 1px solid var(--hairline-hi);
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  input:focus { outline: none; border-color: var(--accent); }
-  #err { color: var(--accent2); font-size: 12px; min-height: 18px; margin-bottom: 8px; text-align: center; }
+  .card h1 { font-size: 16px; font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
+  .card-sub { font-size: 12px; color: var(--secondary); margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .card-desc { font-size: 13px; line-height: 1.5; color: var(--secondary); margin-bottom: 20px; }
+  .field-label { display: block; font-size: 12px; font-weight: 500; color: var(--secondary); margin-bottom: 8px; }
+  .pin-input {
+    width: 100%; height: 44px; padding: 0 14px; border-radius: 10px;
+    background: var(--bg); border: 1px solid var(--hairline-hi);
+    color: var(--text); font-size: 18px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums; letter-spacing: 0.24em; text-align: center;
+    transition: border-color 150ms var(--ease-out);
+  }
+  .pin-input:focus { outline: none; border-color: var(--crimson-hi); }
+  #err {
+    min-height: 20px; margin: 10px 0 12px; font-size: 12px; color: #ff6b85;
+    text-align: center; font-weight: 500;
+  }
+  .connect-btn { width: 100%; height: 42px; font-size: 13px; border-radius: 10px; }
+  .meta-row {
+    margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--hairline);
+    display: flex; justify-content: space-between; font-size: 11px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .toast {
+    position: fixed; bottom: 16px; right: 16px; z-index: 20;
+    padding: 8px 14px; border-radius: 8px; background: var(--surface-2);
+    border: 1px solid var(--hairline-hi); color: var(--text); font-size: 12px;
+    opacity: 0; transform: translateY(8px); pointer-events: none;
+    transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  @media (max-width: 960px) {
+    header { padding: 0 10px; gap: 8px; }
+    .telemetry .hide-sm, .divider.hide-sm, .btn.hide-sm { display: none; }
+    .telemetry { padding: 0 8px; gap: 8px; font-size: 11px; }
+    .btn { padding: 0 9px; font-size: 11px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; }
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <span id="statusDot" class="dot"></span>
-    <span>BloodDesk</span>
-    <span class="badge">ID $device_id_label</span>
+    <svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <rect x="1" y="1" width="30" height="30" rx="6" fill="#09090C" stroke="rgba(255,255,255,0.14)"/>
+      <path d="M15 5.5L8.2 15.2H15V5.5Z" fill="#D9143A"/>
+      <path d="M17 5.5V15.2H23.8L17 5.5Z" fill="#FF3358"/>
+      <path d="M8.2 17.2C8.2 21.8 11.2 25.3 15 26V17.2H8.2Z" fill="#A10E2B"/>
+      <path d="M17 17.2V26C20.8 25.3 23.8 21.8 23.8 17.2H17Z" fill="#D9143A"/>
+    </svg>
+    <span class="wordmark"><span>Blood</span>Desk</span>
+    <span class="divider hide-sm"></span>
+    <div class="state-wrap">
+      <span id="statusDot" class="dot"></span>
+      <span id="hostId">$device_id_label</span>
+    </div>
   </div>
   <div class="hud">
-    <span class="badge" id="fps">-- FPS</span>
-    <span class="badge" id="bw">-- KB/s</span>
-    <span class="badge" id="tiles">0 tiles</span>
-    <button class="btn" id="ctrlBtn">Control: ON</button>
-    <button class="btn" id="kbBtn">Keys</button>
-    <button class="btn" id="fsBtn">Fullscreen</button>
+    <div class="telemetry" aria-label="Stream telemetry">
+      <span><b id="fps">--</b> fps</span>
+      <span class="t-sep"></span>
+      <span><b id="rtt">--</b> ms</span>
+      <span class="t-sep hide-sm"></span>
+      <span class="hide-sm"><b id="bw">--</b> KB/s</span>
+      <span class="t-sep hide-sm"></span>
+      <span class="hide-sm"><b id="tiles">0</b> tiles</span>
+    </div>
+    <div class="actions">
+      <button class="btn active-ctrl" id="ctrlBtn" type="button">Control</button>
+      <button class="btn hide-sm" id="clipBtn" type="button" title="Send clipboard to host">Clip</button>
+      <button class="btn hide-sm" id="scaleBtn" type="button" title="Toggle Fit / 1:1">Fit</button>
+      <button class="btn" id="kbBtn" type="button" title="Toggle keyboard">Keys</button>
+      <button class="btn" id="fsBtn" type="button">Full</button>
+      <button class="btn ghost" id="discBtn" type="button" style="display:none">Close</button>
+    </div>
   </div>
 </header>
-<main>
+<main id="stage">
   <canvas id="screen" tabindex="0" width="$screen_w" height="$screen_h"></canvas>
   <input id="kbTrap" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Mobile keyboard input" />
   <div id="overlay">
-    <div class="card">
-      <h2>Connect to BloodDesk</h2>
-      <p>Zero-install dirty-tile GPU stream powered by Blood. Enter the host session PIN to view and control this desktop.</p>
-      <input id="pinInput" type="password" placeholder="SESSION PIN" autofocus />
-      <div id="err"></div>
-      <button class="btn primary" style="width:100%;padding:10px" id="connectBtn">Connect Live</button>
+    <div class="card" role="dialog" aria-labelledby="dlgTitle">
+      <div class="card-head">
+        <div class="card-logo">
+          <svg width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path d="M15 4.5L7.5 15.2H15V4.5Z" fill="#D9143A"/>
+            <path d="M17 4.5V15.2H24.5L17 4.5Z" fill="#FF3358"/>
+            <path d="M7.5 17.2C7.5 22.3 10.8 26.2 15 27V17.2H7.5Z" fill="#A10E2B"/>
+            <path d="M17 17.2V27C21.2 26.2 24.5 22.3 24.5 17.2H17Z" fill="#D9143A"/>
+          </svg>
+        </div>
+        <div>
+          <h1 id="dlgTitle">Connect to host</h1>
+          <div class="card-sub">ID $device_id_label · ${screen_w}×${screen_h}</div>
+        </div>
+      </div>
+      <p class="card-desc">Direct 64×64 dirty-tile stream decoded natively by your browser. Enter the session PIN shown on the host console.</p>
+      <label class="field-label" for="pinInput">Session PIN</label>
+      <input class="pin-input" id="pinInput" type="password" inputmode="numeric" autocomplete="one-time-code" placeholder="••••••" autofocus />
+      <div id="err" role="alert"></div>
+      <button class="btn primary connect-btn" id="connectBtn" type="button">Connect live</button>
+      <div class="meta-row">
+        <span>BDK1 · DeflateRaw</span>
+        <span>3-try lockout active</span>
+      </div>
     </div>
   </div>
 </main>
+<div class="toast" id="toast" role="status"></div>
 <script>
 (() => {
+  const stage = document.getElementById('stage');
   const canvas = document.getElementById('screen');
-  const ctx = canvas.getContext('2d', { alpha: false });
+  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
   const overlay = document.getElementById('overlay');
   const pinInput = document.getElementById('pinInput');
   const errEl = document.getElementById('err');
   const dot = document.getElementById('statusDot');
   const fpsEl = document.getElementById('fps');
+  const rttEl = document.getElementById('rtt');
   const bwEl = document.getElementById('bw');
   const tilesEl = document.getElementById('tiles');
   const ctrlBtn = document.getElementById('ctrlBtn');
+  const clipBtn = document.getElementById('clipBtn');
+  const scaleBtn = document.getElementById('scaleBtn');
   const kbBtn = document.getElementById('kbBtn');
   const kbTrap = document.getElementById('kbTrap');
   const fsBtn = document.getElementById('fsBtn');
+  const discBtn = document.getElementById('discBtn');
+  const toastEl = document.getElementById('toast');
 
   let ws = null;
+  let pingTimer = 0;
+  let toastTimer = 0;
   let allowControl = true;
+  let actualScale = false;
   let frames = 0, bytesRx = 0, lastStat = performance.now();
   let lastMoveSent = 0;
+  let decoding = false;
+  let pendingFrame = null;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1800);
+  }
 
   ctrlBtn.onclick = () => {
     allowControl = !allowControl;
-    ctrlBtn.textContent = allowControl ? 'Control: ON' : 'View Only';
+    ctrlBtn.textContent = allowControl ? 'Control' : 'View only';
+    ctrlBtn.classList.toggle('active-ctrl', allowControl);
+  };
+  scaleBtn.onclick = () => {
+    actualScale = !actualScale;
+    canvas.classList.toggle('scale-actual', actualScale);
+    stage.classList.toggle('scroll-stage', actualScale);
+    scaleBtn.textContent = actualScale ? '1:1' : 'Fit';
   };
   kbBtn.onclick = () => { kbTrap.focus(); };
   fsBtn.onclick = () => {
-    if (!document.fullscreenElement) canvas.requestFullscreen().catch(() => {});
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
     else document.exitFullscreen().catch(() => {});
+  };
+  clipBtn.onclick = async () => {
+    if (!allowControl || !ws || ws.readyState !== 1) return;
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (txt) {
+        sendPacket(24, new TextEncoder().encode(txt));
+        showToast('Clipboard synced');
+      }
+    } catch {
+      const manual = prompt('Send text to host clipboard:');
+      if (manual) {
+        sendPacket(24, new TextEncoder().encode(manual));
+        showToast('Clipboard synced');
+      }
+    }
+  };
+  discBtn.onclick = () => {
+    if (ws) ws.close();
   };
 
   async function inflateRaw(u8) {
@@ -303,8 +479,10 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
       canvas.width = w;
       canvas.height = h;
     }
+
     let pos = payloadOff + 8;
     const end = payloadOff + payloadLen;
+    const ops = [];
     for (let i = 0; i < dirty && pos + 14 <= end; i++) {
       const tx = dv.getUint16(pos, true);
       const ty = dv.getUint16(pos + 2, true);
@@ -316,21 +494,51 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
       if (pos + dlen > end) break;
       const x0 = tx * tileSz, y0 = ty * tileSz;
       if (enc === 0 && dlen === 4) {
-        const r = dv.getUint8(pos), g = dv.getUint8(pos + 1), b = dv.getUint8(pos + 2);
-        ctx.fillStyle = 'rgb(' + r + ',' + g + ',' + b + ')';
-        ctx.fillRect(x0, y0, tw, th);
+        ops.push({ enc: 0, x0, y0, tw, th, r: dv.getUint8(pos), g: dv.getUint8(pos + 1), b: dv.getUint8(pos + 2) });
       } else if (enc === 1) {
-        const raw = new Uint8ClampedArray(dv.buffer, dv.byteOffset + pos, dlen);
-        ctx.putImageData(new ImageData(raw, tw, th), x0, y0);
+        ops.push({ enc: 1, x0, y0, tw, th, raw: new Uint8ClampedArray(dv.buffer, dv.byteOffset + pos, dlen) });
       } else if (enc === 2) {
         const comp = new Uint8Array(dv.buffer, dv.byteOffset + pos, dlen);
-        const raw = await inflateRaw(comp);
-        ctx.putImageData(new ImageData(new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength), tw, th), x0, y0);
+        ops.push({ enc: 2, x0, y0, tw, th, promise: inflateRaw(comp) });
       }
       pos += dlen;
     }
+
+    // Parallel decompression cuts heavy-frame decode latency dramatically.
+    const inflates = [];
+    for (const op of ops) {
+      if (op.enc === 2) inflates.push(op.promise.then((raw) => { op.raw = new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength); }));
+    }
+    if (inflates.length > 0) await Promise.all(inflates);
+
+    for (const op of ops) {
+      if (op.enc === 0) {
+        ctx.fillStyle = 'rgb(' + op.r + ',' + op.g + ',' + op.b + ')';
+        ctx.fillRect(op.x0, op.y0, op.tw, op.th);
+      } else if (op.raw) {
+        ctx.putImageData(new ImageData(op.raw, op.tw, op.th), op.x0, op.y0);
+      }
+    }
     frames++;
-    tilesEl.textContent = dirty + ' dirty';
+    tilesEl.textContent = String(dirty);
+  }
+
+  async function processFrameQueue(dv, plen) {
+    if (decoding) {
+      pendingFrame = { dv, plen };
+      return;
+    }
+    decoding = true;
+    try {
+      await decodeTileFrame(dv, 16, plen);
+      while (pendingFrame) {
+        const next = pendingFrame;
+        pendingFrame = null;
+        await decodeTileFrame(next.dv, 16, next.plen);
+      }
+    } finally {
+      decoding = false;
+    }
   }
 
   function sendPacket(kind, payloadBytes) {
@@ -344,6 +552,13 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
     dv.setUint32(12, payloadBytes.length, true);
     out.set(payloadBytes, 16);
     ws.send(out);
+  }
+
+  function sendPing() {
+    if (!ws || ws.readyState !== 1) return;
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setFloat64(0, performance.now(), true);
+    sendPacket(40, b);
   }
 
   function connect() {
@@ -368,24 +583,38 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
       const kind = dv.getUint8(4);
       const plen = dv.getUint32(12, true);
       if (kind === 5) {
-        overlay.style.display = 'none';
+        overlay.classList.add('hidden');
+        discBtn.style.display = 'inline-flex';
+        dot.classList.remove('err');
         dot.classList.add('live');
         canvas.focus();
+        sendPing();
+        clearInterval(pingTimer);
+        pingTimer = setInterval(sendPing, 2000);
       } else if (kind === 6) {
-        errEl.textContent = 'Invalid session PIN';
+        const msg = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
+        errEl.textContent = msg === 'locked' ? 'Session locked after 3 invalid attempts' : 'Invalid session PIN';
+        dot.classList.add('err');
+        pinInput.select();
+      } else if (kind === 41 && plen >= 8) {
+        const sent = dv.getFloat64(16, true);
+        const ms = Math.max(0.1, performance.now() - sent);
+        rttEl.textContent = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
       } else if (kind === 10 || kind === 11) {
-        await decodeTileFrame(dv, 16, plen);
+        await processFrameQueue(dv, plen);
       }
       const now = performance.now();
       if (now - lastStat >= 1000) {
-        fpsEl.textContent = frames + ' FPS';
-        bwEl.textContent = Math.round(bytesRx / 1024) + ' KB/s';
+        fpsEl.textContent = String(frames);
+        bwEl.textContent = String(Math.round(bytesRx / 1024));
         frames = 0; bytesRx = 0; lastStat = now;
       }
     };
     ws.onclose = () => {
+      clearInterval(pingTimer);
       dot.classList.remove('live');
-      overlay.style.display = 'flex';
+      discBtn.style.display = 'none';
+      overlay.classList.remove('hidden');
     };
   }
 
@@ -401,7 +630,7 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
   canvas.addEventListener('mousemove', (e) => {
     if (!allowControl) return;
     const now = performance.now();
-    if (now - lastMoveSent < 16) return;
+    if (now - lastMoveSent < 12) return;
     lastMoveSent = now;
     const [x, y] = mapCoords(e);
     const b = new Uint8Array(8);
@@ -410,15 +639,16 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
     dv.setUint16(4, canvas.width, true); dv.setUint16(6, canvas.height, true);
     sendPacket(20, b);
   });
+  function mapMouseButton(b) { return b === 2 ? 1 : (b === 1 ? 2 : 0); }
   canvas.addEventListener('mousedown', (e) => {
     if (!allowControl) return;
     e.preventDefault(); canvas.focus();
-    sendPacket(21, new Uint8Array([e.button, 1]));
+    sendPacket(21, new Uint8Array([mapMouseButton(e.button), 1]));
   });
   canvas.addEventListener('mouseup', (e) => {
     if (!allowControl) return;
     e.preventDefault();
-    sendPacket(21, new Uint8Array([e.button, 0]));
+    sendPacket(21, new Uint8Array([mapMouseButton(e.button), 0]));
   });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('wheel', (e) => {
@@ -473,8 +703,8 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
       sendMovePt(t.clientX, t.clientY);
       lpTimer = setTimeout(() => {
         if (!tMoved) {
-          sendPacket(21, new Uint8Array([2, 1]));
-          sendPacket(21, new Uint8Array([2, 0]));
+          sendPacket(21, new Uint8Array([1, 1]));
+          sendPacket(21, new Uint8Array([1, 0]));
           tMoved = true;
         }
       }, 450);
@@ -490,7 +720,7 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
     if (e.touches.length === 1) {
       const t = e.touches[0];
       if (Math.hypot(t.clientX - tX, t.clientY - tY) > 8) { tMoved = true; clearTimeout(lpTimer); }
-      if (now - lastMoveSent >= 16) { lastMoveSent = now; sendMovePt(t.clientX, t.clientY); }
+      if (now - lastMoveSent >= 12) { lastMoveSent = now; sendMovePt(t.clientX, t.clientY); }
     } else if (e.touches.length === 2) {
       const midY = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
       const dy = midY - t2Y;
@@ -503,7 +733,7 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
       }
     }
   }, { passive: false });
-  canvas.addEventListener('touchend', (e) => {
+  canvas.addEventListener('touchend', () => {
     clearTimeout(lpTimer);
     if (!allowControl) return;
     if (!tMoved && performance.now() - tStart < 450) {

@@ -2,19 +2,23 @@
   <img src="assets/hero-banner.png" alt="BloodDesk — Zero-Install Remote Desktop in Blood" width="100%" />
 </p>
 
+<p align="center">
+  <img src="assets/logo.png" alt="BloodDesk Logo" width="84" />
+</p>
+
 <h1 align="center">BloodDesk</h1>
 
 <p align="center">
-  <strong>Ultra-fast, memory-safe remote desktop engine, unified Rendezvous/Relay server, and zero-install browser viewer written in <a href="https://blood-lang.org">Blood</a>.</strong>
+  <strong>Ultra-fast, memory-safe portable remote desktop engine, native <code>28.5 KB</code> Android APK, unified Rendezvous/Relay server, and zero-install browser viewer written in <a href="https://blood-lang.org">Blood</a>.</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/language-Blood_v0.0.24-e11d48?style=for-the-badge" alt="Blood v0.0.24" />
-  <img src="https://img.shields.io/badge/binary-1.2_MB-10b981?style=for-the-badge" alt="1.2 MB Single Binary" />
+  <img src="https://img.shields.io/badge/portable_exe-1.2_MB-10b981?style=for-the-badge" alt="1.2 MB Portable Binary" />
+  <img src="https://img.shields.io/badge/android_apk-28.5_KB-d9143a?style=for-the-badge" alt="28.5 KB Native Android APK" />
   <img src="https://img.shields.io/badge/idle_RAM-5.4_MiB-0ea5e9?style=for-the-badge" alt="5.4 MiB Startup RSS" />
   <img src="https://img.shields.io/badge/core_unsafe-0_lines-8b5cf6?style=for-the-badge" alt="Zero Unsafe Core" />
   <img src="https://img.shields.io/badge/verify-Model_Checked-f59e0b?style=for-the-badge" alt="Formally Model Checked" />
-  <img src="https://img.shields.io/badge/license-MIT-64748b?style=for-the-badge" alt="MIT License" />
 </p>
 
 ---
@@ -34,9 +38,9 @@ A single **`1.2 MB`** native executable includes:
 
 | Dimension | BloodDesk (Blood) | RustDesk (Rust + Flutter) | AnyDesk (C++ Proprietary) |
 | :--- | :---: | :---: | :---: |
-| **Executable Size** | **~1.2 MB** (all-in-one) | ~35–60 MB | ~15–20 MB |
+| **Executable Size** | **~1.2 MB** portable + **28.5 KB** Android APK | ~35–60 MB | ~15–20 MB |
 | **Idle Memory (RSS)** | **5.4 MiB** | ~180–350 MiB | ~80–150 MiB |
-| **Viewer Install Required** | **No** (built-in HTML5 Canvas viewer) | Yes (Desktop/Mobile app) | Yes (Desktop/Mobile app) |
+| **Viewer Install Required** | **No** (embedded HTML5 PWA + native **28.5 KB APK**) | Yes (Desktop/Mobile app) | Yes (Desktop/Mobile app) |
 | **Rendezvous + Relay Server** | **1 unified binary** (`blooddesk server`) | 2 binaries (`hbbs` + `hbbr`) | Proprietary cloud |
 | **Core Memory Safety** | **0 `unsafe` in Blood core** | Rust + C/C++/Dart FFI | Unmanaged C++ |
 | **Formal State Verification** | **Exhaustive `pkg/verify` model check** | Unit tests | Closed source |
@@ -52,9 +56,24 @@ Start `blooddesk host` and open the URL from any browser on your LAN — no clie
   <img src="assets/web-viewer-preview.png" alt="BloodDesk Zero-Install Web Viewer" width="100%" />
 </p>
 
-- **Real-time telemetry HUD:** live FPS, KB/s bandwidth, dirty tile count, one-click `Control: ON / View Only` toggle, and Fullscreen mode.
-- **Native browser decompression:** dirty 64×64 tiles use raw DEFLATE (`level 1`) decoded natively by `DecompressionStream('deflate-raw')` and blitted straight onto an HTML5 `<canvas>` with zero third-party scripts.
-- **PIN-protected with brute-force lockout:** 3 consecutive invalid PINs transition the verified session state machine to `LockedOut`.
+- **Real-time telemetry HUD:** live FPS, measured RTT `ms`, KB/s bandwidth, dirty tile count, Clipboard push, `Fit / 1:1`, `Control / View only`, mobile `Keys`, and Fullscreen mode.
+- **Parallel native browser decompression:** dirty 64×64 tiles decompress concurrently via `Promise.all` + `DecompressionStream('deflate-raw')` onto an HTML5 `<canvas>` with zero third-party scripts and hardened CSP / `X-Frame-Options` headers.
+- **Constant-time PIN authentication & brute-force lockout:** `ct_eq_bytes` prevents timing side-channels, and 3 consecutive invalid PINs transition the verified session state machine to `LockedOut`.
+
+---
+
+## Native Android Client (`28.5 KB` Signed APK)
+
+BloodDesk ships a zero-dependency native Android client in [`android/`](android/) — **no AndroidX, no Flutter, no Compose, no OkHttp** — compiling directly with Android SDK `aapt2` + `d8` + `apksigner` into a **`28.5 KB`** APK (`>1,200×` smaller than RustDesk's ~35 MB APK):
+
+- **Direct `TCP_NODELAY` WebSocket + BDK1 binary transport** with live RTT `ms` ping/pong telemetry.
+- **Native C `zlib` (`Inflater(true)`) + tile-granular dirty-rect GPU blitting** onto `SurfaceView` (`139 µs` live `3440×1440` delta decode).
+- **Direct touch gestures:** 1-finger drag = cursor move, tap = left-click, long-press (haptic) or `R-Click` button = right-click, 2-finger vertical drag = scroll, `Keys` = soft keyboard.
+
+```powershell
+# Build & sign blooddesk-android.apk locally (Android SDK 34 + JDK 17)
+powershell -ExecutionPolicy Bypass -File android/build.ps1
+```
 
 ---
 

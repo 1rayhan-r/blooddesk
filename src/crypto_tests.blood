@@ -51,3 +51,13 @@ test "aead channel seals opens and blocks replay or tampering" {
     let tampered = try client.open(1, seq2, aad.view_of(), sealed2.view_of(), mut opened)
     assert tampered is .Err(.AuthFailed)
 }
+
+test "constant time byte equality rejects mismatches and length diffs" {
+    let a = std.bytes.of_str("482917")
+    let b = std.bytes.of_str("482917")
+    let c = std.bytes.of_str("482918")
+    let d = std.bytes.of_str("48291")
+    assert ct_eq_bytes(a.view_of(), b.view_of())
+    assert !ct_eq_bytes(a.view_of(), c.view_of())
+    assert !ct_eq_bytes(a.view_of(), d.view_of())
+}
