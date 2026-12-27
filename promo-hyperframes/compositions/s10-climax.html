@@ -1,0 +1,491 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Instrument Serif";
+      font-style: normal;
+      font-weight: 400;
+      src: url("assets/fonts/instrument-serif.woff2") format("woff2");
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      font-style: normal;
+      font-weight: 400 700;
+      src: url("assets/fonts/jetbrains-mono.woff2") format("woff2");
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      font-family: "JetBrains Mono", monospace;
+    }
+
+    /* ---- BEATS 1 & 2: ANDROID APK (0.0-2.0s) & IDLE RAM (2.0-3.4s) ---- */
+    #s10-metrics {
+      position: absolute;
+      inset: 0;
+    }
+    .s10-hdr-l {
+      position: absolute;
+      top: 102px;
+      left: 140px;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.11em;
+      color: #ff2c28;
+    }
+    .s10-hdr-r {
+      position: absolute;
+      top: 102px;
+      right: 140px;
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: 0.09em;
+      color: #d6d2cc;
+    }
+    #s10-line-top {
+      position: absolute;
+      top: 144px;
+      left: 140px;
+      right: 140px;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.18);
+    }
+    #s10-tick {
+      position: absolute;
+      top: 142px;
+      left: 140px;
+      width: 66px;
+      height: 4px;
+      background: #ff2420;
+    }
+
+    #s10-num-stage {
+      position: absolute;
+      top: 224px;
+      left: 0;
+      right: 0;
+      height: 360px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .s10-big-num {
+      position: absolute;
+      display: flex;
+      align-items: baseline;
+      gap: 20px;
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      line-height: 0.88;
+    }
+    .s10-red-val {
+      font-size: 386px;
+      color: #ff1e1a;
+      -webkit-text-stroke: 2.2px rgba(255, 32, 24, 0.85);
+      text-shadow:
+        0 0 30px rgba(255, 24, 20, 0.92),
+        0 0 78px rgba(220, 12, 18, 0.58),
+        0 0 144px rgba(170, 0, 12, 0.36);
+    }
+    .s10-red-unit {
+      font-size: 162px;
+      color: #ff2822;
+      -webkit-text-stroke: 1.4px rgba(255, 36, 28, 0.78);
+      text-shadow: 0 0 24px rgba(255, 24, 20, 0.82);
+    }
+
+    #s10-bars {
+      position: absolute;
+      left: 140px;
+      right: 140px;
+      bottom: 126px;
+      display: flex;
+      flex-direction: column;
+      gap: 44px;
+    }
+    .s10-bar-block {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .s10-bar-meta {
+      position: relative;
+      height: 28px;
+      font-size: 21px;
+      letter-spacing: 0.08em;
+    }
+    .s10-meta-row {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .s10-muted { color: #8c8786; font-weight: 500; }
+    .s10-bright { color: #f5f2ec; font-weight: 700; }
+    .s10-red-txt { color: #ff302c; font-weight: 700; }
+
+    .s10-track {
+      position: relative;
+      height: 46px;
+      border: 1px solid rgba(255, 42, 36, 0.22);
+      background: rgba(18, 5, 6, 0.45);
+      display: flex;
+      align-items: center;
+    }
+    #s10-bar-old {
+      height: 100%;
+      width: 96%;
+      background: rgba(118, 16, 22, 0.72);
+      border-right: 2px solid rgba(220, 42, 46, 0.65);
+      transform-origin: left center;
+    }
+    #s10-bar-new-apk {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 2.2%;
+      background: linear-gradient(90deg, #e01414, #ff3022);
+      box-shadow: 0 0 26px rgba(255, 30, 22, 0.9), 0 0 58px rgba(210, 12, 18, 0.45);
+      transform-origin: left center;
+    }
+    #s10-bar-new-ram {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 8.2%;
+      background: linear-gradient(90deg, #e01414, #ff3022);
+      box-shadow: 0 0 26px rgba(255, 30, 22, 0.9), 0 0 58px rgba(210, 12, 18, 0.45);
+      transform-origin: left center;
+    }
+    #s10-inline-apk {
+      position: absolute;
+      left: calc(2.2% + 22px);
+      font-size: 23px;
+      font-weight: 700;
+      color: #f5f2ec;
+    }
+    #s10-inline-ram {
+      position: absolute;
+      left: calc(8.2% + 22px);
+      font-size: 23px;
+      font-weight: 700;
+      color: #f5f2ec;
+    }
+
+    /* ---- BEAT 3: 4-QUADRANT CROSSHAIR SLAM (3.40 - 4.80s) ---- */
+    #s10-quad {
+      position: absolute;
+      inset: 0;
+    }
+    #s10-xhair-h {
+      position: absolute;
+      left: 160px;
+      right: 160px;
+      top: 540px;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.22);
+      transform-origin: center center;
+    }
+    #s10-xhair-v {
+      position: absolute;
+      top: 160px;
+      bottom: 160px;
+      left: 960px;
+      width: 1px;
+      background: rgba(255, 255, 255, 0.22);
+      transform-origin: center center;
+    }
+    #s10-xhair-dot {
+      position: absolute;
+      left: 954px;
+      top: 534px;
+      width: 12px;
+      height: 12px;
+      background: #ff2420;
+      box-shadow: 0 0 18px rgba(255, 30, 22, 0.95);
+    }
+    .s10-qcell {
+      position: absolute;
+      width: 720px;
+      height: 340px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    #s10-q0 { left: 190px; top: 180px; }
+    #s10-q1 { right: 190px; top: 180px; }
+    #s10-q2 { left: 190px; bottom: 170px; }
+    #s10-q3 { right: 190px; bottom: 170px; }
+    .s10-qnum {
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      font-size: 234px;
+      line-height: 0.9;
+      color: #ff1e1a;
+      -webkit-text-stroke: 1.8px rgba(255, 32, 24, 0.82);
+      text-shadow:
+        0 0 26px rgba(255, 24, 20, 0.9),
+        0 0 68px rgba(220, 12, 18, 0.55);
+    }
+    .s10-qsub {
+      margin-top: 14px;
+      font-size: 21px;
+      font-weight: 500;
+      letter-spacing: 0.14em;
+      color: #d6d2cc;
+    }
+    #s10-collapse-dash {
+      position: absolute;
+      left: 860px;
+      top: 538px;
+      width: 200px;
+      height: 4px;
+      background: #ff2420;
+      box-shadow: 0 0 20px rgba(255, 28, 22, 0.95);
+      transform-origin: center center;
+    }
+
+    /* ---- BEAT 4: FINAL MONOLITHIC END CARD (4.80 - 7.00s) ---- */
+    #s10-end {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    #s10-end-brand {
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      font-size: 332px;
+      font-weight: 400;
+      line-height: 0.88;
+      letter-spacing: -0.012em;
+      color: #ff1d19;
+      -webkit-text-stroke: 2.2px rgba(255, 32, 24, 0.88);
+      text-shadow:
+        0 0 30px rgba(255, 26, 22, 0.92),
+        0 0 80px rgba(225, 14, 18, 0.6),
+        0 0 156px rgba(175, 0, 12, 0.38);
+      white-space: nowrap;
+    }
+    #s10-end-dash {
+      margin-top: 34px;
+      width: 196px;
+      height: 3px;
+      background: #ff2420;
+      box-shadow: 0 0 18px rgba(255, 26, 22, 0.92);
+      transform-origin: center center;
+    }
+    #s10-end-tag {
+      margin-top: 34px;
+      font-size: 29px;
+      font-weight: 500;
+      letter-spacing: 0.22em;
+      color: #f0ede8;
+    }
+    #s10-end-ver {
+      margin-top: 18px;
+      font-size: 21px;
+      font-weight: 400;
+      letter-spacing: 0.14em;
+      color: #847f7d;
+    }
+  </style>
+  <div id="root" data-composition-id="s10-climax" data-width="1920" data-height="1080">
+    <!-- BEATS 1 & 2: ANDROID APK -> IDLE RAM -->
+    <div id="s10-metrics">
+      <div id="s10-hl-apk" class="s10-hdr-l">ANDROID APK</div>
+      <div id="s10-hr-apk" class="s10-hdr-r">370× SMALLER</div>
+      <div id="s10-hl-ram" class="s10-hdr-l">IDLE RAM</div>
+      <div id="s10-hr-ram" class="s10-hdr-r">ZERO-GC RUNTIME</div>
+      <div id="s10-line-top"></div>
+      <div id="s10-tick"></div>
+
+      <div id="s10-num-stage">
+        <div id="s10-num-apk" class="s10-big-num">
+          <span class="s10-red-val">77.3</span>
+          <span class="s10-red-unit">KB</span>
+        </div>
+        <div id="s10-num-ram" class="s10-big-num">
+          <span class="s10-red-val">5.4</span>
+          <span class="s10-red-unit">MB</span>
+        </div>
+      </div>
+
+      <div id="s10-bars">
+        <div class="s10-bar-block">
+          <div class="s10-bar-meta">
+            <div id="s10-m-old-apk" class="s10-meta-row">
+              <span class="s10-muted">RUSTDESK APK</span>
+              <span class="s10-muted">27.98 MB</span>
+            </div>
+            <div id="s10-m-old-ram" class="s10-meta-row">
+              <span class="s10-muted">RUSTDESK IDLE</span>
+              <span class="s10-muted">68.4 MB</span>
+            </div>
+          </div>
+          <div class="s10-track">
+            <div id="s10-bar-old"></div>
+          </div>
+        </div>
+
+        <div class="s10-bar-block">
+          <div class="s10-bar-meta">
+            <div id="s10-m-new-apk" class="s10-meta-row">
+              <span class="s10-bright">BLOODDESK APK</span>
+              <span class="s10-red-txt">370× SMALLER</span>
+            </div>
+            <div id="s10-m-new-ram" class="s10-meta-row">
+              <span class="s10-bright">BLOODDESK IDLE</span>
+              <span class="s10-red-txt">12.6× LESS</span>
+            </div>
+          </div>
+          <div class="s10-track">
+            <div id="s10-bar-new-apk"></div>
+            <span id="s10-inline-apk">77.3 KB</span>
+            <div id="s10-bar-new-ram"></div>
+            <span id="s10-inline-ram">5.4 MB</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- BEAT 3: 4-QUADRANT CROSSHAIR -->
+    <div id="s10-quad">
+      <div id="s10-xhair-h" data-layout-ignore></div>
+      <div id="s10-xhair-v" data-layout-ignore></div>
+      <div id="s10-xhair-dot" data-layout-ignore></div>
+      <div id="s10-q0" class="s10-qcell">
+        <div class="s10-qnum">17.3×</div>
+        <div class="s10-qsub">SMALLER BINARY</div>
+      </div>
+      <div id="s10-q1" class="s10-qcell">
+        <div class="s10-qnum">370×</div>
+        <div class="s10-qsub">LIGHTER ANDROID APK</div>
+      </div>
+      <div id="s10-q2" class="s10-qcell">
+        <div class="s10-qnum">52 FPS</div>
+        <div class="s10-qsub">4G H.264 GPU STREAM</div>
+      </div>
+      <div id="s10-q3" class="s10-qcell">
+        <div class="s10-qnum">12.6×</div>
+        <div class="s10-qsub">LESS IDLE RAM</div>
+      </div>
+      <div id="s10-collapse-dash" data-layout-ignore></div>
+    </div>
+
+    <!-- BEAT 4: FINAL END CARD -->
+    <div id="s10-end">
+      <div id="s10-end-brand">BLOODDESK</div>
+      <div id="s10-end-dash"></div>
+      <div id="s10-end-tag">written in blood</div>
+      <div id="s10-end-ver">v0.8.0 &nbsp;·&nbsp; github.com/Dafenxz0/blooddesk</div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+
+      // Initialize later stages hidden
+      gsap.set(["#s10-hl-ram", "#s10-hr-ram", "#s10-num-ram", "#s10-m-old-ram", "#s10-m-new-ram", "#s10-bar-new-ram", "#s10-inline-ram"], { opacity: 0 });
+      gsap.set(["#s10-quad", "#s10-end", "#s10-collapse-dash"], { opacity: 0 });
+      gsap.set("#s10-xhair-dot", { rotation: 45 });
+
+      // ---- 0.00 - 1.98s: POST-SILENCE DETONATION -> ANDROID APK (77.3 KB) ----
+      tl.fromTo(
+        "#s10-num-apk",
+        { opacity: 0, scale: 1.12, filter: "blur(14px)" },
+        { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.16, ease: "power4.out" },
+        0,
+      );
+      tl.fromTo("#s10-bar-old", { scaleX: 0 }, { scaleX: 1, duration: 0.28, ease: "power3.out" }, 0.02);
+      tl.fromTo("#s10-bar-new-apk", { scaleX: 0 }, { scaleX: 1, duration: 0.24, ease: "expo.out" }, 0.14);
+      tl.fromTo("#s10-inline-apk", { opacity: 0, x: -10 }, { opacity: 1, x: 0, duration: 0.18, ease: "power3.out" }, 0.24);
+
+      // ---- 1.85 - 2.00s: Morph cleanly into IDLE RAM (5.4 MB) ----
+      tl.to("#s10-bar-old", { scaleX: 0.28, duration: 0.16, ease: "power2.in" }, 1.82);
+      tl.to(["#s10-hl-apk", "#s10-hr-apk", "#s10-m-old-apk", "#s10-m-new-apk", "#s10-bar-new-apk", "#s10-inline-apk"], { opacity: 0, duration: 0.12 }, 1.88);
+      tl.to("#s10-num-apk", { opacity: 0, scale: 0.92, filter: "blur(10px)", duration: 0.14, ease: "power2.in" }, 1.88);
+
+      tl.fromTo(["#s10-hl-ram", "#s10-hr-ram", "#s10-m-old-ram", "#s10-m-new-ram"], { opacity: 0 }, { opacity: 1, duration: 0.14 }, 1.98);
+      tl.fromTo(
+        "#s10-num-ram",
+        { opacity: 0, scale: 1.1, filter: "blur(10px)" },
+        { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.16, ease: "power4.out" },
+        1.98,
+      );
+      tl.to("#s10-bar-old", { scaleX: 1, duration: 0.24, ease: "power3.out" }, 1.98);
+      tl.fromTo("#s10-bar-new-ram", { opacity: 1, scaleX: 0 }, { opacity: 1, scaleX: 1, duration: 0.26, ease: "expo.out" }, 2.02);
+      tl.fromTo("#s10-inline-ram", { opacity: 0, x: -10 }, { opacity: 1, x: 0, duration: 0.18, ease: "power3.out" }, 2.12);
+
+      // ---- 3.34s: Exit Metrics -> 3.40s: 4-QUADRANT CROSSHAIR SLAM ----
+      tl.to("#s10-metrics", { opacity: 0, duration: 0.10, ease: "power2.in" }, 3.30);
+      tl.fromTo("#s10-quad", { opacity: 0 }, { opacity: 1, duration: 0.06 }, 3.38);
+      tl.fromTo("#s10-xhair-h", { scaleX: 0 }, { scaleX: 1, duration: 0.22, ease: "expo.out" }, 3.38);
+      tl.fromTo("#s10-xhair-v", { scaleY: 0 }, { scaleY: 1, duration: 0.22, ease: "expo.out" }, 3.38);
+      tl.fromTo("#s10-xhair-dot", { scale: 0, rotation: 45 }, { scale: 1, rotation: 45, duration: 0.14, ease: "back.out(2)" }, 3.40);
+
+      // Rapid-fire quadrant slams synced to exact percussion hits (3.40, 3.52, 3.64, 3.76 local = 20.40, 20.52, 20.64, 20.76 global!)
+      const qTimes = [3.40, 3.52, 3.64, 3.76];
+      for (let i = 0; i < 4; i++) {
+        tl.fromTo(
+          "#s10-q" + i,
+          { opacity: 0, scale: 1.09, filter: "blur(8px)" },
+          { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.14, ease: "power4.out" },
+          qTimes[i],
+        );
+      }
+
+      // 4.62 - 4.78s: Quadrants blur out, crosshair collapses to glowing center crimson dash
+      tl.to(["#s10-q0", "#s10-q1", "#s10-q2", "#s10-q3", "#s10-xhair-h", "#s10-xhair-v", "#s10-xhair-dot"], {
+        opacity: 0,
+        filter: "blur(8px)",
+        duration: 0.16,
+        ease: "power2.in",
+      }, 4.58);
+      tl.fromTo(
+        "#s10-collapse-dash",
+        { opacity: 0, scaleX: 0 },
+        { opacity: 1, scaleX: 1, duration: 0.14, ease: "expo.out" },
+        4.62,
+      );
+      tl.to("#s10-collapse-dash", { opacity: 0, duration: 0.08 }, 4.76);
+
+      // ---- 4.80 - 7.00s (21.80 - 24.00s global): MONOLITHIC END CARD ----
+      tl.fromTo("#s10-end", { opacity: 0 }, { opacity: 1, duration: 0.04 }, 4.78);
+      tl.fromTo(
+        "#s10-end-brand",
+        { opacity: 0, scale: 1.08, filter: "blur(12px)" },
+        { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.22, ease: "power4.out" },
+        4.80,
+      );
+      tl.fromTo(
+        "#s10-end-dash",
+        { scaleX: 0 },
+        { scaleX: 1, duration: 0.24, ease: "expo.out" },
+        4.92,
+      );
+      tl.fromTo(
+        "#s10-end-tag",
+        { opacity: 0, y: 10 },
+        { opacity: 1, y: 0, duration: 0.18, ease: "power3.out" },
+        4.84,
+      );
+      tl.fromTo(
+        "#s10-end-ver",
+        { opacity: 0, y: 8 },
+        { opacity: 1, y: 0, duration: 0.20, ease: "power3.out" },
+        5.00,
+      );
+
+      // Clean fade to deep black on final chord tail (6.60 - 6.98s local = 23.60 - 23.98s global)
+      tl.to("#s10-end", { opacity: 0, duration: 0.38, ease: "power2.in" }, 6.60);
+      tl.to({}, { duration: 0.01 }, 6.99);
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["s10-climax"] = tl;
+    })();
+  </script>
+</template>

@@ -1,0 +1,115 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Instrument Serif";
+      font-style: normal;
+      font-weight: 400;
+      src: url("assets/fonts/instrument-serif.woff2") format("woff2");
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      font-style: normal;
+      font-weight: 400 700;
+      src: url("assets/fonts/jetbrains-mono.woff2") format("woff2");
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #df1514;
+      overflow: hidden;
+    }
+    .s06-frame-line {
+      position: absolute;
+      left: 112px;
+      right: 112px;
+      height: 1px;
+      background: rgba(8, 8, 9, 0.75);
+    }
+    #s06-line-top { top: 140px; }
+    #s06-line-bot { bottom: 140px; }
+    .s06-tick {
+      position: absolute;
+      left: 112px;
+      width: 92px;
+      height: 4px;
+      background: #080809;
+    }
+    #s06-tick-top { top: 138px; }
+    #s06-tick-bot { bottom: 138px; }
+    .s06-meta {
+      position: absolute;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      color: #0b0b0c;
+      text-transform: uppercase;
+    }
+    #s06-tl { top: 96px; left: 112px; }
+    #s06-tr { top: 96px; right: 112px; }
+    #s06-bl { bottom: 96px; left: 112px; }
+    #s06-br { bottom: 96px; right: 112px; font-weight: 700; }
+
+    #s06-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    #s06-word {
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      font-size: 344px;
+      font-weight: 400;
+      line-height: 0.88;
+      letter-spacing: -0.015em;
+      color: #070708;
+      white-space: nowrap;
+    }
+    #s06-under {
+      margin-top: 38px;
+      width: 196px;
+      height: 3px;
+      background: #070708;
+      transform-origin: center center;
+    }
+  </style>
+  <div id="root" data-composition-id="s06-faster" data-width="1920" data-height="1080">
+    <div id="s06-tl" class="s06-meta">GPU H.264 NVENC</div>
+    <div id="s06-tr" class="s06-meta">64×64 DIRTY-TILE</div>
+    <div id="s06-line-top" class="s06-frame-line"></div>
+    <div id="s06-tick-top" class="s06-tick"></div>
+
+    <div id="s06-center">
+      <div id="s06-word">FASTER.</div>
+      <div id="s06-under"></div>
+    </div>
+
+    <div id="s06-line-bot" class="s06-frame-line"></div>
+    <div id="s06-tick-bot" class="s06-tick"></div>
+    <div id="s06-bl" class="s06-meta">RTX 5080 · DXGI</div>
+    <div id="s06-br" class="s06-meta">ZERO UNSAFE</div>
+  </div>
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo(
+        "#s06-word",
+        { scale: 1.06, opacity: 0.88 },
+        { scale: 1.0, opacity: 1, duration: 0.14, ease: "power4.out" },
+        0,
+      );
+      tl.fromTo(
+        "#s06-under",
+        { scaleX: 0 },
+        { scaleX: 1, duration: 0.22, ease: "expo.out" },
+        0.04,
+      );
+      tl.to({}, { duration: 0.01 }, 0.99);
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["s06-faster"] = tl;
+    })();
+  </script>
+</template>

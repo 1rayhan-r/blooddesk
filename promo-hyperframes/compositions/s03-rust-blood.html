@@ -1,0 +1,142 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Instrument Serif";
+      font-style: normal;
+      font-weight: 400;
+      src: url("assets/fonts/instrument-serif.woff2") format("woff2");
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      font-style: normal;
+      font-weight: 400 700;
+      src: url("assets/fonts/jetbrains-mono.woff2") format("woff2");
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    #s03-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 44px;
+    }
+    #s03-rust {
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      font-size: 312px;
+      font-weight: 400;
+      line-height: 0.9;
+      color: #efece6;
+      -webkit-text-stroke: 1.5px rgba(239, 236, 230, 0.65);
+      text-shadow: 0 0 28px rgba(239, 236, 230, 0.24);
+    }
+    #s03-arrow-box {
+      position: relative;
+      width: 210px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+    }
+    #s03-shaft {
+      width: 196px;
+      height: 5px;
+      border-radius: 3px;
+      background: #ff221e;
+      box-shadow: 0 0 16px rgba(255, 28, 22, 0.95), 0 0 38px rgba(220, 12, 18, 0.6);
+      transform-origin: left center;
+    }
+    #s03-head {
+      position: absolute;
+      right: 2px;
+      top: 50%;
+      margin-top: -18px;
+      width: 30px;
+      height: 36px;
+      overflow: visible;
+    }
+    #s03-blood {
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      font-size: 312px;
+      font-weight: 400;
+      line-height: 0.9;
+      color: #ff1e1a;
+      -webkit-text-stroke: 2px rgba(255, 32, 24, 0.85);
+      text-shadow:
+        0 0 26px rgba(255, 24, 20, 0.9),
+        0 0 72px rgba(225, 12, 18, 0.58),
+        0 0 135px rgba(170, 0, 12, 0.36);
+    }
+    #s03-sub {
+      margin-top: 44px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 24px;
+      font-weight: 500;
+      letter-spacing: 0.14em;
+      color: #dad6d0;
+    }
+  </style>
+  <div id="root" data-composition-id="s03-rust-blood" data-width="1920" data-height="1080">
+    <div id="s03-row">
+      <div id="s03-rust">RUST</div>
+      <div id="s03-arrow-box" data-layout-ignore>
+        <div id="s03-shaft"></div>
+        <svg id="s03-head" viewBox="0 0 30 36" fill="none">
+          <polyline
+            points="4,4 24,18 4,32"
+            stroke="#ff221e"
+            stroke-width="5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </div>
+      <div id="s03-blood">BLOOD</div>
+    </div>
+    <div id="s03-sub">SAME PC. &nbsp;&nbsp;&nbsp; SAME 4G.</div>
+  </div>
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo(
+        "#s03-rust",
+        { opacity: 0, x: -24 },
+        { opacity: 1, x: 0, duration: 0.14, ease: "power3.out" },
+        0,
+      );
+      tl.fromTo(
+        "#s03-shaft",
+        { scaleX: 0 },
+        { scaleX: 1, duration: 0.18, ease: "power3.out" },
+        0.05,
+      );
+      tl.fromTo(
+        "#s03-head",
+        { opacity: 0, x: -16 },
+        { opacity: 1, x: 0, duration: 0.12, ease: "power3.out" },
+        0.16,
+      );
+      tl.fromTo(
+        "#s03-blood",
+        { opacity: 0, scale: 1.08, filter: "blur(12px)" },
+        { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.16, ease: "power4.out" },
+        0.22,
+      );
+      tl.fromTo(
+        "#s03-sub",
+        { opacity: 0, y: 10 },
+        { opacity: 1, y: 0, duration: 0.18, ease: "power3.out" },
+        0.34,
+      );
+      tl.to({}, { duration: 0.01 }, 0.99);
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["s03-rust-blood"] = tl;
+    })();
+  </script>
+</template>

@@ -1,0 +1,285 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Instrument Serif";
+      font-style: normal;
+      font-weight: 400;
+      src: url("assets/fonts/instrument-serif.woff2") format("woff2");
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      font-style: normal;
+      font-weight: 400 700;
+      src: url("assets/fonts/jetbrains-mono.woff2") format("woff2");
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .s04-hdr-left {
+      position: absolute;
+      top: 102px;
+      left: 140px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.11em;
+      color: #ff2c28;
+    }
+    .s04-hdr-right {
+      position: absolute;
+      top: 102px;
+      right: 140px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: 0.09em;
+      color: #8f8a88;
+    }
+    #s04-hdr-line {
+      position: absolute;
+      top: 144px;
+      left: 140px;
+      right: 140px;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.18);
+    }
+    #s04-hdr-tick {
+      position: absolute;
+      top: 142px;
+      left: 140px;
+      width: 66px;
+      height: 4px;
+      background: #ff2420;
+    }
+
+    #s04-num-stage {
+      position: absolute;
+      top: 210px;
+      left: 0;
+      right: 0;
+      height: 390px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .s04-big {
+      position: absolute;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    .s04-num-line {
+      display: flex;
+      align-items: baseline;
+      gap: 22px;
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      line-height: 0.88;
+    }
+    #s04-old-val {
+      font-size: 386px;
+      color: #efece6;
+      -webkit-text-stroke: 1.5px rgba(239, 236, 230, 0.55);
+    }
+    #s04-old-unit {
+      font-size: 162px;
+      color: #dedad2;
+    }
+    #s04-new-val {
+      font-size: 386px;
+      color: #ff1e1a;
+      -webkit-text-stroke: 2.2px rgba(255, 32, 24, 0.85);
+      text-shadow:
+        0 0 28px rgba(255, 24, 20, 0.9),
+        0 0 76px rgba(220, 12, 18, 0.58),
+        0 0 142px rgba(170, 0, 12, 0.36);
+    }
+    #s04-new-unit {
+      font-size: 162px;
+      color: #ff2622;
+      -webkit-text-stroke: 1.4px rgba(255, 38, 30, 0.78);
+      text-shadow: 0 0 24px rgba(255, 26, 20, 0.82);
+    }
+    #s04-delta {
+      margin-top: 28px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: #f04b48;
+    }
+
+    /* Dual Comparison Bars */
+    #s04-bars {
+      position: absolute;
+      left: 140px;
+      right: 140px;
+      bottom: 126px;
+      display: flex;
+      flex-direction: column;
+      gap: 44px;
+    }
+    .s04-bar-block {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .s04-bar-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 21px;
+      letter-spacing: 0.08em;
+    }
+    .s04-lbl-muted { color: #8c8786; font-weight: 500; }
+    .s04-lbl-bright { color: #f3f0ea; font-weight: 700; }
+    .s04-val-muted { color: #b5b0ac; font-weight: 500; }
+    .s04-val-red { color: #ff302c; font-weight: 700; }
+    .s04-track {
+      position: relative;
+      height: 46px;
+      border: 1px solid rgba(255, 42, 36, 0.22);
+      background: rgba(18, 5, 6, 0.45);
+      display: flex;
+      align-items: center;
+    }
+    #s04-bar-rust {
+      height: 100%;
+      width: 96%;
+      background: rgba(118, 16, 22, 0.72);
+      border-right: 2px solid rgba(220, 42, 46, 0.65);
+      transform-origin: left center;
+    }
+    #s04-bar-blood {
+      height: 100%;
+      width: 6.2%;
+      background: linear-gradient(90deg, #e01414, #ff2e22);
+      box-shadow: 0 0 28px rgba(255, 32, 24, 0.85), 0 0 60px rgba(220, 14, 18, 0.45);
+      transform-origin: left center;
+    }
+    #s04-inline-val {
+      margin-left: 22px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 23px;
+      font-weight: 700;
+      color: #f5f2ec;
+    }
+  </style>
+  <div id="root" data-composition-id="s04-binary" data-width="1920" data-height="1080">
+    <div class="s04-hdr-left">MAIN BINARY</div>
+    <div id="s04-hdr-r1" class="s04-hdr-right">RUSTDESK 1.5.5</div>
+    <div id="s04-hdr-r2" class="s04-hdr-right">BLOODDESK v0.8.0</div>
+    <div id="s04-hdr-line"></div>
+    <div id="s04-hdr-tick"></div>
+
+    <div id="s04-num-stage" data-layout-allow-overlap>
+      <div id="s04-old-wrap" class="s04-big">
+        <div class="s04-num-line">
+          <span id="s04-old-val">25.17</span>
+          <span id="s04-old-unit">MB</span>
+        </div>
+      </div>
+      <div id="s04-new-wrap" class="s04-big">
+        <div class="s04-num-line">
+          <span id="s04-new-val">1.46</span>
+          <span id="s04-new-unit">MB</span>
+        </div>
+        <div id="s04-delta">17.3× SMALLER</div>
+      </div>
+    </div>
+
+    <div id="s04-bars">
+      <div class="s04-bar-block">
+        <div class="s04-bar-meta">
+          <span class="s04-lbl-muted">RUSTDESK WINDOWS</span>
+          <span class="s04-val-muted">25.17 MB</span>
+        </div>
+        <div class="s04-track">
+          <div id="s04-bar-rust"></div>
+        </div>
+      </div>
+
+      <div class="s04-bar-block">
+        <div class="s04-bar-meta">
+          <span class="s04-lbl-bright">BLOODDESK WINDOWS</span>
+          <span id="s04-mult-right" class="s04-val-red">17.3×</span>
+        </div>
+        <div class="s04-track">
+          <div id="s04-bar-blood"></div>
+          <span id="s04-inline-val">1.46 MB</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+
+      // 0.00 - 0.52s: Bone-white baseline 25.17 MB + RustDesk bar
+      tl.fromTo("#s04-hdr-r1", { opacity: 1 }, { opacity: 0, duration: 0.12 }, 0.52);
+      tl.fromTo("#s04-hdr-r2", { opacity: 0 }, { opacity: 1, duration: 0.14 }, 0.56);
+      tl.fromTo(
+        "#s04-old-wrap",
+        { opacity: 0, scale: 1.03 },
+        { opacity: 1, scale: 1, duration: 0.12, ease: "power3.out" },
+        0,
+      );
+      tl.fromTo(
+        "#s04-bar-rust",
+        { scaleX: 0 },
+        { scaleX: 1, duration: 0.34, ease: "power3.out" },
+        0.04,
+      );
+
+      // 0.54s: CRUSH transition -> bone-white number blurs & drops as glowing crimson 1.46 MB slams in!
+      tl.to(
+        "#s04-old-wrap",
+        { opacity: 0, scale: 0.88, filter: "blur(14px)", duration: 0.18, ease: "power3.in" },
+        0.52,
+      );
+      tl.fromTo(
+        "#s04-new-wrap",
+        { opacity: 0, scale: 1.12, filter: "blur(12px)" },
+        { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.18, ease: "power4.out" },
+        0.56,
+      );
+      tl.fromTo(
+        "#s04-delta",
+        { opacity: 0, y: 8 },
+        { opacity: 1, y: 0, duration: 0.18, ease: "power3.out" },
+        0.66,
+      );
+      // Glowing red BloodDesk bar flashes full width briefly then crushes down to 6.2% (exact Kit Langton effect!)
+      tl.fromTo(
+        "#s04-bar-blood",
+        { scaleX: 0, opacity: 0 },
+        { scaleX: 15.2, opacity: 1, duration: 0.10, ease: "power2.out" },
+        0.52,
+      );
+      tl.to(
+        "#s04-bar-blood",
+        { scaleX: 1.0, duration: 0.24, ease: "expo.out" },
+        0.62,
+      );
+      tl.fromTo(
+        "#s04-inline-val",
+        { opacity: 0, x: -12 },
+        { opacity: 1, x: 0, duration: 0.18, ease: "power3.out" },
+        0.78,
+      );
+      tl.fromTo(
+        "#s04-mult-right",
+        { opacity: 0 },
+        { opacity: 1, duration: 0.18, ease: "power3.out" },
+        0.78,
+      );
+      tl.to({}, { duration: 0.01 }, 2.49);
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["s04-binary"] = tl;
+    })();
+  </script>
+</template>

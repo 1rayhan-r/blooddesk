@@ -1,0 +1,237 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "JetBrains Mono";
+      font-style: normal;
+      font-weight: 400 700;
+      src: url("assets/fonts/jetbrains-mono.woff2") format("woff2");
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      font-family: "JetBrains Mono", monospace;
+    }
+    #s05-hdr-l {
+      position: absolute;
+      top: 102px;
+      left: 140px;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.11em;
+      color: #ff2c28;
+    }
+    #s05-hdr-r {
+      position: absolute;
+      top: 102px;
+      right: 140px;
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: 0.10em;
+      color: #9e9996;
+    }
+    #s05-line-top {
+      position: absolute;
+      top: 144px;
+      left: 140px;
+      right: 140px;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.18);
+    }
+    #s05-tick {
+      position: absolute;
+      top: 142px;
+      left: 140px;
+      width: 66px;
+      height: 4px;
+      background: #ff2420;
+    }
+    #s05-line-bot {
+      position: absolute;
+      bottom: 120px;
+      left: 140px;
+      right: 140px;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.16);
+    }
+
+    #s05-rows {
+      position: absolute;
+      top: 204px;
+      left: 140px;
+      right: 140px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+    .s05-row {
+      display: grid;
+      grid-template-columns: 270px 1fr 220px 170px;
+      align-items: center;
+      gap: 28px;
+      height: 118px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      padding-bottom: 14px;
+    }
+    .s05-row:last-child {
+      border-bottom: none;
+    }
+    .s05-label {
+      font-size: 25px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: #f0ede8;
+    }
+    .s05-bar-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .s05-bar-old {
+      height: 15px;
+      background: rgba(118, 16, 22, 0.72);
+      border: 1px solid rgba(215, 38, 44, 0.45);
+      transform-origin: left center;
+    }
+    .s05-bar-new-track {
+      height: 24px;
+      border: 1px solid rgba(255, 42, 36, 0.18);
+      background: rgba(16, 4, 5, 0.35);
+    }
+    .s05-bar-new {
+      height: 100%;
+      background: linear-gradient(90deg, #e01414, #ff3022);
+      box-shadow: 0 0 22px rgba(255, 30, 22, 0.85), 0 0 46px rgba(210, 12, 18, 0.45);
+      transform-origin: left center;
+    }
+    .s05-vals {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+    }
+    .s05-v-old {
+      font-size: 20px;
+      color: #7c7776;
+      font-weight: 500;
+    }
+    .s05-v-new {
+      font-size: 23px;
+      color: #f5f2ec;
+      font-weight: 700;
+    }
+    .s05-mult {
+      text-align: right;
+      font-size: 36px;
+      font-weight: 700;
+      color: #ff2b26;
+      text-shadow: 0 0 18px rgba(255, 30, 22, 0.65);
+    }
+  </style>
+  <div id="root" data-composition-id="s05-size-table" data-width="1920" data-height="1080">
+    <div id="s05-hdr-l">SIZE &amp; FOOTPRINT</div>
+    <div id="s05-hdr-r">BLOODDESK &nbsp;VS&nbsp; RUSTDESK</div>
+    <div id="s05-line-top"></div>
+    <div id="s05-tick"></div>
+
+    <div id="s05-rows">
+      <div id="s05-r0" class="s05-row">
+        <div class="s05-label">WINDOWS EXE</div>
+        <div class="s05-bar-stack">
+          <div id="s05-o0" class="s05-bar-old" style="width: 100%"></div>
+          <div class="s05-bar-new-track"><div id="s05-n0" class="s05-bar-new" style="width: 6%"></div></div>
+        </div>
+        <div class="s05-vals">
+          <span class="s05-v-old">25.17 MB</span>
+          <span class="s05-v-new">1.46 MB</span>
+        </div>
+        <div class="s05-mult">17.3×</div>
+      </div>
+
+      <div id="s05-r1" class="s05-row">
+        <div class="s05-label">ANDROID APK</div>
+        <div class="s05-bar-stack">
+          <div id="s05-o1" class="s05-bar-old" style="width: 100%"></div>
+          <div class="s05-bar-new-track"><div id="s05-n1" class="s05-bar-new" style="width: 2.2%"></div></div>
+        </div>
+        <div class="s05-vals">
+          <span class="s05-v-old">27.98 MB</span>
+          <span class="s05-v-new">77.3 KB</span>
+        </div>
+        <div class="s05-mult">370×</div>
+      </div>
+
+      <div id="s05-r2" class="s05-row">
+        <div class="s05-label">WEB VIEWER</div>
+        <div class="s05-bar-stack">
+          <div id="s05-o2" class="s05-bar-old" style="width: 100%"></div>
+          <div class="s05-bar-new-track"><div id="s05-n2" class="s05-bar-new" style="width: 1.5%"></div></div>
+        </div>
+        <div class="s05-vals">
+          <span class="s05-v-old">25.2 MB</span>
+          <span class="s05-v-new">12 KB</span>
+        </div>
+        <div class="s05-mult">0 INST</div>
+      </div>
+
+      <div id="s05-r3" class="s05-row">
+        <div class="s05-label">EXT. DLLS</div>
+        <div class="s05-bar-stack">
+          <div id="s05-o3" class="s05-bar-old" style="width: 100%"></div>
+          <div class="s05-bar-new-track"><div id="s05-n3" class="s05-bar-new" style="width: 1.2%"></div></div>
+        </div>
+        <div class="s05-vals">
+          <span class="s05-v-old">38 LIBS</span>
+          <span class="s05-v-new">0 LIBS</span>
+        </div>
+        <div class="s05-mult">ZERO</div>
+      </div>
+
+      <div id="s05-r4" class="s05-row">
+        <div class="s05-label">IDLE RAM</div>
+        <div class="s05-bar-stack">
+          <div id="s05-o4" class="s05-bar-old" style="width: 100%"></div>
+          <div class="s05-bar-new-track"><div id="s05-n4" class="s05-bar-new" style="width: 8%"></div></div>
+        </div>
+        <div class="s05-vals">
+          <span class="s05-v-old">68.4 MB</span>
+          <span class="s05-v-new">5.4 MB</span>
+        </div>
+        <div class="s05-mult">12.6×</div>
+      </div>
+    </div>
+
+    <div id="s05-line-bot"></div>
+  </div>
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      // 5 rows lock cleanly on every 120 BPM beat (0.00, 0.50, 1.00, 1.50, 2.00 s)
+      for (let i = 0; i < 5; i++) {
+        const at = i * 0.50;
+        tl.fromTo(
+          "#s05-r" + i,
+          { opacity: 0, y: 12 },
+          { opacity: 1, y: 0, duration: 0.16, ease: "power3.out" },
+          at,
+        );
+        tl.fromTo(
+          "#s05-o" + i,
+          { scaleX: 0 },
+          { scaleX: 1, duration: 0.24, ease: "power3.out" },
+          at + 0.02,
+        );
+        tl.fromTo(
+          "#s05-n" + i,
+          { scaleX: 0 },
+          { scaleX: 1, duration: 0.28, ease: "expo.out" },
+          at + 0.06,
+        );
+      }
+      tl.to({}, { duration: 0.01 }, 3.49);
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["s05-size-table"] = tl;
+    })();
+  </script>
+</template>

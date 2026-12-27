@@ -1,0 +1,258 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Instrument Serif";
+      font-style: normal;
+      font-weight: 400;
+      src: url("assets/fonts/instrument-serif.woff2") format("woff2");
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      font-style: normal;
+      font-weight: 400 700;
+      src: url("assets/fonts/jetbrains-mono.woff2") format("woff2");
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      font-family: "JetBrains Mono", monospace;
+    }
+    #s08-hdr-l {
+      position: absolute;
+      top: 102px;
+      left: 140px;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.11em;
+      color: #ff2c28;
+    }
+    #s08-hdr-r {
+      position: absolute;
+      top: 102px;
+      right: 140px;
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: 0.10em;
+      color: #9e9996;
+    }
+    #s08-line-top {
+      position: absolute;
+      top: 144px;
+      left: 140px;
+      right: 140px;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.18);
+    }
+    #s08-tick {
+      position: absolute;
+      top: 142px;
+      left: 140px;
+      width: 66px;
+      height: 4px;
+      background: #ff2420;
+    }
+
+    /* Top-Left Block (Bone-White 52 FPS + precision vector timeline indicator) */
+    #s08-tl-block {
+      position: absolute;
+      top: 220px;
+      left: 140px;
+      width: 780px;
+    }
+    #s08-tl-num {
+      display: flex;
+      align-items: baseline;
+      gap: 18px;
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      line-height: 0.88;
+    }
+    #s08-tl-val {
+      font-size: 286px;
+      color: #f0ede8;
+      -webkit-text-stroke: 1.4px rgba(240, 237, 232, 0.55);
+      text-shadow: 0 0 24px rgba(240, 237, 232, 0.24);
+    }
+    #s08-tl-unit {
+      font-size: 118px;
+      color: #dcd8d0;
+    }
+    #s08-tl-meta {
+      margin-top: 26px;
+      display: flex;
+      align-items: center;
+      gap: 28px;
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: #e6e2dc;
+    }
+    #s08-tl-meta .s08-dim { color: #8c8786; }
+    #s08-tl-bars {
+      margin-top: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    #s08-tl-bar-old {
+      height: 10px;
+      width: 100%;
+      background: rgba(128, 18, 24, 0.72);
+      transform-origin: left center;
+    }
+    #s08-tl-bar-new {
+      height: 16px;
+      width: 18%;
+      background: #ff2620;
+      box-shadow: 0 0 18px rgba(255, 30, 22, 0.8);
+      transform-origin: left center;
+    }
+    #s08-vector-rail {
+      margin-top: 34px;
+      width: 760px;
+      height: 36px;
+      overflow: visible;
+    }
+
+    /* Bottom-Right Block (Glowing Crimson 15 us) */
+    #s08-br-block {
+      position: absolute;
+      bottom: 138px;
+      right: 140px;
+      width: 740px;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+    }
+    #s08-br-num {
+      display: flex;
+      align-items: baseline;
+      gap: 18px;
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      line-height: 0.88;
+    }
+    #s08-br-val {
+      font-size: 286px;
+      color: #ff1e1a;
+      -webkit-text-stroke: 2px rgba(255, 32, 24, 0.85);
+      text-shadow:
+        0 0 28px rgba(255, 24, 20, 0.9),
+        0 0 72px rgba(220, 12, 18, 0.58),
+        0 0 135px rgba(170, 0, 12, 0.36);
+    }
+    #s08-br-unit {
+      font-size: 120px;
+      color: #ff2a24;
+      -webkit-text-stroke: 1.2px rgba(255, 36, 28, 0.78);
+      text-shadow: 0 0 24px rgba(255, 24, 20, 0.8);
+    }
+    #s08-br-meta {
+      margin-top: 22px;
+      display: flex;
+      align-items: center;
+      gap: 28px;
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: #f04844;
+    }
+    #s08-br-bars {
+      margin-top: 16px;
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    #s08-br-bar-old {
+      height: 10px;
+      width: 100%;
+      background: rgba(128, 18, 24, 0.68);
+      transform-origin: left center;
+    }
+    #s08-br-bar-new {
+      height: 16px;
+      width: 11%;
+      background: #ff2620;
+      box-shadow: 0 0 20px rgba(255, 30, 22, 0.88);
+      transform-origin: left center;
+    }
+  </style>
+  <div id="root" data-composition-id="s08-stream" data-width="1920" data-height="1080">
+    <div id="s08-hdr-l">STREAM &amp; DECODE</div>
+    <div id="s08-hdr-r">4G TLS 1.3 &nbsp;·&nbsp; ML-KEM-768</div>
+    <div id="s08-line-top"></div>
+    <div id="s08-tick"></div>
+
+    <div id="s08-tl-block">
+      <div id="s08-tl-num">
+        <span id="s08-tl-val">52</span>
+        <span id="s08-tl-unit">FPS</span>
+      </div>
+      <div id="s08-tl-meta">
+        <span>4G WAN</span>
+        <span class="s08-dim">9 FPS → 52 FPS</span>
+        <span>5.8×</span>
+      </div>
+      <div id="s08-tl-bars">
+        <div id="s08-tl-bar-old"></div>
+        <div id="s08-tl-bar-new"></div>
+      </div>
+      <svg id="s08-vector-rail" viewBox="0 0 760 36" fill="none">
+        <polygon points="12,8 22,18 12,28 2,18" stroke="#efece6" stroke-width="2" fill="none" />
+        <line id="s08-rline1" x1="28" y1="18" x2="348" y2="18" stroke="#c8c4be" stroke-width="2" stroke-dasharray="330" stroke-dashoffset="330" />
+        <line x1="348" y1="10" x2="348" y2="26" stroke="#c8c4be" stroke-width="2" />
+        <line x1="408" y1="10" x2="408" y2="26" stroke="#ff2620" stroke-width="2" />
+        <line id="s08-rline2" x1="408" y1="18" x2="722" y2="18" stroke="#ff2620" stroke-width="2.5" stroke-dasharray="320" stroke-dashoffset="320" />
+        <polygon id="s08-rdiamond" points="742,8 752,18 742,28 732,18" fill="#ff2620" />
+      </svg>
+    </div>
+
+    <div id="s08-br-block">
+      <div id="s08-br-num">
+        <span id="s08-br-val">15</span>
+        <span id="s08-br-unit">µs</span>
+      </div>
+      <div id="s08-br-meta">
+        <span>TILE DECODE</span>
+        <span>1080p ZSTD</span>
+        <span>587 FPS</span>
+      </div>
+      <div id="s08-br-bars">
+        <div id="s08-br-bar-old"></div>
+        <div id="s08-br-bar-new"></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+
+      // Top-left 52 FPS block enters immediately (0.00s)
+      tl.fromTo(
+        "#s08-tl-block",
+        { opacity: 0, y: 12 },
+        { opacity: 1, y: 0, duration: 0.16, ease: "power3.out" },
+        0,
+      );
+      tl.fromTo("#s08-tl-bar-old", { scaleX: 0 }, { scaleX: 1, duration: 0.28, ease: "power3.out" }, 0.04);
+      tl.fromTo("#s08-tl-bar-new", { scaleX: 0 }, { scaleX: 1, duration: 0.22, ease: "expo.out" }, 0.08);
+      tl.fromTo("#s08-rline1", { attr: { "stroke-dashoffset": 330 } }, { attr: { "stroke-dashoffset": 0 }, duration: 0.26, ease: "power2.out" }, 0.08);
+      tl.fromTo("#s08-rline2", { attr: { "stroke-dashoffset": 320 } }, { attr: { "stroke-dashoffset": 0 }, duration: 0.26, ease: "power3.out" }, 0.24);
+      tl.fromTo("#s08-rdiamond", { opacity: 0, scale: 0.4, transformOrigin: "742px 18px" }, { opacity: 1, scale: 1, duration: 0.14, ease: "back.out(2)" }, 0.44);
+
+      // Bottom-right glowing crimson 15 us block slams in at 0.48s (exact beat 30!)
+      tl.fromTo(
+        "#s08-br-block",
+        { opacity: 0, scale: 1.07, filter: "blur(10px)" },
+        { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.18, ease: "power4.out" },
+        0.48,
+      );
+      tl.fromTo("#s08-br-bar-old", { scaleX: 0 }, { scaleX: 1, duration: 0.28, ease: "power3.out" }, 0.52);
+      tl.fromTo("#s08-br-bar-new", { scaleX: 0 }, { scaleX: 1, duration: 0.22, ease: "expo.out" }, 0.54);
+      tl.to({}, { duration: 0.01 }, 1.49);
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["s08-stream"] = tl;
+    })();
+  </script>
+</template>

@@ -1,0 +1,123 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "Instrument Serif";
+      font-style: normal;
+      font-weight: 400;
+      src: url("assets/fonts/instrument-serif.woff2") format("woff2");
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      font-style: normal;
+      font-weight: 400 700;
+      src: url("assets/fonts/jetbrains-mono.woff2") format("woff2");
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #df1514;
+      overflow: hidden;
+    }
+    .s02-frame-line {
+      position: absolute;
+      left: 112px;
+      right: 112px;
+      height: 1px;
+      background: rgba(8, 8, 9, 0.75);
+    }
+    #s02-line-top {
+      top: 140px;
+    }
+    #s02-line-bot {
+      bottom: 140px;
+    }
+    .s02-tick {
+      position: absolute;
+      left: 112px;
+      width: 92px;
+      height: 4px;
+      background: #080809;
+    }
+    #s02-tick-top {
+      top: 138px;
+    }
+    #s02-tick-bot {
+      bottom: 138px;
+    }
+    .s02-meta {
+      position: absolute;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      color: #0b0b0c;
+      text-transform: uppercase;
+    }
+    #s02-tl { top: 96px; left: 112px; }
+    #s02-tr { top: 96px; right: 112px; }
+    #s02-bl { bottom: 96px; left: 112px; }
+    #s02-br { bottom: 96px; right: 112px; font-weight: 700; }
+
+    #s02-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    #s02-word {
+      font-family: var(--font-display, "Instrument Serif"), Georgia, serif;
+      font-size: 320px;
+      font-weight: 400;
+      line-height: 0.88;
+      letter-spacing: -0.015em;
+      color: #070708;
+      white-space: nowrap;
+    }
+    #s02-under {
+      margin-top: 38px;
+      width: 210px;
+      height: 3px;
+      background: #070708;
+      transform-origin: center center;
+    }
+  </style>
+  <div id="root" data-composition-id="s02-rewritten" data-width="1920" data-height="1080">
+    <div id="s02-tl" class="s02-meta">BLOODDESK 0.8</div>
+    <div id="s02-tr" class="s02-meta">v0.8.0</div>
+    <div id="s02-line-top" class="s02-frame-line"></div>
+    <div id="s02-tick-top" class="s02-tick"></div>
+
+    <div id="s02-center">
+      <div id="s02-word">REWRITTEN.</div>
+      <div id="s02-under"></div>
+    </div>
+
+    <div id="s02-line-bot" class="s02-frame-line"></div>
+    <div id="s02-tick-bot" class="s02-tick"></div>
+    <div id="s02-bl" class="s02-meta">RUSTDESK 1.5.5</div>
+    <div id="s02-br" class="s02-meta">BLOOD</div>
+  </div>
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo(
+        "#s02-word",
+        { scale: 1.055, opacity: 0.88 },
+        { scale: 1.0, opacity: 1, duration: 0.14, ease: "power4.out" },
+        0,
+      );
+      tl.fromTo(
+        "#s02-under",
+        { scaleX: 0 },
+        { scaleX: 1, duration: 0.22, ease: "expo.out" },
+        0.04,
+      );
+      tl.to({}, { duration: 0.01 }, 0.99);
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["s02-rewritten"] = tl;
+    })();
+  </script>
+</template>
