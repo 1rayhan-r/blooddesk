@@ -1,0 +1,492 @@
+package com.blooddesk.app;
+
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.zip.DataFormatException;
+import java.util.zip.Inflater;
+
+/**
+ * Ultra-lightweight native BDK1 + RFC 6455 WebSocket client for BloodDesk.
+ * Zero external libraries: TCP_NODELAY socket + native C zlib (Inflater) + tile-granular dirty blitting
+ * (updates only changed 64x64 rects — up to 1,200x less memory bandwidth on 3440x1440 deltas).
+ */
+public final class BdkClient {
+    public static final int KIND_AUTH_PROOF = 4;
+    public static final int KIND_AUTH_OK = 5;
+    public static final int KIND_AUTH_REJECT = 6;
+    public static final int KIND_KEYFRAME = 10;
+    public static final int KIND_TILE_DELTA = 11;
+    public static final int KIND_MOUSE_MOVE = 20;
+    public static final int KIND_MOUSE_BUTTON = 21;
+    public static final int KIND_MOUSE_WHEEL = 22;
+    public static final int KIND_KEY_EVENT = 23;
+    public static final int KIND_CLIPBOARD = 24;
+    public static final int KIND_PING = 40;
+    public static final int KIND_PONG = 41;
+
+    public static final int MAX_WS_PAYLOAD = 16 * 1024 * 1024;
+    private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    public interface TileSink {
+        void onResize(int width, int height);
+        void onTile(int x0, int y0, int tw, int th, int[] argbBuf);
+        void onFrameComplete(int width, int height, int dirtyTiles, int decodeUs, int wireBytes);
+    }
+
+    public interface Listener extends TileSink {
+        void onAuthOk();
+        void onAuthReject(String reason);
+        void onStats(int fps, int kbps, int rttMs, int lastDirty, int lastDecodeUs);
+        void onDisconnected(String reason);
+    }
+
+    private final Listener listener;
+    private final Object sendLock = new Object();
+    private final SecureRandom rng = new SecureRandom();
+    private final Inflater inflater = new Inflater(true); // raw deflate (RFC 1951)
+    private final byte[] tileRawBuf = new byte[64 * 64 * 4];
+    private final int[] tileArgbBuf = new int[64 * 64];
+
+    private volatile boolean running;
+    private Socket socket;
+    private OutputStream out;
+    private Thread rxThread;
+    private int seq = 1;
+    private int fbW;
+    private int fbH;
+    private volatile int lastRttMs;
+
+    public BdkClient(Listener listener) {
+        this.listener = listener;
+    }
+
+    public boolean isConnected() {
+        return running && socket != null && !socket.isClosed();
+    }
+
+    public int getWidth() {
+        return fbW;
+    }
+
+    public int getHeight() {
+        return fbH;
+    }
+
+    public void connect(final String host, final int port, final String pin) {
+        if (running && out != null) {
+            submitPin(pin);
+            return;
+        }
+        running = true;
+        rxThread = new Thread(() -> runLoop(host, port, pin), "blooddesk-rx");
+        rxThread.setPriority(Thread.MAX_PRIORITY);
+        rxThread.start();
+    }
+
+    public void submitPin(final String pin) {
+        sendBdkAsync(KIND_AUTH_PROOF, pin.trim().getBytes(StandardCharsets.UTF_8));
+    }
+
+    public void disconnect() {
+        running = false;
+        Socket s = socket;
+        socket = null;
+        out = null;
+        if (s != null) {
+            try { s.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    public void sendMouseMove(int x, int y, int w, int h) {
+        byte[] b = new byte[8];
+        putU16LE(b, 0, x);
+        putU16LE(b, 2, y);
+        putU16LE(b, 4, w);
+        putU16LE(b, 6, h);
+        sendBdkAsync(KIND_MOUSE_MOVE, b);
+    }
+
+    /** button: 0 = left, 1 = right, 2 = middle (matches platform_win32.c). */
+    public void sendMouseButton(int button, boolean down) {
+        sendBdkAsync(KIND_MOUSE_BUTTON, new byte[] { (byte) button, (byte) (down ? 1 : 0) });
+    }
+
+    public void sendMouseWheel(int deltaY) {
+        byte[] b = new byte[4];
+        putU16LE(b, 0, 0);
+        putU16LE(b, 2, deltaY & 0xFFFF);
+        sendBdkAsync(KIND_MOUSE_WHEEL, b);
+    }
+
+    public void sendKeyEvent(int vk, boolean down) {
+        byte[] b = new byte[6];
+        putU16LE(b, 0, vk);
+        putU16LE(b, 2, 0);
+        b[4] = (byte) (down ? 1 : 0);
+        b[5] = 0;
+        sendBdkAsync(KIND_KEY_EVENT, b);
+    }
+
+    public void sendPing() {
+        long now = System.nanoTime();
+        byte[] b = new byte[8];
+        for (int i = 0; i < 8; i++) b[i] = (byte) ((now >>> (i * 8)) & 0xFFL);
+        sendBdkAsync(KIND_PING, b);
+    }
+
+    private void sendBdkAsync(final int kind, final byte[] payload) {
+        if (!running || out == null) return;
+        final byte[] bdk = encodeBdkPacket(kind, seq++, payload);
+        synchronized (sendLock) {
+            OutputStream o = out;
+            if (o == null) return;
+            try {
+                writeMaskedWsFrame(o, 0x02, bdk, rng);
+                o.flush();
+            } catch (IOException e) {
+                if (running) {
+                    disconnect();
+                    listener.onDisconnected("Send failed: " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    private void runLoop(String host, int port, String pin) {
+        String reason = "Disconnected";
+        try {
+            Socket s = new Socket();
+            s.setTcpNoDelay(true);
+            s.setReceiveBufferSize(512 * 1024);
+            s.connect(new InetSocketAddress(host, port), 5000);
+            socket = s;
+            out = s.getOutputStream();
+            DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
+
+            performWsHandshake(host, port, in, out);
+
+            byte[] pinBytes = pin.trim().getBytes(StandardCharsets.UTF_8);
+            synchronized (sendLock) {
+                writeMaskedWsFrame(out, 0x02, encodeBdkPacket(KIND_AUTH_PROOF, seq++, pinBytes), rng);
+                out.flush();
+            }
+
+            int frames = 0;
+            long bytesRx = 0;
+            int lastDirty = 0;
+            int lastDecodeUs = 0;
+            long statStart = System.nanoTime();
+            long lastPing = 0;
+
+            while (running) {
+                int b0 = in.readUnsignedByte();
+                int b1 = in.readUnsignedByte();
+                int opcode = b0 & 0x0F;
+                boolean masked = (b1 & 0x80) != 0;
+                long len = b1 & 0x7F;
+                if (len == 126) len = in.readUnsignedShort();
+                else if (len == 127) len = in.readLong();
+                if (len < 0 || len > MAX_WS_PAYLOAD) throw new IOException("WS frame too large: " + len);
+                byte[] mask = null;
+                if (masked) {
+                    mask = new byte[4];
+                    in.readFully(mask);
+                }
+                byte[] data = new byte[(int) len];
+                if (len > 0) {
+                    in.readFully(data);
+                    if (masked) {
+                        for (int i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
+                    }
+                }
+
+                if (opcode == 0x08) {
+                    reason = "Host closed connection";
+                    break;
+                } else if (opcode == 0x09) {
+                    synchronized (sendLock) {
+                        writeMaskedWsFrame(out, 0x0A, data, rng);
+                        out.flush();
+                    }
+                    continue;
+                } else if (opcode != 0x02 || data.length < 16) {
+                    continue;
+                }
+
+                bytesRx += data.length;
+                if (data[0] != 'B' || data[1] != 'D' || data[2] != 'K' || data[3] != '1') continue;
+                int kind = data[4] & 0xFF;
+                int plen = getU32LE(data, 12);
+                if (16 + plen > data.length) continue;
+
+                if (kind == KIND_AUTH_OK) {
+                    listener.onAuthOk();
+                    lastPing = System.nanoTime();
+                    sendPing();
+                } else if (kind == KIND_AUTH_REJECT) {
+                    String msg = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
+                    listener.onAuthReject("locked".equals(msg)
+                            ? "Session locked after 3 invalid attempts"
+                            : "Invalid session PIN");
+                } else if (kind == KIND_PONG && plen >= 8) {
+                    long sentNs = 0;
+                    for (int i = 0; i < 8; i++) sentNs |= ((long) (data[16 + i] & 0xFF)) << (i * 8);
+                    long rttNs = Math.max(0L, System.nanoTime() - sentNs);
+                    lastRttMs = (int) Math.max(1L, Math.round(rttNs / 1_000_000.0));
+                } else if (kind == KIND_KEYFRAME || kind == KIND_TILE_DELTA) {
+                    long t0 = System.nanoTime();
+                    int dirty = decodeTileFrame(data, 16, plen, listener);
+                    int decodeUs = (int) ((System.nanoTime() - t0) / 1000L);
+                    if (dirty >= 0) {
+                        frames++;
+                        lastDirty = dirty;
+                        lastDecodeUs = decodeUs;
+                        listener.onFrameComplete(fbW, fbH, dirty, decodeUs, data.length);
+                    }
+                }
+
+                long now = System.nanoTime();
+                if (lastPing > 0 && now - lastPing >= 2_000_000_000L) {
+                    lastPing = now;
+                    sendPing();
+                }
+                if (now - statStart >= 1_000_000_000L) {
+                    int kbps = (int) Math.round(bytesRx / 1024.0);
+                    listener.onStats(frames, kbps, lastRttMs, lastDirty, lastDecodeUs);
+                    frames = 0;
+                    bytesRx = 0;
+                    statStart = now;
+                }
+            }
+        } catch (Exception e) {
+            if (running) {
+                reason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            }
+        } finally {
+            boolean wasRunning = running;
+            disconnect();
+            if (wasRunning) listener.onDisconnected(reason);
+        }
+    }
+
+    private void performWsHandshake(String host, int port, DataInputStream in, OutputStream out) throws Exception {
+        byte[] nonce = new byte[16];
+        rng.nextBytes(nonce);
+        String key = base64Encode(nonce);
+        String req = "GET /ws HTTP/1.1\r\n"
+                + "Host: " + host + ":" + port + "\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: " + key + "\r\n"
+                + "Sec-WebSocket-Version: 13\r\n\r\n";
+        out.write(req.getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+
+        String status = readHttpLine(in);
+        if (status == null || !status.contains("101")) {
+            throw new IOException("WebSocket upgrade rejected: " + status);
+        }
+        String expectedAccept = computeWsAccept(key);
+        String gotAccept = null;
+        while (true) {
+            String line = readHttpLine(in);
+            if (line == null || line.isEmpty()) break;
+            int idx = line.indexOf(':');
+            if (idx > 0 && line.substring(0, idx).trim().equalsIgnoreCase("Sec-WebSocket-Accept")) {
+                gotAccept = line.substring(idx + 1).trim();
+            }
+        }
+        if (gotAccept == null || !gotAccept.equals(expectedAccept)) {
+            throw new IOException("Invalid Sec-WebSocket-Accept header");
+        }
+    }
+
+    /**
+     * Decodes a BDK1 64x64 dirty-tile payload and streams only dirty tiles directly to `sink`.
+     * Zero per-tile heap allocations: reuses `tileRawBuf`, `tileArgbBuf`, and native C `Inflater`.
+     */
+    public int decodeTileFrame(byte[] buf, int off, int len, TileSink sink) throws DataFormatException {
+        if (len < 8) return -1;
+        int w = getU16LE(buf, off);
+        int h = getU16LE(buf, off + 2);
+        int tileSz = buf[off + 5] & 0xFF;
+        int dirty = getU16LE(buf, off + 6);
+        if (w <= 0 || h <= 0 || tileSz <= 0 || tileSz > 64) return -1;
+
+        if (fbW != w || fbH != h) {
+            fbW = w;
+            fbH = h;
+            if (sink != null) sink.onResize(w, h);
+        }
+
+        int pos = off + 8;
+        int end = off + len;
+
+        for (int i = 0; i < dirty && pos + 14 <= end; i++) {
+            int tx = getU16LE(buf, pos);
+            int ty = getU16LE(buf, pos + 2);
+            int tw = getU16LE(buf, pos + 4);
+            int th = getU16LE(buf, pos + 6);
+            int enc = buf[pos + 8] & 0xFF;
+            int dlen = getU32LE(buf, pos + 10);
+            pos += 14;
+            if (dlen < 0 || pos + dlen > end) break;
+
+            int x0 = tx * tileSz;
+            int y0 = ty * tileSz;
+            int count = tw * th;
+            if (x0 + tw > w || y0 + th > h || count > tileArgbBuf.length) {
+                pos += dlen;
+                continue;
+            }
+
+            if (enc == 0 && dlen == 4) {
+                int argb = 0xFF000000
+                        | ((buf[pos] & 0xFF) << 16)
+                        | ((buf[pos + 1] & 0xFF) << 8)
+                        | (buf[pos + 2] & 0xFF);
+                Arrays.fill(tileArgbBuf, 0, count, argb);
+                if (sink != null) sink.onTile(x0, y0, tw, th, tileArgbBuf);
+            } else if (enc == 1 && dlen == count * 4) {
+                rgbaToArgb(buf, pos, tileArgbBuf, count);
+                if (sink != null) sink.onTile(x0, y0, tw, th, tileArgbBuf);
+            } else if (enc == 2) {
+                inflater.reset();
+                inflater.setInput(buf, pos, dlen);
+                int need = count * 4;
+                int filled = 0;
+                while (filled < need && !inflater.finished()) {
+                    int n = inflater.inflate(tileRawBuf, filled, need - filled);
+                    if (n == 0) break;
+                    filled += n;
+                }
+                if (filled == need) {
+                    rgbaToArgb(tileRawBuf, 0, tileArgbBuf, count);
+                    if (sink != null) sink.onTile(x0, y0, tw, th, tileArgbBuf);
+                }
+            }
+            pos += dlen;
+        }
+        return dirty;
+    }
+
+    private static void rgbaToArgb(byte[] rgba, int off, int[] argb, int count) {
+        int sp = off;
+        for (int i = 0; i < count; i++) {
+            argb[i] = 0xFF000000
+                    | ((rgba[sp] & 0xFF) << 16)
+                    | ((rgba[sp + 1] & 0xFF) << 8)
+                    | (rgba[sp + 2] & 0xFF);
+            sp += 4;
+        }
+    }
+
+    public static byte[] encodeBdkPacket(int kind, int seq, byte[] payload) {
+        int plen = payload != null ? payload.length : 0;
+        byte[] out = new byte[16 + plen];
+        out[0] = 'B'; out[1] = 'D'; out[2] = 'K'; out[3] = '1';
+        out[4] = (byte) kind; out[5] = 0; out[6] = 0; out[7] = 0;
+        putU32LE(out, 8, seq);
+        putU32LE(out, 12, plen);
+        if (plen > 0) System.arraycopy(payload, 0, out, 16, plen);
+        return out;
+    }
+
+    public static void writeMaskedWsFrame(OutputStream out, int opcode, byte[] payload, SecureRandom rng) throws IOException {
+        int n = payload.length;
+        byte[] mask = new byte[4];
+        rng.nextBytes(mask);
+        int hdrLen = n < 126 ? 6 : (n <= 65535 ? 8 : 14);
+        byte[] frame = new byte[hdrLen + n];
+        frame[0] = (byte) (0x80 | (opcode & 0x0F));
+        int p;
+        if (n < 126) {
+            frame[1] = (byte) (0x80 | n);
+            p = 2;
+        } else if (n <= 65535) {
+            frame[1] = (byte) (0x80 | 126);
+            frame[2] = (byte) ((n >>> 8) & 0xFF);
+            frame[3] = (byte) (n & 0xFF);
+            p = 4;
+        } else {
+            frame[1] = (byte) (0x80 | 127);
+            frame[2] = 0; frame[3] = 0; frame[4] = 0; frame[5] = 0;
+            frame[6] = (byte) ((n >>> 24) & 0xFF);
+            frame[7] = (byte) ((n >>> 16) & 0xFF);
+            frame[8] = (byte) ((n >>> 8) & 0xFF);
+            frame[9] = (byte) (n & 0xFF);
+            p = 10;
+        }
+        System.arraycopy(mask, 0, frame, p, 4);
+        p += 4;
+        for (int i = 0; i < n; i++) frame[p + i] = (byte) (payload[i] ^ mask[i & 3]);
+        out.write(frame);
+    }
+
+    public static String computeWsAccept(String clientKey) throws Exception {
+        MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+        byte[] digest = sha1.digest((clientKey.trim() + WS_GUID).getBytes(StandardCharsets.US_ASCII));
+        return base64Encode(digest);
+    }
+
+    public static String base64Encode(byte[] data) {
+        final char[] tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+        StringBuilder sb = new StringBuilder(((data.length + 2) / 3) * 4);
+        for (int i = 0; i < data.length; i += 3) {
+            int b0 = data[i] & 0xFF;
+            int b1 = (i + 1 < data.length) ? (data[i + 1] & 0xFF) : 0;
+            int b2 = (i + 2 < data.length) ? (data[i + 2] & 0xFF) : 0;
+            sb.append(tbl[b0 >>> 2]);
+            sb.append(tbl[((b0 & 3) << 4) | (b1 >>> 4)]);
+            sb.append(i + 1 < data.length ? tbl[((b1 & 0x0F) << 2) | (b2 >>> 6)] : '=');
+            sb.append(i + 2 < data.length ? tbl[b2 & 0x3F] : '=');
+        }
+        return sb.toString();
+    }
+
+    private static String readHttpLine(DataInputStream in) throws IOException {
+        StringBuilder sb = new StringBuilder(64);
+        int prev = -1;
+        while (true) {
+            int c = in.read();
+            if (c == -1) return sb.length() == 0 ? null : sb.toString();
+            if (c == '\n') {
+                if (prev == '\r' && sb.length() > 0) sb.setLength(sb.length() - 1);
+                return sb.toString();
+            }
+            sb.append((char) c);
+            prev = c;
+        }
+    }
+
+    private static int getU16LE(byte[] b, int o) {
+        return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8);
+    }
+
+    private static int getU32LE(byte[] b, int o) {
+        return (b[o] & 0xFF)
+                | ((b[o + 1] & 0xFF) << 8)
+                | ((b[o + 2] & 0xFF) << 16)
+                | ((b[o + 3] & 0xFF) << 24);
+    }
+
+    private static void putU16LE(byte[] b, int o, int v) {
+        b[o] = (byte) (v & 0xFF);
+        b[o + 1] = (byte) ((v >>> 8) & 0xFF);
+    }
+
+    private static void putU32LE(byte[] b, int o, int v) {
+        b[o] = (byte) (v & 0xFF);
+        b[o + 1] = (byte) ((v >>> 8) & 0xFF);
+        b[o + 2] = (byte) ((v >>> 16) & 0xFF);
+        b[o + 3] = (byte) ((v >>> 24) & 0xFF);
+    }
+}

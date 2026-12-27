@@ -1,7 +1,7 @@
 # Blood build artifacts & local caches
 .blood/
-blooddesk
-blooddesk.exe
+/blooddesk
+/blooddesk.exe
 *.exe
 *.pdb
 *.obj
