@@ -1,233 +1,216 @@
 <p align="center">
-  <img src="assets/hero-banner.png" alt="BloodDesk — Zero-Install Remote Desktop in Blood" width="100%" />
+  <img src="assets/hero-banner.png" alt="BloodDesk — Native Remote Desktop written in Blood" width="100%" />
 </p>
 
 <p align="center">
-  <img src="assets/logo.png" alt="BloodDesk Logo" width="84" />
+  <img src="assets/logo.png" alt="BloodDesk Logo" width="76" />
 </p>
 
 <h1 align="center">BloodDesk</h1>
 
 <p align="center">
-  <strong>Ultra-fast, post-quantum secured, memory-safe portable remote desktop engine for Windows &amp; Linux CLI, vertical <code>36.5 KB</code> Android APK with QR pairing &amp; RustDesk-style key combos, unified Rendezvous/Relay server, and zero-install browser viewer written in <a href="https://blood-lang.org">Blood</a>.</strong>
+  <strong>Ultra-lightweight, GPU-accelerated, post-quantum secured remote desktop written in <a href="https://blood-lang.org">Blood</a>.</strong><br/>
+  Native Windows Desktop GUI + CLI (<code>1.54 MiB</code>) · Signed Android APK with built-in QR scanner (<code>145 KB</code>) · Zero-install Web Viewer · Unified Rendezvous &amp; Relay Server.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/language-Blood_v0.0.24-e11d48?style=for-the-badge" alt="Blood v0.0.24" />
-  <img src="https://img.shields.io/badge/1080p_delta-5,405_FPS-ff1e42?style=for-the-badge" alt="5405 FPS 1080p Delta" />
-  <img src="https://img.shields.io/badge/post--quantum-ML--KEM--768-d9143a?style=for-the-badge" alt="NIST FIPS 203 ML-KEM-768" />
-  <img src="https://img.shields.io/badge/portable_cli-1.37_MB-10b981?style=for-the-badge" alt="1.37 MB Portable CLI" />
-  <img src="https://img.shields.io/badge/android_apk-48.5_KB-0ea5e9?style=for-the-badge" alt="48.5 KB Vertical Android APK" />
-  <img src="https://img.shields.io/badge/verify-27/27_Proved-f59e0b?style=for-the-badge" alt="27/27 Proved" />
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/release-v0.9.0-d9143a?style=for-the-badge" alt="Release v0.9.0" /></a>
+  <img src="https://img.shields.io/badge/Windows_GUI_+_CLI-1.54_MiB-111319?style=for-the-badge" alt="1.54 MiB Windows App" />
+  <img src="https://img.shields.io/badge/Android_APK-145_KB-10b981?style=for-the-badge" alt="145 KB Android APK" />
+  <img src="https://img.shields.io/badge/video-1--Pass_DXGI_GPU_H.264-ef234a?style=for-the-badge" alt="1-Pass DXGI GPU H.264" />
+  <img src="https://img.shields.io/badge/crypto-ML--KEM--768_PQC-181b24?style=for-the-badge" alt="NIST FIPS 203 ML-KEM-768" />
+  <img src="https://img.shields.io/badge/verify-29%2F29_Proved-f59e0b?style=for-the-badge" alt="29/29 Proved" />
 </p>
-
----
-
-**BloodDesk** reimagines **AnyDesk** and **RustDesk** from first principles in **Blood** — no Electron, no Flutter runtime, no Garbage Collector, no lifetimes, and **zero `unsafe` in Blood core**.
-
-A single **`1.36 MB`** portable native executable (Windows & Linux CLI) plus a **`36.5 KB`** signed vertical Android APK includes:
-- **Live Desktop Host (Windows & Linux CLI)** with DXGI Desktop Duplication GPU capture (GDI DIB fallback) + `SendInput` on Windows, runtime-loaded X11 + XTest (`dlopen`, zero compile-time X11 dev headers) on Linux, and UTF-8 Terminal QR + CRC-16 short Pairing Codes.
-- **Vertical Portrait Native Android APK (`36.5 KB`)** with QR / short Pairing Code onboarding (no IP/port typing), 1-tap Saved Devices, pinch-to-zoom (`1×–4×`), and RustDesk-style sticky `Ctrl`/`Alt`/`Shift`/`Win` + `Ctrl+C`, `Ctrl+V`, `Alt+Tab`, `Win+D`, `Ctrl+Alt+Del` combos.
-- **Zero-Install Browser Viewer** embedded straight into the binary: open `http://<host>:21118` on any device with parallel `Promise.all` + `DecompressionStream('deflate-raw')` decoding and hardened CSP headers.
-- **Post-Quantum Hybrid Cryptography:** pure 0-unsafe NIST FIPS 203 **ML-KEM-768** + X25519 hybrid key exchange, hardware-accelerated **AES-256-GCM (AES-NI)** & **ChaCha20-Poly1305** AEAD, and constant-time PIN authentication (`std.crypto.ct_eq`).
-- **64×64 AVX2 Dirty-Tile Differential Codec** (`~4,651 FPS` browser / `~5,464 FPS` LAN) combining 0-collision band-skip `memcmp`, 4-byte `Solid` RLE, raw DEFLATE, and Zstandard.
-- **Unified Rendezvous + Relay Server** replacing both RustDesk's `hbbs` and `hbbr` in one binary, formally verified with `pkg/verify` (`26/26` passed, `0` lint findings).
-
----
-
-## Why BloodDesk?
-
-| Dimension | BloodDesk (Blood) | RustDesk (Rust + Flutter) | AnyDesk (C++ Proprietary) |
-| :--- | :---: | :---: | :---: |
-| **Executable Size** | **~1.36 MB** Win/Linux CLI + **36.5 KB** Android APK | ~35–60 MB | ~15–20 MB |
-| **Idle Memory (RSS)** | **5.1 MiB** | ~180–350 MiB | ~80–150 MiB |
-| **Post-Quantum Crypto** | **Hybrid X25519 + NIST FIPS 203 ML-KEM-768** | Classical Curve25519 | Classical RSA/TLS |
-| **Viewer Install Required** | **No** (embedded HTML5 PWA + **36.5 KB** vertical APK w/ QR) | Yes (Desktop/Mobile app) | Yes (Desktop/Mobile app) |
-| **Rendezvous + Relay Server** | **1 unified binary** (`blooddesk server`) | 2 binaries (`hbbs` + `hbbr`) | Proprietary cloud |
-| **Core Memory Safety** | **0 `unsafe` in Blood core** | Rust + C/C++/Dart FFI | Unmanaged C++ |
-| **Formal State Verification** | **Exhaustive `pkg/verify` model check** | Unit tests | Closed source |
-| **Self-Hosting & Licensing** | **100% MIT Open Source** | AGPL / Pro paywall | Commercial nag screens |
-
----
-
-## Zero-Install Browser Viewer
-
-Start `blooddesk host` and open the URL from any browser on your LAN — no client app, no CDN, no account, no commercial-use popups:
 
 <p align="center">
-  <img src="assets/web-viewer-preview.png" alt="BloodDesk Zero-Install Web Viewer" width="100%" />
+  <a href="#downloads--quick-start">Downloads</a> ·
+  <a href="#native-windows-desktop-app">Windows App</a> ·
+  <a href="#native-android-client-145-kb">Android APK</a> ·
+  <a href="#zero-install-web-viewer">Web Viewer</a> ·
+  <a href="#blooddesk-v090-vs-rustdesk-v155">Comparison</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#architecture--security">Architecture</a> ·
+  <a href="#build-from-source">Build</a>
 </p>
 
-- **Real-time telemetry HUD:** live FPS, measured RTT `ms`, KB/s bandwidth, dirty tile count, Clipboard push, `Fit / 1:1`, `Control / View only`, mobile `Keys`, and Fullscreen mode.
-- **Parallel native browser decompression:** dirty 64×64 tiles decompress concurrently via `Promise.all` + `DecompressionStream('deflate-raw')` onto an HTML5 `<canvas>` with zero third-party scripts and hardened CSP / `X-Frame-Options` headers.
-- **Constant-time PIN authentication & brute-force lockout:** `ct_eq_bytes` prevents timing side-channels, and 3 consecutive invalid PINs transition the verified session state machine to `LockedOut`.
+---
+
+## Downloads & Quick Start
+
+Grab pre-built portable binaries from [**Release `v0.9.0`**](https://github.com/Dafenxz0/blooddesk/releases/tag/v0.9.0) — zero installer, zero Electron/Flutter runtime, zero accounts:
+
+| Artifact | Platform | Size | Notes |
+| :--- | :--- | :---: | :--- |
+| [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v0.9.0/blooddesk-windows-x86_64.exe) | Windows 10/11 x64 | **`1.54 MiB`** | Double-click for Native GUI, or run CLI (`host`, `server`, `bench`) |
+| [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v0.9.0/blooddesk-android.apk) | Android 7.0+ (API 24+) | **`145.3 KB`** | Signed v2/v3 APK with built-in Camera2 QR scanner & GPU H.264 |
+| [`blooddesk-promo.mp4`](https://github.com/Dafenxz0/blooddesk/releases/download/v0.9.0/blooddesk-promo.mp4) | 1080p60 Launch Film | **`11.1 MB`** | 24-second promotional film rendered with HyperFrames |
+| Linux CLI (`blood build -o blooddesk`) | Linux x64/arm64 | **`~1.4 MiB`** | Runtime `dlopen` X11 + XTest backend (no X11 dev headers required) |
+
+### 30-Second Start
+
+1. **On Windows:** Double-click `blooddesk-windows-x86_64.exe`. Your 9-digit **ID**, **PIN**, live **QR code**, and clean alphanumeric **Access Code** (`R2M0 339A VD23`) appear immediately. Toggle **Acceso 4G / Internet** (or run `blooddesk-wan.ps1`) to reach your PC over 4G/5G without port forwarding.
+2. **On Android:** Install `blooddesk-android.apk`, tap **Escanear QR** (built-in native camera scanner — no external app needed) or paste the alphanumeric code. Connected hosts are saved for 1-tap reconnection.
+3. **In Any Browser:** Open `http://<lan-ip>:21118` or your `https://*.trycloudflare.com` link and enter the 6-digit PIN — zero installation.
 
 ---
 
-## Native Vertical Android Client (`36.5 KB` Signed APK)
+## Native Windows Desktop App
 
-BloodDesk ships a zero-dependency vertical portrait Android client in [`android/`](android/) — **no AndroidX, no Flutter, no Compose, no OkHttp** — compiling directly with Android SDK `aapt2` + `d8` + `apksigner` into a **`36.5 KB`** APK (`~1,000×` smaller than RustDesk's ~35 MB APK):
-
-- **Zero IP/Port Typing:** scan the UTF-8 **Terminal QR** printed by `blooddesk host` (`blooddesk://p/...` deep link) or enter the CRC-16 checked short Pairing Code (`BDK-XXXXX-XXXXX-XXXXX-XXXXX`).
-- **Saved Devices Quick Access:** RustDesk-style vertical home list persisting paired hosts for instant 1-tap connect, rename, and removal.
-- **Vertical Portrait Streaming + Key Combos:** pinch-to-zoom (`1×–4×`), 2-finger pan/scroll, sticky `Ctrl` / `Alt` / `Shift` / `Win` modifiers, and 1-tap `Ctrl+C`, `Ctrl+V`, `Alt+Tab`, `Win+D`, `Ctrl+Alt+Del`, `Esc`, `Tab`, `R-Click`, and arrow keys.
-- **Direct `TCP_NODELAY` + Native C `zlib` (`14 µs` live `3440×1440` delta decode)** with tile-granular dirty-rect GPU `SurfaceView` blitting.
-
-```powershell
-# Build & sign blooddesk-android.apk locally (Android SDK 34 + JDK 17)
-powershell -ExecutionPolicy Bypass -File android/build.ps1
-```
-
----
-
-## Measured Performance Benchmarks
-
-Every metric below was measured directly on Windows 11 x86-64 using Blood `v0.0.24` (`blood build -o blooddesk.exe`) and is **100% reproducible** by running `blooddesk bench` on your own machine:
-
-| Workload | Encode | Decode | Throughput / FPS | Wire Size / Metric |
-| :--- | :---: | :---: | :---: | :--- |
-| **1080p Desktop Editing (DeflateRaw · Browser/Android)** | `215 µs` | `15 µs` | **~4,651 FPS** | `657 B/frame` (`12,624×` vs raw) |
-| **1080p Desktop Editing (Zstd · Native P2P)** | `221 µs` | `19 µs` | **~4,524 FPS** | `575 B/frame` (`14,425×` vs raw 8.1 MiB) |
-| **1080p Desktop Editing (Raw · Gigabit LAN)** | `183 µs` | `3 µs` | **~5,464 FPS** | Bit-exact AVX2 `memcmp` band-skip |
-| **1440p Desktop Editing (Zstd · Native P2P)** | `309 µs` | `18 µs` | **~3,236 FPS** | `564 B/frame` (`26,144×` vs raw 14.4 MiB) |
-| **1080p Heavy Scroll (~25% complex dirty · DeflateRaw)** | `3.03 ms` | `1.76 ms` | **~330 FPS** | `144/510` dirty tiles (`10×` reduction) |
-| **Post-Quantum NIST FIPS 203 ML-KEM-768 (0 unsafe)** | `38 µs` encaps | `35 µs` decaps | **`39 µs` keygen** | `702 µs` Hybrid X25519+ML-KEM-768 KEX |
-| **AES-256-GCM Hardware-Accelerated AEAD (64 KiB)** | — | — | **~4,657–5,403 MB/s** | `24–28 µs` round-trip (`AES-NI=true`) |
-| **ChaCha20-Poly1305 E2EE Transport (64 KiB)** | — | — | **~3,470 MB/s** | `37 µs` round-trip per 64 KiB frame |
-| **BDK1 16-Byte Wire Header Decode (2M frames)** | — | — | **~816 M frames/s** | **`heap_allocs_delta = 0`** |
-| **Live OS Monitor Capture (`3440×1440` DXGI GPU)** | `12 ms` | — | **~77–80 FPS** | Real 5-megapixel DXGI Desktop Duplication |
-| **Idle Startup Memory / Portable Footprint** | — | — | **5.1 MiB RSS** | **`1.36 MiB` Win/Linux CLI + `36.5 KB` APK** |
-
-```text
-Run it yourself:
-$ ./blooddesk.exe bench
-```
-
----
-
-## Architecture
+Double-clicking `blooddesk.exe` launches a pure Win32 C11 HiDPI darkroom application (`17.7 MB` working set RAM, `<40 ms` startup, custom titlebar icon, ClearType typography, Windows 11 dark frame) modeled on RustDesk's proven workflow with Blood's obsidian-and-crimson craft:
 
 <p align="center">
-  <img src="assets/architecture.png" alt="BloodDesk Architecture" width="100%" />
+  <img src="assets/windows-gui-preview.png" alt="BloodDesk Native Windows Desktop GUI" width="92%" />
 </p>
 
-### Pipeline Breakdown
-
-1. **Typed-Effect Platform Abstraction (`src/platform.blood`, `native/platform_win32.c`, `native/platform_posix.c`):**
-   - `service DeskPlatform` decouples screen capture, mouse/keyboard injection, and clipboard access from OS APIs.
-   - **Windows (`native/platform_win32.c`):** DXGI Desktop Duplication GPU capture (`~77–80 FPS` at `3440×1440`) with automatic persistent Win32 DIB fallback, `timeBeginPeriod(1)` pacing, `SendInput`, and clipboard sync.
-   - **Linux (`native/platform_posix.c`):** runtime `dlopen("libX11.so.6")` + `dlopen("libXtst.so.6")` screen capture and input injection with graceful headless fallback and zero compile-time X11 dev-header requirements.
-2. **64×64 AVX2 Dirty-Tile Differential Codec (`src/codec.blood`):**
-   - Band-level + row-wise LLVM AVX2 `memcmp` (`slice.eq`) against the previous frame skips unchanged regions with **zero hash collisions** (`~4,651 FPS` at 1080p; `0` dirty tiles = `8` bytes on the wire).
-   - Uniform UI backgrounds hit the **4-byte `TileEncoding.Solid` fast path** (`16,384 B → 4 B`).
-   - Complex dirty tiles compress into pre-allocated scratch buffers via **Zstd** (native peers) or **raw DEFLATE** (browser & Android C `zlib`), automatically falling back to `Raw` when incompressible.
-3. **Post-Quantum & BDK1 Framing (`src/pqc.blood`, `src/crypto.blood`, `src/proto.blood`, `src/qr.blood`):**
-   - Pure 0-unsafe **NIST FIPS 203 ML-KEM-768** (`39 µs` keygen / `38 µs` encaps / `35 µs` decaps) combined with X25519 hybrid key exchange (`702 µs` full handshake), Ed25519 identities, HKDF-SHA256, hardware **AES-256-GCM (`AES-NI`)**, and **ChaCha20-Poly1305** AEAD.
-   - 16-byte aligned BDK1 wire header verified at `@budget(max_heap_allocs: 0)` (`~816 M headers/s`).
-   - Pure Blood **ISO/IEC 18004 QR generator** + Crockford Base32 CRC-16 short Pairing Codes (`BDK-XXXXX-...`).
-4. **Unified Rendezvous + Relay Server (`src/session.blood`, `src/net.blood`):**
-   - Single-process replacement for `hbbs` + `hbbr`: 9-digit Device ID registration, heartbeat TTL eviction, peer lookup, and one-time relay ticket allocation — tested deterministically in memory using Blood's `std.sim.NetEnv`.
+- **Left Sidebar (`Tu escritorio`):** 9-digit Device ID + Copy, 6-digit PIN (Show/Hide/Regenerate), live scannable ISO/IEC 18004 vector QR, clean pure-alphanumeric Access Code, and 1-click **Acceso 4G / Internet** TLS 1.3 tunnel toggle.
+- **Right Workspace (`Controlar escritorio remoto`):** Paste any alphanumeric BloodDesk code, URL, or LAN IP to launch a remote session; manage **Recientes**, inspect hardware **Estado** (display, NVENC, TLS/ML-KEM-768), and adjust **Ajustes** (`60 FPS` / `30 FPS`).
+- **Full CLI Preserved:** Running `blooddesk host`, `blooddesk server`, `blooddesk connect`, `blooddesk bench`, or `blooddesk info` from a terminal stays 100% headless and scriptable.
 
 ---
 
-## Quickstart
+## Native Android Client (`145 KB`)
+
+Built directly against Android SDK 34 + JDK 17 with **zero Gradle, zero AndroidX, zero Flutter, and zero Compose**, the signed APK weighs **`145.3 KB`** (`197×` smaller than RustDesk's `27.98 MB` APK) while delivering native GPU performance:
+
+- **Built-in Native `Camera2` QR Scanner:** Fullscreen live viewfinder with crimson reticle, continuous autofocus, flashlight torch toggle, and stripped QR-only Apache-2.0 ZXing decoding directly from the `YUV_420_888` luma plane.
+- **Clean Alphanumeric Access Codes:** Zero ugly symbols — 12-char Crockford Base32 (`XXXX XXXX XXXX`) on LAN and pure uppercase `W...` blocks on 4G/5G WAN with built-in CRC typo detection.
+- **Zero-Copy Hardware H.264 + Zero-Lag Drain:** `MediaCodec("video/avc")` renders directly onto a GPU `TextureView` `Surface` with API 30+ `KEY_LOW_LATENCY`, vendor low-latency hints, and stale-frame dropping so cellular connections never accumulate playback lag.
+- **Adapted Mobile Keyboard Mode:** Opening the keyboard hides the bottom bar and FAB, docking a single `46dp` translucent key strip flush above Gboard (`↓` close button on left + `Ctrl`/`Alt`/`Shift`/`Win`/`Esc`/`Tab`/arrows/`Del`/`Copy`/`Paste`/`Fn` inline swap), auto-centering the viewport on the cursor and auto-restoring on native IME dismiss.
+- **Unslopped 9:16 Controls:** Calm flat Home screen, 5-item thumb-zone dock (`Vista`, `Teclado`, `Ratón/Táctil`, `Girar`, `Más`), simplified single-line bottom sheets (`Rápido / Nítido / Exacto`), pinch-to-zoom (`1×–8×`), 3-finger smooth scroll, edge scroll rail, and bidirectional clipboard sync.
+
+---
+
+## Zero-Install Web Viewer
+
+Embedded straight inside `blooddesk.exe` with strict CSP / `X-Frame-Options` headers and zero third-party CDNs:
+
+<p align="center">
+  <img src="assets/web-viewer-preview.png" alt="BloodDesk Zero-Install Web Viewer" width="92%" />
+</p>
+
+- **RustDesk-Style Collapsible Floating Pill:** Full-viewport remote canvas with a minimal top-center toolbar showing live FPS, RTT `ms`, KB/s, and native Popover panels for Quality (`Rápido` / `Nítido` / `Exacto`), Shortcuts (`Ctrl+Alt+Supr`, `Win`, `Alt+Tab`, `Alt+F4`, `Ctrl+C/V`), inline Clipboard sync, and native `<dialog>` QR mobile handoff.
+- **Hardware WebCodecs H.264 + Parallel `DeflateRaw` Fallback:** Uses browser `VideoDecoder` (`optimizeForLatency: true`) when available and falls back seamlessly to parallel `Promise.all` + `DecompressionStream('deflate-raw')` 64×64 dirty tiles.
+
+---
+
+## BloodDesk `v0.9.0` vs RustDesk `v1.5.5`
+
+| Dimension | BloodDesk `v0.9.0` (Blood + C11) | RustDesk `v1.5.5` (Rust + Flutter) |
+| :--- | :---: | :---: |
+| **Windows Executable Size** | **`1.54 MiB`** (`1,620,480 B`, GUI + CLI + Server) | `25.17 MB` (`26,389,016 B` · `16.3×` larger) |
+| **Android Signed APK Size** | **`145.3 KB`** (`148,811 B`, w/ built-in QR scanner) | `27.98 MB` (`29,335,738 B` · `197×` larger) |
+| **Idle Memory (RSS)** | **`5.1 MiB`** CLI · **`17.7 MB`** Native GUI | `~180–350 MiB` (Flutter runtime) |
+| **Video Pipeline** | **1-pass DXGI BGRA→NV12 GPU H.264** + AVX2 Tiles | Software/HW VP8/VP9/AV1/H.264 |
+| **Post-Quantum Key Exchange** | **Hybrid X25519 + NIST FIPS 203 ML-KEM-768** | Classical Curve25519 |
+| **Zero-Install Browser Viewer** | **Embedded in binary** (WebCodecs H.264 + Tiles) | Requires separate web client |
+| **Rendezvous + Relay Server** | **1 binary** (`blooddesk server`) | 2 binaries (`hbbs` + `hbbr`) |
+| **Formal State Verification** | **Exhaustive `pkg/verify` model check (29/29)** | Unit tests |
+| **License** | **100% MIT Open Source** | AGPL-3.0 / Pro features |
+
+---
+
+## Benchmarks
+
+All local metrics are reproducible via `./blooddesk bench`; WAN streaming metrics were measured live over Cloudflare TLS 1.3 (`wss://`) from a `3440×1440` Windows 11 host (RTX 5080 NVENC) using `BdkSelfTest --pair`:
+
+| Workload | Result | Details |
+| :--- | :---: | :--- |
+| **Live 4G/5G WAN GPU H.264 (`wss://`)** | **`46–52 FPS` · `57 ms` RTT** | `212 KB/s` avg · instant `1720×720 → 3440×1440` switch |
+| **1-Pass DXGI → NV12 NVENC Encode** | **`1.51 ms` (720p) · `4.46 ms` (1440p)** | Skips 20 MB RGBA copy; `0.01 ms` idle skip |
+| **1080p Dirty-Tile Delta (`DeflateRaw` / `Zstd` / `Raw`)** | **`4,651` / `4,524` / `5,464 FPS`** | `575–657 B/frame` (`14,425×` compression vs raw) |
+| **1440p Dirty-Tile Delta (`Zstd`)** | **`3,236 FPS`** (`309 µs` enc / `18 µs` dec) | `564 B/frame` (`26,144×` vs 14.4 MiB raw) |
+| **Post-Quantum ML-KEM-768 (0 unsafe)** | **`39 µs` keygen · `38 µs` enc · `35 µs` dec** | `702 µs` full Hybrid X25519 + ML-KEM-768 KEX |
+| **AES-256-GCM AEAD (64 KiB, AES-NI)** | **`4,657–5,403 MB/s`** | `24–28 µs` round-trip (`ChaCha20-Poly1305`: `3,470 MB/s`) |
+| **BDK1 16-Byte Header Decode (2M frames)** | **`816 M frames/s`** | `@budget(max_heap_allocs: 0)` enforced |
+
+---
+
+## Architecture & Security
+
+<p align="center">
+  <img src="assets/architecture.png" alt="BloodDesk Architecture Diagram" width="95%" />
+</p>
+
+1. **1-Pass Capture & Encode (`native/platform_win32.c`, `native/h264_win32.c`, `native/platform_posix.c`):**
+   - Windows maps DXGI Desktop Duplication `B8G8R8A8` straight into BT.601 NV12 + native Windows cursor compositing and feeds Media Foundation Hardware H.264 MFT (NVENC > QSV > AMF > SW) in a single pass, falling back gracefully to GDI DIB or 64×64 AVX2 tiles.
+   - Linux loads `libX11.so.6` + `libXtst.so.6` dynamically via `dlopen` with zero compile-time X11 dev headers.
+2. **Protocol & Post-Quantum Crypto (`src/proto.blood`, `src/pqc.blood`, `src/crypto.blood`, `src/qr.blood`):**
+   - Zero-allocation 16-byte `BDK1` header, pure 0-unsafe NIST FIPS 203 **ML-KEM-768** + X25519 hybrid handshake, Ed25519 peer identity, HKDF-SHA256, AES-256-GCM / ChaCha20-Poly1305 AEAD, constant-time PIN comparison (`ct_eq_bytes`), and pure Blood ISO/IEC 18004 QR generation.
+3. **Formally Verified Session Security (`src/session.blood`, `src/session_tests.blood`):**
+   - Exhaustive `pkg/verify` finite model checking + conformance (`29/29` passed, `0` lint findings) proves unauthenticated or `ViewOnly` peers can never inject input, 3 bad PINs enforce `LockedOut`, and anti-replay counters never regress.
+
+> **Pre-Alpha Security Notice:** Blood is in pre-alpha (`v0.0.24`) and its `std.crypto` primitives are unaudited. Use BloodDesk on trusted LANs, behind Tailscale/WireGuard, or over TLS (`wss://` via Cloudflare Tunnel / Caddy / Nginx). Note that `trycloudflare.com` quick tunnels expose a temporary public HTTPS endpoint gated by your 6-digit PIN and 3-attempt lockout.
+
+---
+
+## Build from Source
 
 ### Prerequisites
-- **[Blood `v0.0.24`](https://github.com/anomalyco/blood)** (`install.ps1` on Windows or `install.sh` on macOS/Linux)
-- **Clang 16+** (`winget install LLVM.LLVM` on Windows, Xcode CLT on macOS, or `clang` on Linux)
-
-### Build, Verify & Run
+- **[Blood `v0.0.24`](https://github.com/anomalyco/blood)** + **Clang 16+** (Windows/Linux/macOS)
+- **JDK 17 + Android SDK 34** *(only for building `blooddesk-android.apk`)*
 
 ```bash
 git clone https://github.com/Dafenxz0/blooddesk.git
 cd blooddesk
 
-# 1. Type-check, lint (0 warnings), and run all 26 tests + formal model checker
-blood check
-blood lint
-blood test
+# Verify types, 0 lint findings, and all 29 tests + formal model checks
+blood check && blood lint && blood test
 
-# 2. Build the single ~1.36 MB native binary (Windows or Linux CLI)
+# Build native executable (Windows GUI+CLI or Linux CLI)
 blood build -o blooddesk
 
-# 3. Run the reproducible benchmark suite on your machine
+# Run reproducible benchmarks or launch the host / server
 ./blooddesk bench
-
-# 4. Start the live desktop host + Terminal QR + embedded zero-install browser viewer
-./blooddesk host --port 21118 --pin 482917 --fps 60
-# -> Scan the printed QR in the 36.5 KB Android app, or open http://<lan-ip>:21118 in any browser!
-```
-
-### Other Commands
-
-```bash
-# Show generated 9-digit Device ID, Ed25519 public key, and detected monitor
-./blooddesk info
-
-# Run the unified Rendezvous + Relay server (hbbs + hbbr in one binary)
+./blooddesk host --port 21118 --fps 60
 ./blooddesk server --port 21116
-
-# Resolve a 9-digit Device ID against a BloodDesk Rendezvous server
-./blooddesk connect --id "530 230 630" --server 127.0.0.1:21116
 ```
 
----
+```powershell
+# Build & sign the 145 KB Android APK (strips ZXing Core down to QR-only classes)
+powershell -ExecutionPolicy Bypass -File android/build.ps1
 
-## Formal Verification & Testing
+# Start a zero-config 4G/5G WAN TLS 1.3 host
+powershell -ExecutionPolicy Bypass -File blooddesk-wan.ps1 -Port 21118 -Fps 60
+```
 
-BloodDesk leverages Blood's first-class verification ecosystem (`pkg/verify` + `std.sim.NetEnv` + `@budget`):
-
-- **Exhaustive Finite Model Checking (`src/session_tests.blood`):** `verify.spec.explore` + `verify.spec.conform` prove across every reachable state that:
-  1. Unconnected sessions can **never** hold `ViewOnly` or `FullControl` privileges.
-  2. Unauthenticated or `ViewOnly` sessions can **never** inject mouse/keyboard/clipboard events.
-  3. 3 failed authentication attempts strictly enforce `LockedOut`.
-  4. Sequence numbers can **never** regress (anti-replay).
-- **Property-Based Testing with Shrinking (`src/proto_tests.blood`, `src/codec_tests.blood`):** verifies bit-exact pixel round-trips and wire serialization across randomized inputs.
-- **Zero-Allocation Hot-Path Gate (`src/proto_tests.blood`):** enforces `@budget(max_heap_allocs: 0)` on `decode_header`.
-- **In-Memory Deterministic Networking (`src/net_tests.blood`):** tests full BDK1 packet framing over `std.sim.NetEnv` virtual sockets without touching OS ports.
-
-> **Security & Pre-Alpha Notice:** Blood is currently in early pre-alpha (`v0.0.24`), and its standard library cryptography primitives (`std.crypto`) are explicitly unaudited. Use BloodDesk on trusted LANs, over WireGuard/Tailscale, or behind an audited TLS reverse proxy (Caddy/Nginx) until Blood reaches 1.0 cryptographic audits.
-
----
-
-## Project Structure
+### Project Layout
 
 ```text
 blooddesk/
-├── package.blood              # Blood manifest, Win32 DXGI + Linux dlopen link targets
+├── package.blood                  # Blood manifest & Win32/POSIX FFI link configuration
+├── blooddesk-wan.ps1              # Zero-config 4G/5G Cloudflare TLS 1.3 tunnel launcher
 ├── native/
-│   ├── platform_win32.c       # DXGI Desktop Duplication GPU capture + GDI DIB fallback + SendInput
-│   └── platform_posix.c       # Runtime dlopen(libX11 + libXtst) Linux capture & input injection
+│   ├── gui_win32.c                # Native Win32 C11 darkroom Desktop GUI (17.7 MB RAM)
+│   ├── h264_win32.c               # 1-pass DXGI BGRA->NV12 + Media Foundation GPU H.264 MFT
+│   ├── platform_win32.c           # DXGI Desktop Duplication + GDI DIB fallback + SendInput
+│   ├── bd_jpeg.c                  # Zero-dependency baseline JPEG dirty-rect fallback encoder
+│   └── platform_posix.c           # Linux runtime dlopen(libX11 + libXtst) backend
 ├── src/
-│   ├── main.blood             # Windows & Linux CLI (host, server, connect, bench, info)
-│   ├── proto.blood            # BDK1 16-byte wire protocol & 9-digit Device ID codec
-│   ├── pqc.blood              # Pure 0-unsafe NIST FIPS 203 ML-KEM-768 + Hybrid X25519 KEX
-│   ├── crypto.blood           # Ed25519, HKDF-SHA256, AES-256-GCM (AES-NI) & ChaCha20-Poly1305
-│   ├── qr.blood               # ISO/IEC 18004 QR generator (Terminal UTF-8 + SVG) & CRC-16 Pair Code
-│   ├── codec.blood            # 64x64 AVX2 memcmp dirty-tile codec + adaptive QoS
-│   ├── session.blood          # Verified session security state machine & hbbs+hbbr directory
-│   ├── web.blood              # RFC 6455 WebSocket + polished Unslop HTML5 viewer & QR modal
-│   ├── net.blood              # TCP rendezvous/relay server & live streaming host loop
-│   ├── platform.blood         # DeskPlatform typed-effect service + OS & Synthetic layers
-│   ├── bench.blood            # Reproducible 1080p/1440p, ML-KEM-768, AES-NI, wire & DXGI benchmarks
-│   └── *_tests.blood          # 26 unit, PQC, QR, property, simulated-net & pkg/verify proofs
-├── android/                   # Zero-dependency 36.5 KB vertical portrait Android APK (QR + Saved Devices + combos)
-├── promo-video/               # Remotion 1080p promotional video + 128 BPM arterial synth soundtrack
-└── assets/                    # Official logo, hero banner, architecture diagram & viewer showcase
+│   ├── main.blood                 # Entry point: native GUI (default/`ui`) & full CLI
+│   ├── net.blood                  # Pipelined 60 FPS WebSocket host + unified hbbs/hbbr server
+│   ├── web.blood                  # Embedded RustDesk-style Web Viewer (WebCodecs H.264 + Tiles)
+│   ├── qr.blood                   # Pure Blood ISO/IEC 18004 QR + alphanumeric LAN/WAN codes
+│   ├── codec.blood                # 64x64 AVX2 memcmp dirty-tile codec + adaptive QoS
+│   ├── pqc.blood / crypto.blood   # NIST FIPS 203 ML-KEM-768, X25519, Ed25519, AES-GCM, ChaCha20
+│   ├── proto.blood / session.blood# Zero-alloc BDK1 wire framing + verified state machine
+│   └── *_tests.blood / bench.blood# 29 tests, pkg/verify proofs, std.sim.NetEnv & benchmarks
+├── android/                       # 145 KB signed native APK (Camera2 QR, GPU H.264, 9:16 UI)
+├── promo-hyperframes/             # 1080p60 launch film project (HyperFrames + GSAP + original OST)
+└── assets/                        # Official branding, Windows GUI & Web screenshots, promo film
 ```
 
 ---
 
-## Roadmap
+## Release History
 
-- [x] `v0.1.0` — BDK1 wire protocol, 64×64 dirty-tile codec, ChaCha20-Poly1305 AEAD, formal `pkg/verify` model checking, Win32 capture/input/clipboard, unified `hbbs+hbbr` server, zero-install browser viewer.
-- [x] `v0.2.0` — Native zero-dependency Android APK (`28.5 KB`), Unslop + tactile UI polish, constant-time PIN auth & CSP headers, Nano Banana brand logo & Remotion promo video.
-- [x] `v0.3.0` — Pure 0-unsafe **NIST FIPS 203 ML-KEM-768 + X25519** post-quantum crypto, **DXGI Desktop Duplication GPU capture** (`~77–80 FPS` 5MP), **AVX2 `memcmp` `4,651 FPS` codec**, Linux runtime `dlopen` X11+XTest backend, **Terminal/Web QR + CRC-16 Pairing Codes**, vertical portrait **36.5 KB Android APK** with Saved Devices & RustDesk key combos.
-- [x] `v0.4.0` — **4G/5G WAN over TLS 1.3 (`wss://`)** with zero port forwarding (`blooddesk-wan.ps1` + `--public`), **DXGI dirty-rect capture (`~102 FPS` at `3440×1440`) + live cursor**, **`5,405 FPS` delta**, live **`4G / HD / RAW`** switcher (`1720×720` Turbo 4G mode), **48.5 KB flagship Android APK** (async TX queue, Precision Trackpad + Direct Touch, focal pinch-zoom, Gboard Unicode IME, bidirectional clipboard, auto-reconnect, edge-to-edge notch insets & collapsible RustDesk dock).
-- [ ] `v0.5.0` — Direct UDP NAT hole-punching & QUIC transport multiplexing (`pkg/quic`), PipeWire/Wayland native capture, live audio & chunked drag-and-drop file transfers.
+- **`v0.9.0`** — Native Windows Desktop GUI (`1.54 MiB`, `17.7 MB` RAM, RustDesk layout + live QR + 4G toggle), built-in Android `Camera2` QR scanner (`145.3 KB` APK), clean pure-alphanumeric LAN & WAN pairing codes, 1-pass DXGI BGRA→NV12 GPU H.264 + Android stale-frame drop, adapted single-row mobile keyboard bar, unslopped Android Home/sheets, and RustDesk-style collapsible Web Viewer.
+- **`v0.8.0`** — Hardware Media Foundation GPU H.264 NVENC/AMF/QSV encoder (`1.51 ms`) + Android zero-copy `MediaCodec` `TextureView` (`52 FPS` over 4G TLS 1.3), full-width 9:16 bottom sheets, giant cursor removed, and 1080p60 HyperFrames launch film.
+- **`v0.4.0`** — Zero-config 4G/5G WAN over TLS 1.3 (`wss://`), DXGI dirty-rect capture, live `4G / HD / RAW` quality switcher, and trackpad/touch mobile controls.
+- **`v0.3.0`** — Pure 0-unsafe NIST FIPS 203 **ML-KEM-768 + X25519** PQC, AVX2 `5,464 FPS` dirty-tile codec, Linux `dlopen` X11 backend, and ISO/IEC 18004 QR pairing.
+- **`v0.1.0 – v0.2.0`** — Initial BDK1 protocol, formal `pkg/verify` proofs, unified `hbbs+hbbr` server, zero-install browser viewer, and first native Android APK.
 
 ---
 
 ## License
 
-MIT © [Dafenxz0](https://github.com/Dafenxz0)
+MIT © [Dafenxz0](https://github.com/Dafenxz0) · QR decoding on Android uses Apache-2.0 [ZXing Core](https://github.com/zxing/zxing) (stripped to QR-only classes).

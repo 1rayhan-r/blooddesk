@@ -32,8 +32,38 @@ pub fn crc16_ccitt(data: [u8]) -> u16 {
     crc
 }
 
-/// Encodes `(ip4, port, numeric_pin)` into a compact, typo-checked Pairing Code (`BDK-XXXXX-XXXXX-XXXXX-XXXX`).
+/// Encodes `(ip4, port, numeric_pin)` into a clean alphanumeric Pairing Code:
+/// - Default port 21118: 12 pure Crockford Base32 chars (`XXXX XXXX XXXX`, 32b IP + 20b PIN + 8b CRC)
+/// - Custom port: 20 pure Crockford Base32 chars (`XXXX XXXX XXXX XXXX XXXX`, 96b + CRC-16)
 pub fn encode_pairing_code(ip0: u8, ip1: u8, ip2: u8, ip3: u8, port: u16, pin_num: u32) -> str {
+    if port == 21118 && pin_num <= 999_999 {
+        let p = pin_num & 0x000f_ffff
+        let chk_in: [u8; 7] = [
+            ip0,
+            ip1,
+            ip2,
+            ip3,
+            ((p >> 16) & 0x0f).to_u8(),
+            ((p >> 8) & 0xff).to_u8(),
+            (p & 0xff).to_u8(),
+        ]
+        let crc8: u64 = (crc16_ccitt(chk_in[0..7]) & 0xff).to_u64()
+        let v60: u64 = (ip0.to_u64() << 52)
+            | (ip1.to_u64() << 44)
+            | (ip2.to_u64() << 36)
+            | (ip3.to_u64() << 28)
+            | (p.to_u64() << 8)
+            | crc8
+        let out = std.bytes.Bytes.with_capacity(16)
+        for i in 0..12 {
+            if i > 0 && (i % 4) == 0 { out.push_byte(' ') }
+            let shift = ((11 - i) * 5).to_u32()
+            let idx = ((v60 >> shift) & 0x1f)
+            out.push_byte(B32_ALPHABET.byte(idx))
+        }
+        return out.to_str() ?? ""
+    }
+
     let raw: [u8; 12] = [
         ip0,
         ip1,
@@ -52,9 +82,8 @@ pub fn encode_pairing_code(ip0: u8, ip1: u8, ip2: u8, ip3: u8, port: u16, pin_nu
     raw[10] = ((crc >> 8) & 0xff).to_u8()
     raw[11] = (crc & 0xff).to_u8()
 
-    // 12 bytes = 96 bits -> 20 Base32 chars (4 groups of 5).
+    // 12 bytes = 96 bits -> 20 pure Base32 chars in groups of 4.
     let out = std.bytes.Bytes.with_capacity(28)
-    out.push_str("BDK-")
     let acc: u32 = 0
     let bits: u32 = 0
     let emitted: u32 = 0
@@ -64,8 +93,8 @@ pub fn encode_pairing_code(ip0: u8, ip1: u8, ip2: u8, ip3: u8, port: u16, pin_nu
         while bits >= 5 {
             bits -= 5
             let idx = ((acc >> bits) & 0x1f).to_u64()
-            if emitted > 0 && (emitted % 5) == 0 {
-                out.push_byte('-')
+            if emitted > 0 && (emitted % 4) == 0 {
+                out.push_byte(' ')
             }
             out.push_byte(B32_ALPHABET.byte(idx))
             emitted += 1
@@ -73,15 +102,15 @@ pub fn encode_pairing_code(ip0: u8, ip1: u8, ip2: u8, ip3: u8, port: u16, pin_nu
     }
     if bits > 0 {
         let idx = ((acc << (5 - bits)) & 0x1f).to_u64()
-        if emitted > 0 && (emitted % 5) == 0 {
-            out.push_byte('-')
+        if emitted > 0 && (emitted % 4) == 0 {
+            out.push_byte(' ')
         }
         out.push_byte(B32_ALPHABET.byte(idx))
     }
     out.to_str() ?? ""
 }
 
-/// Decodes and CRC-16 validates a BloodDesk Pairing Code (`BDK-XXXXX-XXXXX-XXXXX-XXXX`).
+/// Decodes and validates both 12-char compact and 20-char/legacy `BDK-` LAN Pairing Codes.
 pub fn decode_pairing_code(code: str) -> Option<PairingInfo> {
     let cleaned = std.bytes.Bytes.with_capacity(24)
     let start: u64 = if code.starts_with("BDK-") || code.starts_with("bdk-") { 4 } else { 0 }
@@ -91,6 +120,28 @@ pub fn decode_pairing_code(code: str) -> Option<PairingInfo> {
         let v = decode_b32_char(c)
         if v < 0 { return .None }
         cleaned.push_byte(v.to_u8())
+    }
+    if cleaned.len() == 12 {
+        let v60: u64 = 0
+        for i in 0..12 {
+            v60 = (v60 << 5) | cleaned.byte(i).to_u64()
+        }
+        let ip0 = ((v60 >> 52) & 0xff).to_u8()
+        let ip1 = ((v60 >> 44) & 0xff).to_u8()
+        let ip2 = ((v60 >> 36) & 0xff).to_u8()
+        let ip3 = ((v60 >> 28) & 0xff).to_u8()
+        let pin = ((v60 >> 8) & 0x000f_ffff).to_u32()
+        let got_crc = (v60 & 0xff).to_u16()
+        let chk_in: [u8; 7] = [
+            ip0, ip1, ip2, ip3,
+            ((pin >> 16) & 0x0f).to_u8(),
+            ((pin >> 8) & 0xff).to_u8(),
+            (pin & 0xff).to_u8(),
+        ]
+        if (crc16_ccitt(chk_in[0..7]) & 0xff) != got_crc || pin > 999_999 {
+            return .None
+        }
+        return .Some(PairingInfo { ip0, ip1, ip2, ip3, port: 21118, pin_num: pin })
     }
     if cleaned.len() != 20 { return .None }
 
@@ -159,21 +210,90 @@ pub fn clean_public_host(raw: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Formats a compact WAN 4G/5G pairing code (`BDK@<slug-or-host>#<pin>`) for TLS `wss://` access.
+/// Formats a pure uppercase alphanumeric WAN 4G/5G pairing code (`W...`, grouped by 4, zero `@`/`#`/`-`!).
+/// Packs `.trycloudflare.com` slugs cleanly using 5-bit encoding (`a..z` + `-`) + 20-bit PIN + 10-bit CRC.
 pub fn format_wan_pair_code(public_host: str, pin: str) -> str {
     let h = clean_public_host(public_host)
     let suffix = ".trycloudflare.com"
-    let target = if h.ends_with(suffix) && h.len() > suffix.len() {
+    let is_cf = h.ends_with(suffix) && h.len() > suffix.len()
+    let target = if is_cf {
         let cut = h.len() - suffix.len()
         let sub = std.bytes.Bytes.with_capacity(cut)
-        for i in 0..cut {
-            sub.push_byte(h.byte(i))
-        }
+        for i in 0..cut { sub.push_byte(h.byte(i)) }
         sub.to_str() ?? h
     } else {
         h
     }
-    "BDK@$target#$pin"
+    let pin_val = parse_pin_digits(pin) & 0x000f_ffff
+
+    // Check if Cloudflare slug fits compact 5-bit alphabet ([a-z-] only, len <= 63).
+    let compact = is_cf && target.len() > 0 && target.len() <= 63 && is_cf_slug_5bit(target)
+    let bits: Vec<u8> = Vec.with_capacity<u8>(512)
+    push_bits(mut bits, if compact { 0 } else { 1 }, 1)
+    let tlen = if target.len() > 63 { 63 } else { target.len() }
+    push_bits(mut bits, tlen.to_u32(), 6)
+    push_bits(mut bits, pin_val, 20)
+    if compact {
+        for i in 0..tlen {
+            let c = target.byte(i)
+            let v: u32 = if c == '-' { 26 } else { (c - 'a').to_u32() }
+            push_bits(mut bits, v, 5)
+        }
+    } else {
+        for i in 0..tlen {
+            push_bits(mut bits, target.byte(i).to_u32(), 8)
+        }
+    }
+    // Pad payload to byte boundary to compute CRC-16, append low 10 bits (2 Crockford chars).
+    let payload_bytes = bits_to_bytes(bits.view_of())
+    let crc10: u32 = (crc16_ccitt(payload_bytes.view_of()) & 0x03ff).to_u32()
+    push_bits(mut bits, crc10, 10)
+    while (bits.len() % 5) != 0 { bits.push(0) }
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('W')
+    let syms = bits.len() / 5
+    for s in 0..syms {
+        let pos = s + 1 // count 'W' as char 0 so output groups cleanly in blocks of 4!
+        if pos > 0 && (pos % 4) == 0 { out.push_byte(' ') }
+        let idx: u64 = ((bits[s * 5].to_u64() << 4)
+            | (bits[s * 5 + 1].to_u64() << 3)
+            | (bits[s * 5 + 2].to_u64() << 2)
+            | (bits[s * 5 + 3].to_u64() << 1)
+            | bits[s * 5 + 4].to_u64())
+        out.push_byte(B32_ALPHABET.byte(idx))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_pin_digits(s: str) -> u32 {
+    let acc: u32 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' { acc = acc * 10 + (c - '0').to_u32() }
+    }
+    acc
+}
+
+priv fn is_cf_slug_5bit(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || c == '-') { return false }
+    }
+    true
+}
+
+priv fn bits_to_bytes(bits: [u8]) -> Vec<u8> {
+    let n = (bits.len + 7) / 8
+    let out: Vec<u8> = Vec.filled<u8>(n, 0)
+    for i in 0..bits.len {
+        if bits[i] != 0 {
+            let bi = i >> 3
+            let sh = (7 - (i & 7)).to_u8()
+            out[bi] = out[bi] | (1u8 << sh)
+        }
+    }
+    out
 }
 
 /// QR matrix rendered by BloodDesk (Version 3 = 29x29, Version 4 = 33x33, or Version 5 = 37x37, ECC Level L).

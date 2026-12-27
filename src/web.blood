@@ -172,178 +172,205 @@ pub fn viewer_html(
 ) -> str {
     let head = """
 <!doctype html>
-<html lang="en">
+<html lang="es">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-<meta name="theme-color" content="#D9143A" />
+<meta name="theme-color" content="#090A0E" />
 <meta name="mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="/manifest.webmanifest" />
 <title>BloodDesk · $device_id_label</title>
 <style>
   :root {
-    --bg: #09090c;
-    --surface: #121318;
-    --surface-2: #191b22;
-    --hairline: rgba(255, 255, 255, 0.08);
-    --hairline-hi: rgba(255, 255, 255, 0.16);
-    --text: #f3f4f6;
-    --secondary: #a1a6b3;
-    --muted: #6b7280;
+    --bg: #090a0e;
+    --surface: #111319;
+    --surface-2: #181b24;
+    --surface-3: #222633;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-hi: rgba(255, 255, 255, 0.16);
+    --text: #f2f3f6;
+    --sec: #9ca3b2;
+    --muted: #6c7385;
     --crimson: #d9143a;
     --crimson-hi: #ef234a;
-    --crimson-tint: rgba(217, 20, 58, 0.14);
+    --crimson-tint: rgba(217, 20, 58, 0.16);
     --ok: #10b981;
-    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease: cubic-bezier(0.23, 1, 0.32, 1);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     height: 100%; background: var(--bg); color: var(--text);
     font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    -webkit-font-smoothing: antialiased; overflow: hidden;
+    -webkit-font-smoothing: antialiased;
   }
-  body { display: flex; flex-direction: column; }
-  header {
-    height: 48px; padding: 0 16px; background: var(--surface);
-    border-bottom: 1px solid var(--hairline);
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    flex-shrink: 0;
-  }
-  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .mark { width: 22px; height: 22px; flex-shrink: 0; }
-  .wordmark { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
-  .wordmark span { color: var(--crimson-hi); }
-  .divider { width: 1px; height: 16px; background: var(--hairline); flex-shrink: 0; }
-  .state-wrap { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--secondary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); transition: background-color 180ms var(--ease-out); flex-shrink: 0; }
-  .dot.live { background: var(--ok); }
-  .dot.err { background: var(--crimson-hi); }
-  .hud { display: flex; align-items: center; gap: 8px; }
-  .telemetry {
-    display: flex; align-items: center; gap: 12px;
-    padding: 0 12px; height: 32px;
-    background: var(--bg); border: 1px solid var(--hairline); border-radius: 8px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12px; font-variant-numeric: tabular-nums; color: var(--secondary);
-    white-space: nowrap;
-  }
-  .telemetry b { font-weight: 500; color: var(--text); }
-  .t-sep { width: 1px; height: 12px; background: var(--hairline); }
-  .actions { display: flex; align-items: center; gap: 6px; }
-  .btn {
-    height: 32px; padding: 0 12px; border-radius: 8px;
-    background: var(--surface-2); color: var(--text);
-    border: 1px solid var(--hairline);
-    font-size: 12px; font-weight: 500; cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 140ms var(--ease-out), color 140ms var(--ease-out);
-    user-select: none; white-space: nowrap;
-  }
-  .btn:active { transform: scale(0.97); }
-  .btn:focus-visible { outline: 2px solid var(--crimson-hi); outline-offset: 2px; }
-  .btn.active-ctrl { background: var(--crimson-tint); border-color: rgba(217, 20, 58, 0.45); color: #ffd4dc; }
-  .btn.primary { background: var(--crimson); border-color: var(--crimson); color: #fff; font-weight: 600; }
-  .btn.ghost { background: transparent; border-color: transparent; color: var(--secondary); }
-  @media (hover: hover) and (pointer: fine) {
-    .btn:hover { background: #20232d; border-color: var(--hairline-hi); }
-    .btn.primary:hover { background: var(--crimson-hi); border-color: var(--crimson-hi); }
-    .btn.active-ctrl:hover { background: rgba(217, 20, 58, 0.22); }
-    .btn.ghost:hover { background: var(--surface-2); color: var(--text); }
-  }
+  body { display: flex; flex-direction: column; overflow: hidden; }
   main {
     flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
-    background: #060608; overflow: hidden;
+    background: #06070a; overflow: hidden;
   }
   canvas {
     max-width: 100%; max-height: 100%; object-fit: contain;
-    cursor: crosshair; touch-action: none; outline: none;
-    background: #060608;
+    cursor: default; touch-action: none; outline: none; background: #06070a;
   }
   canvas.scale-actual { max-width: none; max-height: none; }
   main.scroll-stage { overflow: auto; align-items: flex-start; justify-content: flex-start; }
   #kbTrap { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
+
+  /* RustDesk-style top floating session pill (collapsible to maximize screen) */
+  .dock-wrap {
+    position: fixed; top: 0; left: 50%; transform: translateX(-50%); z-index: 20;
+    display: flex; flex-direction: column; align-items: center;
+    transition: transform 200ms var(--ease);
+  }
+  .dock-wrap.hidden-ui { display: none; }
+  .dock-wrap.collapsed { transform: translate(-50%, -44px); }
+  .dock {
+    height: 44px; padding: 0 8px 0 12px;
+    background: rgba(17, 19, 25, 0.94); border: 1px solid var(--border-hi); border-top: 0;
+    border-radius: 0 0 12px 12px;
+    display: flex; align-items: center; gap: 6px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  }
+  .dock-handle {
+    width: 44px; height: 14px; border: 1px solid var(--border-hi); border-top: 0;
+    border-radius: 0 0 8px 8px; background: rgba(17, 19, 25, 0.92); color: var(--muted);
+    cursor: pointer; display: flex; align-items: center; justify-content: center;
+    font-size: 9px; line-height: 1;
+  }
+  .dock-handle:hover { color: var(--text); }
+  .dock-id {
+    display: flex; align-items: center; gap: 8px; padding-right: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.live { background: var(--ok); }
+  .dot.err { background: var(--crimson-hi); }
+  .stats {
+    display: flex; align-items: center; gap: 8px; padding: 0 8px; height: 28px;
+    border-radius: 6px; background: var(--bg); border: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px; font-variant-numeric: tabular-nums; color: var(--sec); white-space: nowrap;
+  }
+  .stats b { color: var(--text); font-weight: 500; }
+  .sep { width: 1px; height: 18px; background: var(--border); margin: 0 2px; flex-shrink: 0; }
+
+  .btn {
+    height: 30px; padding: 0 10px; border-radius: 8px;
+    background: transparent; color: var(--sec); border: 1px solid transparent;
+    font-size: 12px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease), transform 120ms var(--ease);
+    white-space: nowrap; user-select: none;
+  }
+  .btn:active { transform: scale(0.97); }
+  .btn:focus-visible { outline: 2px solid var(--crimson-hi); outline-offset: 2px; }
+  .btn.solid { background: var(--surface-2); border-color: var(--border); color: var(--text); }
+  .btn.primary { background: var(--crimson); border-color: var(--crimson); color: #fff; font-weight: 600; }
+  .btn.danger { color: #ff7a92; }
+  .btn.on { background: var(--crimson-tint); border-color: rgba(217, 20, 58, 0.45); color: #ffd6de; }
+  @media (hover: hover) and (pointer: fine) {
+    .btn:hover { background: var(--surface-2); color: var(--text); }
+    .btn.solid:hover { background: var(--surface-3); border-color: var(--border-hi); }
+    .btn.primary:hover { background: var(--crimson-hi); border-color: var(--crimson-hi); }
+    .btn.danger:hover { background: var(--crimson-tint); color: #fff; }
+  }
+
+  /* Native top-layer popovers for secondary menus (Quality, Keys, Clipboard) */
+  .pop {
+    position: fixed; top: 52px; left: 50%; transform: translateX(-50%);
+    width: min(320px, calc(100vw - 24px)); margin: 0;
+    padding: 12px; border-radius: 12px;
+    background: var(--surface); border: 1px solid var(--border-hi); color: var(--text);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  }
+  .pop:not(:popover-open):not(.open-fb) { display: none; }
+  .pop-title { font-size: 12px; font-weight: 600; color: var(--sec); margin-bottom: 8px; }
+  .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 10px; }
+  .seg .btn { height: 34px; border-color: var(--border); background: var(--bg); color: var(--sec); }
+  .seg .btn.on { background: var(--crimson); border-color: var(--crimson); color: #fff; }
+  .pop-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pop-row .btn { flex: 1 1 auto; height: 32px; background: var(--surface-2); border-color: var(--border); color: var(--text); }
+  .clip-area {
+    width: 100%; min-height: 76px; padding: 8px 10px; margin-bottom: 8px; resize: vertical;
+    border-radius: 8px; background: var(--bg); border: 1px solid var(--border-hi);
+    color: var(--text); font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .clip-area:focus { outline: none; border-color: var(--crimson-hi); }
+
+  /* Pre-connect darkroom screen */
   #overlay {
-    position: absolute; inset: 0; background: rgba(9, 9, 12, 0.9);
+    position: absolute; inset: 0; background: var(--bg);
     display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 10;
-    transition: opacity 200ms var(--ease-out);
+    transition: opacity 180ms var(--ease);
   }
   #overlay.hidden { opacity: 0; pointer-events: none; }
   .card {
-    width: 100%; max-width: 384px; background: var(--surface);
-    border: 1px solid var(--hairline-hi); border-radius: 16px; padding: 24px;
-    transition: transform 220ms var(--ease-out), opacity 220ms var(--ease-out);
+    width: 100%; max-width: 368px; background: var(--surface);
+    border: 1px solid var(--border-hi); border-radius: 16px; padding: 24px;
   }
-  #overlay.hidden .card { transform: scale(0.96); opacity: 0; }
-  .card-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
-  .card-logo {
-    width: 40px; height: 40px; border-radius: 10px; background: var(--bg);
-    border: 1px solid var(--hairline-hi);
-    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  .card-head { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+  .mark {
+    width: 36px; height: 36px; border-radius: 10px; background: var(--bg);
+    border: 1px solid var(--border-hi); display: flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  .card h1 { font-size: 16px; font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
-  .card-sub { font-size: 12px; color: var(--secondary); margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .card-desc { font-size: 13px; line-height: 1.5; color: var(--secondary); margin-bottom: 20px; }
-  .field-label { display: block; font-size: 12px; font-weight: 500; color: var(--secondary); margin-bottom: 8px; }
+  .card h1 { font-size: 16px; font-weight: 600; color: var(--text); }
+  .card-sub {
+    font-size: 12px; color: var(--sec); margin-top: 2px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums;
+  }
+  .field-label { display: block; font-size: 12px; font-weight: 500; color: var(--sec); margin-bottom: 8px; }
   .pin-input {
     width: 100%; height: 44px; padding: 0 14px; border-radius: 10px;
-    background: var(--bg); border: 1px solid var(--hairline-hi);
+    background: var(--bg); border: 1px solid var(--border-hi);
     color: var(--text); font-size: 18px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-variant-numeric: tabular-nums; letter-spacing: 0.24em; text-align: center;
-    transition: border-color 150ms var(--ease-out);
   }
   .pin-input:focus { outline: none; border-color: var(--crimson-hi); }
-  #err {
-    min-height: 20px; margin: 10px 0 12px; font-size: 12px; color: #ff6b85;
-    text-align: center; font-weight: 500;
-  }
+  #err { min-height: 20px; margin: 8px 0 10px; font-size: 12px; color: #ff6b85; text-align: center; font-weight: 500; }
   .connect-btn { width: 100%; height: 42px; font-size: 13px; border-radius: 10px; }
-  .meta-row {
-    margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--hairline);
-    display: flex; justify-content: space-between; font-size: 11px; color: var(--muted);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  .card-foot {
+    margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
-  #qrModal {
-    position: fixed; inset: 0; background: rgba(9, 9, 12, 0.88);
-    display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 30;
-    opacity: 0; pointer-events: none; transition: opacity 180ms var(--ease-out);
+  .card-foot span { font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+  /* Native modal dialog for QR pairing */
+  dialog {
+    margin: auto; padding: 0; border: 0; background: transparent; color: var(--text);
+    max-width: calc(100vw - 32px);
   }
-  #qrModal.open { opacity: 1; pointer-events: auto; }
+  dialog:modal { overscroll-behavior: contain; }
+  dialog::backdrop { background: rgba(6, 7, 10, 0.82); overflow: hidden; overscroll-behavior: contain; }
   .qr-box {
-    width: 100%; max-width: 340px; background: var(--surface);
-    border: 1px solid var(--hairline-hi); border-radius: 16px; padding: 24px; text-align: center;
+    width: 328px; max-width: 100%; background: var(--surface);
+    border: 1px solid var(--border-hi); border-radius: 16px; padding: 24px; text-align: center;
   }
-  .qr-frame {
-    width: 220px; height: 220px; margin: 16px auto; padding: 10px;
-    border-radius: 12px; background: #f4f4f6;
-  }
+  .qr-box h1 { font-size: 15px; font-weight: 600; color: var(--text); }
+  .qr-box p { font-size: 12px; color: var(--sec); margin-top: 4px; }
+  .qr-frame { width: 208px; height: 208px; margin: 16px auto; padding: 10px; border-radius: 12px; background: #f4f4f6; }
   .qr-frame svg { width: 100%; height: 100%; display: block; }
   .pair-code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 13px; letter-spacing: 0.08em; color: var(--text);
-    background: var(--bg); border: 1px solid var(--hairline-hi);
-    border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; user-select: all;
+    font-size: 12px; letter-spacing: 0.06em; color: var(--text);
+    background: var(--bg); border: 1px solid var(--border-hi);
+    border-radius: 8px; padding: 10px; margin-bottom: 14px; user-select: all; word-break: break-all;
   }
+
   .toast {
-    position: fixed; bottom: 16px; right: 16px; z-index: 20;
+    position: fixed; bottom: 16px; right: 16px; z-index: 30;
     padding: 8px 14px; border-radius: 8px; background: var(--surface-2);
-    border: 1px solid var(--hairline-hi); color: var(--text); font-size: 12px;
+    border: 1px solid var(--border-hi); color: var(--text); font-size: 12px;
     opacity: 0; transform: translateY(8px); pointer-events: none;
-    transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+    transition: opacity 160ms var(--ease), transform 160ms var(--ease);
   }
   .toast.show { opacity: 1; transform: translateY(0); }
-  @media (max-width: 960px) {
-    header { padding: 0 10px; gap: 8px; }
-    .telemetry .hide-sm, .divider.hide-sm, .btn.hide-sm { display: none; }
-    .telemetry { padding: 0 8px; gap: 8px; font-size: 11px; }
-    .btn { padding: 0 9px; font-size: 11px; }
-  }
-  @media (max-width: 560px) {
-    .wordmark, #hostId { display: none; }
-    .brand { gap: 6px; }
-    .hud { gap: 5px; }
-    .actions { gap: 4px; }
-    .btn { padding: 0 7px; height: 30px; font-size: 11px; }
+
+  @media (max-width: 720px) {
+    .dock { gap: 3px; padding: 0 6px 0 8px; }
+    .hide-sm { display: none; }
+    .btn { padding: 0 7px; font-size: 11px; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { transition-duration: 0.01ms !important; }
@@ -351,54 +378,74 @@ pub fn viewer_html(
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-      <rect x="1" y="1" width="30" height="30" rx="6" fill="#09090C" stroke="rgba(255,255,255,0.14)"/>
-      <path d="M15 5.5L8.2 15.2H15V5.5Z" fill="#D9143A"/>
-      <path d="M17 5.5V15.2H23.8L17 5.5Z" fill="#FF3358"/>
-      <path d="M8.2 17.2C8.2 21.8 11.2 25.3 15 26V17.2H8.2Z" fill="#A10E2B"/>
-      <path d="M17 17.2V26C20.8 25.3 23.8 21.8 23.8 17.2H17Z" fill="#D9143A"/>
-    </svg>
-    <span class="wordmark"><span>Blood</span>Desk</span>
-    <span class="divider hide-sm"></span>
-    <div class="state-wrap">
+<div class="dock-wrap hidden-ui" id="dockWrap">
+  <div class="dock" role="toolbar" aria-label="Controles de sesión">
+    <div class="dock-id">
       <span id="statusDot" class="dot"></span>
-      <span id="hostId">$device_id_label</span>
+      <span class="hide-sm">$device_id_label</span>
     </div>
-  </div>
-  <div class="hud">
-    <div class="telemetry" aria-label="Stream telemetry">
+    <div class="stats" aria-label="Métricas">
       <span><b id="fps">--</b> fps</span>
-      <span class="t-sep"></span>
       <span><b id="rtt">--</b> ms</span>
-      <span class="t-sep hide-sm"></span>
       <span class="hide-sm"><b id="bw">--</b> KB/s</span>
-      <span class="t-sep hide-sm"></span>
-      <span class="hide-sm"><b id="tiles">0</b> tiles</span>
     </div>
-    <div class="actions">
-      <button class="btn active-ctrl" id="ctrlBtn" type="button">Control</button>
-      <button class="btn" id="qualBtn" type="button" title="Switch quality: 4G / HD / RAW">4G</button>
-      <button class="btn" id="zOutBtn" type="button" title="Zoom out" aria-label="Zoom out">−</button>
-      <button class="btn" id="zInBtn" type="button" title="Zoom in" aria-label="Zoom in">+</button>
-      <button class="btn hide-sm" id="qrBtn" type="button" title="Pair Android via QR">QR</button>
-      <button class="btn hide-sm" id="clipBtn" type="button" title="Sync clipboard">Clip</button>
-      <button class="btn hide-sm" id="scaleBtn" type="button" title="Toggle Fit / 1:1">Fit</button>
-      <button class="btn" id="kbBtn" type="button" title="Toggle keyboard">Keys</button>
-      <button class="btn" id="fsBtn" type="button">Full</button>
-      <button class="btn ghost" id="discBtn" type="button" style="display:none">Close</button>
-    </div>
+    <span class="sep"></span>
+    <button class="btn" id="viewBtn" type="button" popovertarget="viewPop">Vista</button>
+    <button class="btn" id="keysBtn" type="button" popovertarget="keysPop">Atajos</button>
+    <button class="btn hide-sm" id="clipBtn" type="button" popovertarget="clipPop">Portapapeles</button>
+    <button class="btn hide-sm" id="qrTopBtn" type="button">QR</button>
+    <button class="btn" id="kbBtn" type="button">Teclado</button>
+    <button class="btn hide-sm" id="fsBtn" type="button">Completa</button>
+    <span class="sep"></span>
+    <button class="btn danger" id="discBtn" type="button">Salir</button>
   </div>
-</header>
+  <button class="dock-handle" id="dockToggle" type="button" aria-label="Mostrar u ocultar barra">▴</button>
+</div>
+
+<div class="pop" id="viewPop" popover="auto">
+  <div class="pop-title">Calidad de vídeo</div>
+  <div class="seg">
+    <button class="btn" type="button" data-q="2">Rápido</button>
+    <button class="btn" type="button" data-q="1">Nítido</button>
+    <button class="btn" type="button" data-q="0">Exacto</button>
+  </div>
+  <div class="pop-row">
+    <button class="btn" id="scaleBtn" type="button">Ajustar</button>
+    <button class="btn" id="zOutBtn" type="button">Zoom −</button>
+    <button class="btn" id="zInBtn" type="button">Zoom +</button>
+    <button class="btn on" id="ctrlBtn" type="button">Control</button>
+  </div>
+</div>
+
+<div class="pop" id="keysPop" popover="auto">
+  <div class="pop-title">Atajos rápidos</div>
+  <div class="pop-row">
+    <button class="btn" type="button" data-combo="cad">Ctrl+Alt+Supr</button>
+    <button class="btn" type="button" data-combo="win">Win</button>
+    <button class="btn" type="button" data-combo="atab">Alt+Tab</button>
+    <button class="btn" type="button" data-combo="af4">Alt+F4</button>
+    <button class="btn" type="button" data-combo="copy">Ctrl+C</button>
+    <button class="btn" type="button" data-combo="paste">Ctrl+V</button>
+  </div>
+</div>
+
+<div class="pop" id="clipPop" popover="auto">
+  <div class="pop-title">Portapapeles remoto</div>
+  <textarea class="clip-area" id="clipText" placeholder="Texto para enviar al PC..."></textarea>
+  <div class="pop-row">
+    <button class="btn primary" id="clipSendBtn" type="button">Enviar al PC</button>
+    <button class="btn" id="clipPullBtn" type="button">Traer del PC</button>
+  </div>
+</div>
+
 <main id="stage">
   <canvas id="screen" tabindex="0" width="$screen_w" height="$screen_h"></canvas>
-  <input id="kbTrap" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Mobile keyboard input" />
+  <input id="kbTrap" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Entrada de teclado móvil" />
   <div id="overlay">
-    <div class="card" role="dialog" aria-labelledby="dlgTitle">
+    <div class="card">
       <div class="card-head">
-        <div class="card-logo">
-          <svg width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <div class="mark">
+          <svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
             <path d="M15 4.5L7.5 15.2H15V4.5Z" fill="#D9143A"/>
             <path d="M17 4.5V15.2H24.5L17 4.5Z" fill="#FF3358"/>
             <path d="M7.5 17.2C7.5 22.3 10.8 26.2 15 27V17.2H7.5Z" fill="#A10E2B"/>
@@ -406,34 +453,35 @@ pub fn viewer_html(
           </svg>
         </div>
         <div>
-          <h1 id="dlgTitle">Connect to host</h1>
-          <div class="card-sub">ID $device_id_label · ${screen_w}×${screen_h}</div>
+          <h1>BloodDesk</h1>
+          <div class="card-sub">$device_id_label · ${screen_w}×${screen_h}</div>
         </div>
       </div>
-      <p class="card-desc">Direct 64×64 dirty-tile stream decoded natively by your browser. Enter the session PIN shown on the host console.</p>
-      <label class="field-label" for="pinInput">Session PIN</label>
+      <label class="field-label" for="pinInput">PIN de acceso</label>
       <input class="pin-input" id="pinInput" type="password" inputmode="numeric" autocomplete="one-time-code" placeholder="••••••" autofocus />
       <div id="err" role="alert"></div>
-      <button class="btn primary connect-btn" id="connectBtn" type="button">Connect live</button>
-      <div class="meta-row">
-        <span>BDK1 · DeflateRaw</span>
-        <span>3-try lockout active</span>
+      <button class="btn primary connect-btn" id="connectBtn" type="button">Conectar</button>
+      <div class="card-foot">
+        <span>BDK1 · H.264 GPU</span>
+        <button class="btn solid" id="qrPreBtn" type="button" style="height:28px;font-size:11px">Código QR</button>
       </div>
     </div>
   </div>
 </main>
-<div id="qrModal" role="dialog" aria-label="Pair Android device">
+
+<dialog id="qrDialog" closedby="any" aria-labelledby="qrTitle">
   <div class="qr-box">
-    <h2 style="font-size:15px;font-weight:600;color:var(--text)">Pair Android app</h2>
-    <p style="font-size:12px;color:var(--secondary);margin-top:4px">Scan with BloodDesk Android or enter the code</p>
+    <h1 id="qrTitle">Conectar desde el móvil</h1>
+    <p>Escanea con la app BloodDesk Android</p>
     <div class="qr-frame">$qr_svg</div>
     <div class="pair-code" id="pairCodeText">$pair_code</div>
     <div style="display:flex;gap:8px">
-      <button class="btn primary" id="copyPairBtn" type="button" style="flex:1;height:36px">Copy code</button>
-      <button class="btn" id="closeQrBtn" type="button" style="height:36px">Close</button>
+      <button class="btn primary" id="copyPairBtn" type="button" style="flex:1;height:36px">Copiar código</button>
+      <form method="dialog"><button class="btn solid" value="close" style="height:36px">Cerrar</button></form>
     </div>
   </div>
-</div>
+</dialog>
+
 <div class="toast" id="toast" role="status"></div>
 <script>
 (() => {
@@ -441,35 +489,47 @@ pub fn viewer_html(
   const canvas = document.getElementById('screen');
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
   const overlay = document.getElementById('overlay');
+  const dockWrap = document.getElementById('dockWrap');
+  const dockToggle = document.getElementById('dockToggle');
   const pinInput = document.getElementById('pinInput');
   const errEl = document.getElementById('err');
   const dot = document.getElementById('statusDot');
   const fpsEl = document.getElementById('fps');
   const rttEl = document.getElementById('rtt');
   const bwEl = document.getElementById('bw');
-  const tilesEl = document.getElementById('tiles');
   const ctrlBtn = document.getElementById('ctrlBtn');
-  const qrBtn = document.getElementById('qrBtn');
-  const qrModal = document.getElementById('qrModal');
-  const copyPairBtn = document.getElementById('copyPairBtn');
-  const closeQrBtn = document.getElementById('closeQrBtn');
-  const clipBtn = document.getElementById('clipBtn');
   const scaleBtn = document.getElementById('scaleBtn');
-  const kbBtn = document.getElementById('kbBtn');
   const kbTrap = document.getElementById('kbTrap');
-  const fsBtn = document.getElementById('fsBtn');
-  const discBtn = document.getElementById('discBtn');
+  const qrDialog = document.getElementById('qrDialog');
+  const clipText = document.getElementById('clipText');
   const toastEl = document.getElementById('toast');
 
-  let ws = null;
-  let pingTimer = 0;
-  let toastTimer = 0;
-  let allowControl = true;
-  let actualScale = false;
+  let ws = null, pingTimer = 0, toastTimer = 0;
+  let allowControl = true, actualScale = false;
   let frames = 0, bytesRx = 0, lastStat = performance.now();
-  let lastMoveSent = 0;
-  let decoding = false;
-  let pendingFrame = null;
+  let lastMoveSent = 0, decoding = false, pendingFrame = null;
+  let qualMode = location.protocol === 'https:' ? 2 : 1;
+
+  // Lightweight fallback for older browsers without native popover API
+  const hasPopover = Object.hasOwn(HTMLElement.prototype, 'popover');
+  if (!hasPopover) {
+    for (const btn of document.querySelectorAll('[popovertarget]')) {
+      btn.addEventListener('click', () => {
+        const tgt = document.getElementById(btn.getAttribute('popovertarget'));
+        if (!tgt) return;
+        const was = tgt.classList.contains('open-fb');
+        for (const p of document.querySelectorAll('.pop')) p.classList.remove('open-fb');
+        if (!was) tgt.classList.add('open-fb');
+      });
+    }
+  }
+  // Light-dismiss fallback for browsers without <dialog closedby="any">
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const out = (e, d) => { const r = d.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
+    let downOut = false;
+    qrDialog.addEventListener('pointerdown', (e) => { downOut = out(e, qrDialog); });
+    qrDialog.addEventListener('pointerup', (e) => { if (downOut && out(e, qrDialog)) qrDialog.close(); });
+  }
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -477,159 +537,148 @@ pub fn viewer_html(
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1800);
   }
+  function closePop(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (hasPopover) { try { el.hidePopover(); } catch {} } else el.classList.remove('open-fb');
+  }
+  function syncQualUI() {
+    for (const b of document.querySelectorAll('[data-q]')) {
+      b.classList.toggle('on', Number(b.dataset.q) === qualMode);
+    }
+  }
+  syncQualUI();
 
-  ctrlBtn.onclick = () => {
-    allowControl = !allowControl;
-    ctrlBtn.textContent = allowControl ? 'Control' : 'View only';
-    ctrlBtn.classList.toggle('active-ctrl', allowControl);
+  dockToggle.onclick = () => {
+    const c = dockWrap.classList.toggle('collapsed');
+    dockToggle.textContent = c ? '▾' : '▴';
   };
-  qrBtn.onclick = () => { qrModal.classList.add('open'); };
-  closeQrBtn.onclick = () => { qrModal.classList.remove('open'); };
-  qrModal.onclick = (e) => { if (e.target === qrModal) qrModal.classList.remove('open'); };
-  copyPairBtn.onclick = () => {
+  document.getElementById('qrPreBtn').onclick = () => qrDialog.showModal();
+  document.getElementById('qrTopBtn').onclick = () => qrDialog.showModal();
+  document.getElementById('copyPairBtn').onclick = () => {
     const code = document.getElementById('pairCodeText').textContent.trim();
     navigator.clipboard?.writeText(code).catch(() => {});
-    showToast('Pairing code copied');
+    showToast('Código copiado');
+  };
+  ctrlBtn.onclick = () => {
+    allowControl = !allowControl;
+    ctrlBtn.textContent = allowControl ? 'Control' : 'Solo ver';
+    ctrlBtn.classList.toggle('on', allowControl);
   };
   scaleBtn.onclick = () => {
     actualScale = !actualScale;
     canvas.classList.toggle('scale-actual', actualScale);
     stage.classList.toggle('scroll-stage', actualScale);
-    scaleBtn.textContent = actualScale ? '1:1' : 'Fit';
+    scaleBtn.textContent = actualScale ? '1:1' : 'Ajustar';
   };
-  kbBtn.onclick = () => { kbTrap.focus(); };
-  fsBtn.onclick = () => {
+  document.getElementById('kbBtn').onclick = () => kbTrap.focus();
+  document.getElementById('fsBtn').onclick = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
     else document.exitFullscreen().catch(() => {});
   };
-  clipBtn.onclick = async () => {
-    if (!allowControl || !ws || ws.readyState !== 1) return;
-    try {
-      const txt = await navigator.clipboard.readText();
-      if (txt) {
-        sendPacket(24, new TextEncoder().encode(txt));
-        showToast('Clipboard synced');
-      }
-    } catch {
-      const manual = prompt('Send text to host clipboard:');
-      if (manual) {
-        sendPacket(24, new TextEncoder().encode(manual));
-        showToast('Clipboard synced');
-      }
-    }
+  document.getElementById('discBtn').onclick = () => { if (ws) ws.close(); };
+
+  for (const b of document.querySelectorAll('[data-q]')) {
+    b.onclick = () => {
+      qualMode = Number(b.dataset.q);
+      syncQualUI();
+      sendPacket(26, new Uint8Array([qualMode]));
+      closePop('viewPop');
+      showToast(['Exacto', 'Nítido', 'Rápido'][qualMode]);
+    };
+  }
+
+  function sendKey(vk, down) {
+    const b = new Uint8Array(6);
+    new DataView(b.buffer).setUint16(0, vk, true);
+    b[4] = down ? 1 : 0;
+    sendPacket(23, b);
+  }
+  const combos = {
+    cad: [17, 18, 46], win: [91], atab: [18, 9], af4: [18, 115], copy: [17, 67], paste: [17, 86]
   };
-  discBtn.onclick = () => {
-    if (ws) ws.close();
+  for (const b of document.querySelectorAll('[data-combo]')) {
+    b.onclick = () => {
+      if (!allowControl) return;
+      const ks = combos[b.dataset.combo] || [];
+      for (const k of ks) sendKey(k, true);
+      for (let i = ks.length - 1; i >= 0; i--) sendKey(ks[i], false);
+      closePop('keysPop');
+    };
+  }
+
+  document.getElementById('clipSendBtn').onclick = () => {
+    if (!allowControl || !ws || ws.readyState !== 1) return;
+    const t = clipText.value;
+    if (t) { sendPacket(24, new TextEncoder().encode(t)); showToast('Enviado al PC'); }
+    closePop('clipPop');
+  };
+  document.getElementById('clipPullBtn').onclick = () => {
+    if (!ws || ws.readyState !== 1) return;
+    sendPacket(25, new Uint8Array(0));
   };
 
   async function inflateRaw(u8) {
     const ds = new DecompressionStream('deflate-raw');
-    const writer = ds.writable.getWriter();
-    writer.write(u8);
-    writer.close();
-    const buf = await new Response(ds.readable).arrayBuffer();
-    return new Uint8Array(buf);
+    const w = ds.writable.getWriter();
+    w.write(u8); w.close();
+    return new Uint8Array(await new Response(ds.readable).arrayBuffer());
   }
 
-  async function decodeTileFrame(dv, payloadOff, payloadLen) {
-    if (payloadLen < 8) return;
-    const w = dv.getUint16(payloadOff, true);
-    const h = dv.getUint16(payloadOff + 2, true);
-    const tileSz = dv.getUint8(payloadOff + 5);
-    const dirty = dv.getUint16(payloadOff + 6, true);
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-
-    let pos = payloadOff + 8;
-    const end = payloadOff + payloadLen;
-    const ops = [];
+  async function decodeTileFrame(dv, off, len) {
+    if (len < 8) return;
+    const w = dv.getUint16(off, true), h = dv.getUint16(off + 2, true);
+    const ts = dv.getUint8(off + 5), dirty = dv.getUint16(off + 6, true);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    let pos = off + 8;
+    const end = off + len, ops = [];
     for (let i = 0; i < dirty && pos + 14 <= end; i++) {
-      const tx = dv.getUint16(pos, true);
-      const ty = dv.getUint16(pos + 2, true);
-      const tw = dv.getUint16(pos + 4, true);
-      const th = dv.getUint16(pos + 6, true);
-      const enc = dv.getUint8(pos + 8);
-      const dlen = dv.getUint32(pos + 10, true);
+      const tx = dv.getUint16(pos, true), ty = dv.getUint16(pos + 2, true);
+      const tw = dv.getUint16(pos + 4, true), th = dv.getUint16(pos + 6, true);
+      const enc = dv.getUint8(pos + 8), dlen = dv.getUint32(pos + 10, true);
       pos += 14;
       if (pos + dlen > end) break;
-      const x0 = tx * tileSz, y0 = ty * tileSz;
-      if (enc === 0 && dlen === 4) {
-        ops.push({ enc: 0, x0, y0, tw, th, r: dv.getUint8(pos), g: dv.getUint8(pos + 1), b: dv.getUint8(pos + 2) });
-      } else if (enc === 1) {
-        ops.push({ enc: 1, x0, y0, tw, th, raw: new Uint8ClampedArray(dv.buffer, dv.byteOffset + pos, dlen) });
-      } else if (enc === 2) {
-        const comp = new Uint8Array(dv.buffer, dv.byteOffset + pos, dlen);
-        ops.push({ enc: 2, x0, y0, tw, th, promise: inflateRaw(comp) });
-      }
+      const x0 = tx * ts, y0 = ty * ts;
+      if (enc === 0 && dlen === 4) ops.push({ enc: 0, x0, y0, tw, th, r: dv.getUint8(pos), g: dv.getUint8(pos + 1), b: dv.getUint8(pos + 2) });
+      else if (enc === 1) ops.push({ enc: 1, x0, y0, tw, th, raw: new Uint8ClampedArray(dv.buffer, dv.byteOffset + pos, dlen) });
+      else if (enc === 2) ops.push({ enc: 2, x0, y0, tw, th, p: inflateRaw(new Uint8Array(dv.buffer, dv.byteOffset + pos, dlen)) });
       pos += dlen;
     }
-
-    // Parallel decompression cuts heavy-frame decode latency dramatically.
-    const inflates = [];
+    const jobs = [];
+    for (const op of ops) if (op.enc === 2) jobs.push(op.p.then((raw) => { op.raw = new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength); }));
+    if (jobs.length) await Promise.all(jobs);
     for (const op of ops) {
-      if (op.enc === 2) inflates.push(op.promise.then((raw) => { op.raw = new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength); }));
-    }
-    if (inflates.length > 0) await Promise.all(inflates);
-
-    for (const op of ops) {
-      if (op.enc === 0) {
-        ctx.fillStyle = 'rgb(' + op.r + ',' + op.g + ',' + op.b + ')';
-        ctx.fillRect(op.x0, op.y0, op.tw, op.th);
-      } else if (op.raw) {
-        ctx.putImageData(new ImageData(op.raw, op.tw, op.th), op.x0, op.y0);
-      }
+      if (op.enc === 0) { ctx.fillStyle = 'rgb(' + op.r + ',' + op.g + ',' + op.b + ')'; ctx.fillRect(op.x0, op.y0, op.tw, op.th); }
+      else if (op.raw) ctx.putImageData(new ImageData(op.raw, op.tw, op.th), op.x0, op.y0);
     }
     frames++;
-    tilesEl.textContent = String(dirty);
   }
 
-  async function decodeJpegFrame(dv, payloadOff, payloadLen) {
-    if (payloadLen < 8) return;
-    const w = dv.getUint16(payloadOff, true);
-    const h = dv.getUint16(payloadOff + 2, true);
-    const count = dv.getUint16(payloadOff + 6, true);
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-    let pos = payloadOff + 8;
-    const end = payloadOff + payloadLen;
-    const jobs = [];
+  async function decodeJpegFrame(dv, off, len) {
+    if (len < 8) return;
+    const w = dv.getUint16(off, true), h = dv.getUint16(off + 2, true), count = dv.getUint16(off + 6, true);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    let pos = off + 8;
+    const end = off + len, jobs = [];
     for (let i = 0; i < count && pos + 12 <= end; i++) {
-      const rx = dv.getUint16(pos, true);
-      const ry = dv.getUint16(pos + 2, true);
-      const jlen = dv.getUint32(pos + 8, true);
+      const rx = dv.getUint16(pos, true), ry = dv.getUint16(pos + 2, true), jlen = dv.getUint32(pos + 8, true);
       pos += 12;
       if (pos + jlen > end) break;
       const blob = new Blob([new Uint8Array(dv.buffer, dv.byteOffset + pos, jlen)], { type: 'image/jpeg' });
       jobs.push(createImageBitmap(blob).then((bmp) => ({ rx, ry, bmp })));
       pos += jlen;
     }
-    const decoded = await Promise.all(jobs);
-    for (const item of decoded) {
-      ctx.drawImage(item.bmp, item.rx, item.ry);
-      item.bmp.close();
-    }
+    for (const item of await Promise.all(jobs)) { ctx.drawImage(item.bmp, item.rx, item.ry); item.bmp.close(); }
     frames++;
-    tilesEl.textContent = String(count);
   }
 
   let vdec = null, vdecW = 0, vdecH = 0, vdecTs = 0, vdecNeedKey = true;
-
-  function decodeH264Frame(dv, payloadOff, payloadLen) {
-    if (payloadLen < 10) return;
-    const w = dv.getUint16(payloadOff, true);
-    const h = dv.getUint16(payloadOff + 2, true);
-    const isKey = (dv.getUint8(payloadOff + 4) & 1) !== 0;
-    const nlen = dv.getUint32(payloadOff + 6, true);
-    if (10 + nlen > payloadLen) return;
-    if (typeof VideoDecoder === 'undefined') {
-      // Browser lacks WebCodecs: switch host to lossless DeflateRaw tiles cleanly.
-      sendPacket(26, new Uint8Array([0]));
-      return;
-    }
+  function decodeH264Frame(dv, off, len) {
+    if (len < 10) return;
+    const w = dv.getUint16(off, true), h = dv.getUint16(off + 2, true);
+    const isKey = (dv.getUint8(off + 4) & 1) !== 0, nlen = dv.getUint32(off + 6, true);
+    if (10 + nlen > len) return;
+    if (typeof VideoDecoder === 'undefined') { qualMode = 0; syncQualUI(); sendPacket(26, new Uint8Array([0])); return; }
     if (!vdec || vdec.state === 'closed' || vdecW !== w || vdecH !== h) {
       if (vdec && vdec.state !== 'closed') { try { vdec.close(); } catch {} }
       vdecW = w; vdecH = h; vdecNeedKey = true;
@@ -638,10 +687,7 @@ pub fn viewer_html(
           if (canvas.width !== vf.displayWidth || canvas.height !== vf.displayHeight) {
             canvas.width = vf.displayWidth; canvas.height = vf.displayHeight;
           }
-          ctx.drawImage(vf, 0, 0);
-          vf.close();
-          frames++;
-          tilesEl.textContent = 'H264';
+          ctx.drawImage(vf, 0, 0); vf.close(); frames++;
         },
         error: () => { vdecNeedKey = true; }
       });
@@ -649,110 +695,80 @@ pub fn viewer_html(
     }
     if (vdecNeedKey && !isKey) return;
     if (isKey) vdecNeedKey = false;
-    const data = new Uint8Array(dv.buffer, dv.byteOffset + payloadOff + 10, nlen);
     vdec.decode(new EncodedVideoChunk({
-      type: isKey ? 'key' : 'delta',
-      timestamp: (vdecTs += 16667),
-      data
+      type: isKey ? 'key' : 'delta', timestamp: (vdecTs += 16667),
+      data: new Uint8Array(dv.buffer, dv.byteOffset + off + 10, nlen)
     }));
   }
 
   async function processFrameQueue(kind, seq, dv, plen) {
     if (kind === 14) {
       decodeH264Frame(dv, 16, plen);
-      const ack = new Uint8Array(4);
-      new DataView(ack.buffer).setUint32(0, seq, true);
-      sendPacket(13, ack);
+      const ack = new Uint8Array(4); new DataView(ack.buffer).setUint32(0, seq, true); sendPacket(13, ack);
       return;
     }
-    if (decoding) {
-      pendingFrame = { kind, seq, dv, plen };
-      return;
-    }
+    if (decoding) { pendingFrame = { kind, seq, dv, plen }; return; }
     decoding = true;
     try {
       let cur = { kind, seq, dv, plen };
       while (cur) {
         if (cur.kind === 12) await decodeJpegFrame(cur.dv, 16, cur.plen);
         else await decodeTileFrame(cur.dv, 16, cur.plen);
-        const ack = new Uint8Array(4);
-        new DataView(ack.buffer).setUint32(0, cur.seq, true);
-        sendPacket(13, ack);
-        cur = pendingFrame;
-        pendingFrame = null;
+        const ack = new Uint8Array(4); new DataView(ack.buffer).setUint32(0, cur.seq, true); sendPacket(13, ack);
+        cur = pendingFrame; pendingFrame = null;
       }
-    } finally {
-      decoding = false;
-    }
+    } finally { decoding = false; }
   }
 
-  function sendPacket(kind, payloadBytes) {
+  function sendPacket(kind, pl) {
     if (!ws || ws.readyState !== 1) return;
-    const out = new Uint8Array(16 + payloadBytes.length);
+    const out = new Uint8Array(16 + pl.length);
     const dv = new DataView(out.buffer);
     out[0] = 66; out[1] = 68; out[2] = 75; out[3] = 49;
-    out[4] = kind; out[5] = 0;
-    dv.setUint16(6, 0, true);
-    dv.setUint32(8, 0, true);
-    dv.setUint32(12, payloadBytes.length, true);
-    out.set(payloadBytes, 16);
+    out[4] = kind; dv.setUint32(12, pl.length, true);
+    out.set(pl, 16);
     ws.send(out);
   }
-
   function sendPing() {
     if (!ws || ws.readyState !== 1) return;
-    const b = new Uint8Array(8);
-    new DataView(b.buffer).setFloat64(0, performance.now(), true);
-    sendPacket(40, b);
+    const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, performance.now(), true); sendPacket(40, b);
   }
 
   function connect() {
     errEl.textContent = '';
     const pin = new TextEncoder().encode(pinInput.value.trim());
-    if (ws && ws.readyState === 1) {
-      sendPacket(4, pin);
-      return;
-    }
+    if (ws && ws.readyState === 1) { sendPacket(4, pin); return; }
     if (ws && ws.readyState === 0) return;
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     ws = new WebSocket(proto + location.host + '/ws');
     ws.binaryType = 'arraybuffer';
-    ws.onopen = () => {
-      sendPacket(4, new TextEncoder().encode(pinInput.value.trim()));
-    };
+    ws.onopen = () => sendPacket(4, new TextEncoder().encode(pinInput.value.trim()));
     ws.onmessage = async (ev) => {
       if (!(ev.data instanceof ArrayBuffer)) return;
       bytesRx += ev.data.byteLength;
       const dv = new DataView(ev.data);
       if (dv.byteLength < 16) return;
-      const kind = dv.getUint8(4);
-      const plen = dv.getUint32(12, true);
+      const kind = dv.getUint8(4), plen = dv.getUint32(12, true);
       if (kind === 5) {
         overlay.classList.add('hidden');
-        discBtn.style.display = 'inline-flex';
-        dot.classList.remove('err');
-        dot.classList.add('live');
-        canvas.focus();
-        sendPing();
-        clearInterval(pingTimer);
-        pingTimer = setInterval(sendPing, 2000);
+        dockWrap.classList.remove('hidden-ui');
+        dot.classList.remove('err'); dot.classList.add('live');
+        canvas.focus(); sendPing();
+        clearInterval(pingTimer); pingTimer = setInterval(sendPing, 2000);
       } else if (kind === 6) {
         const msg = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
-        errEl.textContent = msg === 'locked' ? 'Session locked after 3 invalid attempts' : 'Invalid session PIN';
-        dot.classList.add('err');
-        pinInput.select();
+        errEl.textContent = msg === 'locked' ? 'Sesión bloqueada tras 3 intentos' : 'PIN incorrecto';
+        dot.classList.add('err'); pinInput.select();
       } else if (kind === 24 && plen > 0) {
         const txt = new TextDecoder().decode(new Uint8Array(ev.data, 16, plen));
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(txt).then(() => showToast('Clipboard pulled from PC')).catch(() => {});
-        }
+        clipText.value = txt;
+        navigator.clipboard?.writeText(txt).catch(() => {});
+        showToast('Portapapeles traído del PC');
       } else if (kind === 41 && plen >= 8) {
-        const sent = dv.getFloat64(16, true);
-        const ms = Math.max(0.1, performance.now() - sent);
+        const ms = Math.max(0.1, performance.now() - dv.getFloat64(16, true));
         rttEl.textContent = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
       } else if (kind === 10 || kind === 11 || kind === 12 || kind === 14) {
-        const seq = dv.getUint32(8, true);
-        await processFrameQueue(kind, seq, dv, plen);
+        await processFrameQueue(kind, dv.getUint32(8, true), dv, plen);
       }
       const now = performance.now();
       if (now - lastStat >= 1000) {
@@ -762,23 +778,11 @@ pub fn viewer_html(
       }
     };
     ws.onclose = () => {
-      clearInterval(pingTimer);
-      dot.classList.remove('live');
-      discBtn.style.display = 'none';
-      overlay.classList.remove('hidden');
+      clearInterval(pingTimer); dot.classList.remove('live');
+      dockWrap.classList.add('hidden-ui'); overlay.classList.remove('hidden');
     };
   }
 
-  let qualMode = location.protocol === 'https:' ? 2 : 0;
-  const qualLabels = ['RAW', 'HD', '4G'];
-  const qualBtn = document.getElementById('qualBtn');
-  qualBtn.textContent = qualLabels[qualMode];
-  qualBtn.onclick = () => {
-    qualMode = (qualMode + 1) % 3;
-    qualBtn.textContent = qualLabels[qualMode];
-    sendPacket(26, new Uint8Array([qualMode]));
-    showToast('Quality: ' + ['Lossless RAW', 'Balanced HD', 'Turbo 4G'][qualMode]);
-  };
   document.getElementById('connectBtn').onclick = connect;
   pinInput.onkeydown = (e) => { if (e.key === 'Enter') connect(); };
   const urlPin = new URLSearchParams(location.search).get('pin');
@@ -786,65 +790,33 @@ pub fn viewer_html(
 
   function mapCoords(e) {
     const r = canvas.getBoundingClientRect();
-    const x = Math.max(0, Math.min(canvas.width - 1, Math.round((e.clientX - r.left) * canvas.width / r.width)));
-    const y = Math.max(0, Math.min(canvas.height - 1, Math.round((e.clientY - r.top) * canvas.height / r.height)));
-    return [x, y];
+    return [
+      Math.max(0, Math.min(canvas.width - 1, Math.round((e.clientX - r.left) * canvas.width / r.width))),
+      Math.max(0, Math.min(canvas.height - 1, Math.round((e.clientY - r.top) * canvas.height / r.height)))
+    ];
   }
   canvas.addEventListener('mousemove', (e) => {
     if (!allowControl) return;
     const now = performance.now();
-    if (now - lastMoveSent < 12) return;
+    if (now - lastMoveSent < 10) return;
     lastMoveSent = now;
     const [x, y] = mapCoords(e);
-    const b = new Uint8Array(8);
-    const dv = new DataView(b.buffer);
+    const b = new Uint8Array(8), dv = new DataView(b.buffer);
     dv.setUint16(0, x, true); dv.setUint16(2, y, true);
     dv.setUint16(4, canvas.width, true); dv.setUint16(6, canvas.height, true);
     sendPacket(20, b);
   });
-  function mapMouseButton(b) { return b === 2 ? 1 : (b === 1 ? 2 : 0); }
-  canvas.addEventListener('mousedown', (e) => {
-    if (!allowControl) return;
-    e.preventDefault(); canvas.focus();
-    sendPacket(21, new Uint8Array([mapMouseButton(e.button), 1]));
-  });
-  canvas.addEventListener('mouseup', (e) => {
-    if (!allowControl) return;
-    e.preventDefault();
-    sendPacket(21, new Uint8Array([mapMouseButton(e.button), 0]));
-  });
+  function mapBtn(b) { return b === 2 ? 1 : (b === 1 ? 2 : 0); }
+  canvas.addEventListener('mousedown', (e) => { if (!allowControl) return; e.preventDefault(); canvas.focus(); sendPacket(21, new Uint8Array([mapBtn(e.button), 1])); });
+  canvas.addEventListener('mouseup', (e) => { if (!allowControl) return; e.preventDefault(); sendPacket(21, new Uint8Array([mapBtn(e.button), 0])); });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('wheel', (e) => {
-    if (!allowControl) return;
-    e.preventDefault();
-    const b = new Uint8Array(4);
-    const dv = new DataView(b.buffer);
-    dv.setInt16(0, 0, true);
-    dv.setInt16(2, e.deltaY > 0 ? -120 : 120, true);
-    sendPacket(22, b);
+    if (!allowControl) return; e.preventDefault();
+    const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, e.deltaY > 0 ? -120 : 120, true); sendPacket(22, b);
   }, { passive: false });
-  canvas.addEventListener('keydown', (e) => {
-    if (!allowControl) return;
-    e.preventDefault();
-    const b = new Uint8Array(6);
-    const dv = new DataView(b.buffer);
-    dv.setUint16(0, e.keyCode || 0, true);
-    dv.setUint16(2, 0, true);
-    b[4] = 1; b[5] = 0;
-    sendPacket(23, b);
-  });
-  canvas.addEventListener('keyup', (e) => {
-    if (!allowControl) return;
-    e.preventDefault();
-    const b = new Uint8Array(6);
-    const dv = new DataView(b.buffer);
-    dv.setUint16(0, e.keyCode || 0, true);
-    dv.setUint16(2, 0, true);
-    b[4] = 0; b[5] = 0;
-    sendPacket(23, b);
-  });
+  canvas.addEventListener('keydown', (e) => { if (!allowControl) return; e.preventDefault(); sendKey(e.keyCode || 0, true); });
+  canvas.addEventListener('keyup', (e) => { if (!allowControl) return; e.preventDefault(); sendKey(e.keyCode || 0, false); });
 
-  // Accessible mobile touch + pinch-to-zoom (1x-5x) + 2-finger pan/scroll + Unicode mobile keyboard.
   let tStart = 0, tMoved = false, tX = 0, tY = 0, t2X = 0, t2Y = 0, tPinch0 = 0, lpTimer = 0;
   let webZoom = 1, webPanX = 0, webPanY = 0;
   function applyWebZoom() {
@@ -853,31 +825,20 @@ pub fn viewer_html(
   }
   document.getElementById('zInBtn').onclick = () => { webZoom = Math.min(5, +(webZoom * 1.4).toFixed(2)); applyWebZoom(); showToast('Zoom ' + webZoom.toFixed(1) + '×'); };
   document.getElementById('zOutBtn').onclick = () => { webZoom = Math.max(1, +(webZoom / 1.4).toFixed(2)); applyWebZoom(); showToast('Zoom ' + webZoom.toFixed(1) + '×'); };
-  function sendMovePt(clientX, clientY) {
+  function sendMovePt(cx, cy) {
     const r = canvas.getBoundingClientRect();
-    const x = Math.max(0, Math.min(canvas.width - 1, Math.round((clientX - r.left) * canvas.width / r.width)));
-    const y = Math.max(0, Math.min(canvas.height - 1, Math.round((clientY - r.top) * canvas.height / r.height)));
-    const b = new Uint8Array(8);
-    const dv = new DataView(b.buffer);
-    dv.setUint16(0, x, true); dv.setUint16(2, y, true);
-    dv.setUint16(4, canvas.width, true); dv.setUint16(6, canvas.height, true);
+    const x = Math.max(0, Math.min(canvas.width - 1, Math.round((cx - r.left) * canvas.width / r.width)));
+    const y = Math.max(0, Math.min(canvas.height - 1, Math.round((cy - r.top) * canvas.height / r.height)));
+    const b = new Uint8Array(8), dv = new DataView(b.buffer);
+    dv.setUint16(0, x, true); dv.setUint16(2, y, true); dv.setUint16(4, canvas.width, true); dv.setUint16(6, canvas.height, true);
     sendPacket(20, b);
   }
   canvas.addEventListener('touchstart', (e) => {
-    if (!allowControl) return;
-    e.preventDefault();
-    clearTimeout(lpTimer);
+    if (!allowControl) return; e.preventDefault(); clearTimeout(lpTimer);
     if (e.touches.length === 1) {
-      const t = e.touches[0];
-      tStart = performance.now(); tMoved = false; tX = t.clientX; tY = t.clientY;
+      const t = e.touches[0]; tStart = performance.now(); tMoved = false; tX = t.clientX; tY = t.clientY;
       sendMovePt(t.clientX, t.clientY);
-      lpTimer = setTimeout(() => {
-        if (!tMoved) {
-          sendPacket(21, new Uint8Array([1, 1]));
-          sendPacket(21, new Uint8Array([1, 0]));
-          tMoved = true;
-        }
-      }, 450);
+      lpTimer = setTimeout(() => { if (!tMoved) { sendPacket(21, new Uint8Array([1, 1])); sendPacket(21, new Uint8Array([1, 0])); tMoved = true; } }, 450);
     } else if (e.touches.length === 2) {
       tMoved = true;
       t2X = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
@@ -886,65 +847,40 @@ pub fn viewer_html(
     }
   }, { passive: false });
   canvas.addEventListener('touchmove', (e) => {
-    if (!allowControl) return;
-    e.preventDefault();
+    if (!allowControl) return; e.preventDefault();
     const now = performance.now();
     if (e.touches.length === 1) {
       const t = e.touches[0];
       if (Math.hypot(t.clientX - tX, t.clientY - tY) > 8) { tMoved = true; clearTimeout(lpTimer); }
-      if (now - lastMoveSent >= 12) { lastMoveSent = now; sendMovePt(t.clientX, t.clientY); }
+      if (now - lastMoveSent >= 10) { lastMoveSent = now; sendMovePt(t.clientX, t.clientY); }
     } else if (e.touches.length === 2) {
-      const midX = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
-      const midY = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
-      const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-      if (tPinch0 > 10 && Math.abs(dist - tPinch0) > 6) {
-        webZoom = Math.max(1, Math.min(5, webZoom * (dist / tPinch0)));
-        tPinch0 = dist;
-        applyWebZoom();
-      }
-      if (webZoom > 1.05) {
-        webPanX += midX - t2X; webPanY += midY - t2Y;
-        t2X = midX; t2Y = midY;
-        applyWebZoom();
-      } else {
-        const dy = midY - t2Y;
-        if (Math.abs(dy) >= 12) {
-          t2Y = midY;
-          const b = new Uint8Array(4);
-          const dv = new DataView(b.buffer);
-          dv.setInt16(0, 0, true); dv.setInt16(2, dy > 0 ? 120 : -120, true);
-          sendPacket(22, b);
-        }
+      const mx = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
+      const my = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
+      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      if (tPinch0 > 10 && Math.abs(d - tPinch0) > 6) { webZoom = Math.max(1, Math.min(5, webZoom * (d / tPinch0))); tPinch0 = d; applyWebZoom(); }
+      if (webZoom > 1.05) { webPanX += mx - t2X; webPanY += my - t2Y; t2X = mx; t2Y = my; applyWebZoom(); }
+      else if (Math.abs(my - t2Y) >= 12) {
+        const dy = my - t2Y; t2Y = my;
+        const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, dy > 0 ? 120 : -120, true); sendPacket(22, b);
       }
     }
   }, { passive: false });
   canvas.addEventListener('touchend', () => {
     clearTimeout(lpTimer);
-    if (!allowControl) return;
-    if (!tMoved && performance.now() - tStart < 450) {
-      sendPacket(21, new Uint8Array([0, 1]));
-      sendPacket(21, new Uint8Array([0, 0]));
-    }
+    if (allowControl && !tMoved && performance.now() - tStart < 450) { sendPacket(21, new Uint8Array([0, 1])); sendPacket(21, new Uint8Array([0, 0])); }
   });
   kbTrap.addEventListener('keydown', (e) => {
     if (!allowControl) return;
-    if (e.key === 'Backspace' || e.key === 'Enter') {
-      const vk = e.key === 'Backspace' ? 8 : 13;
-      const d = new Uint8Array(6), u = new Uint8Array(6);
-      new DataView(d.buffer).setUint16(0, vk, true); d[4] = 1;
-      new DataView(u.buffer).setUint16(0, vk, true); u[4] = 0;
-      sendPacket(23, d); sendPacket(23, u);
-    }
+    if (e.key === 'Backspace' || e.key === 'Enter') { const vk = e.key === 'Backspace' ? 8 : 13; sendKey(vk, true); sendKey(vk, false); }
   });
   kbTrap.addEventListener('input', () => {
     if (!allowControl) { kbTrap.value = ''; return; }
     for (const ch of kbTrap.value) {
-      const code = ch.charCodeAt(0);
-      const down = new Uint8Array(6), up = new Uint8Array(6);
-      const dd = new DataView(down.buffer), du = new DataView(up.buffer);
-      dd.setUint16(0, code, true); dd.setUint16(2, 0xffff, true); down[4] = 1;
-      du.setUint16(0, code, true); du.setUint16(2, 0xffff, true); up[4] = 0;
-      sendPacket(23, down); sendPacket(23, up);
+      const code = ch.charCodeAt(0), d = new Uint8Array(6), u = new Uint8Array(6);
+      const dd = new DataView(d.buffer), du = new DataView(u.buffer);
+      dd.setUint16(0, code, true); dd.setUint16(2, 0xffff, true); d[4] = 1;
+      du.setUint16(0, code, true); du.setUint16(2, 0xffff, true); u[4] = 0;
+      sendPacket(23, d); sendPacket(23, u);
     }
     kbTrap.value = '';
   });

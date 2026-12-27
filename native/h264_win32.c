@@ -16,8 +16,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Shared dirty-frame generation counter from platform_win32.c (0 in synthetic/unit-test callers).
+// Shared dirty-frame generation counter and 1-pass DXGI BGRA reader from platform_win32.c.
 extern uint64_t g_bd_win_frame_gen;
+extern int32_t bd_win_dxgi_read_bgra(
+    int32_t (*cb)(const uint8_t *bgra, uint32_t pitch, uint32_t w, uint32_t h,
+                  int32_t cur_x, int32_t cur_y, int32_t cur_vis, void *ud),
+    void *ud,
+    int32_t force_read
+);
 
 static int                     g_mf_started    = 0;
 static IMFTransform           *g_mft           = NULL;
@@ -600,4 +606,287 @@ int32_t bd_h264_encode_rgba(
     }
 
     return produced;
+}
+
+// 1-pass direct BGRA -> NV12 converter (reads directly from mapped DXGI GPU staging texture, skipping 20 MB RGBA!).
+static void bgra_to_nv12(
+    const uint8_t *restrict bgra, uint32_t pitch, uint32_t sw, uint32_t sh,
+    uint8_t *restrict nv12, uint32_t dw, uint32_t dh
+) {
+    uint8_t *y_plane = nv12;
+    uint8_t *uv_plane = nv12 + (size_t)dw * (size_t)dh;
+
+    if (sw == dw && sh == dh) {
+        for (uint32_t y = 0; y < dh; y += 2) {
+            const uint8_t *r0 = bgra + (size_t)y * pitch;
+            const uint8_t *r1 = r0 + pitch;
+            uint8_t *dy0 = y_plane + (size_t)y * (size_t)dw;
+            uint8_t *dy1 = dy0 + dw;
+            uint8_t *duv = uv_plane + (size_t)(y >> 1) * (size_t)dw;
+            for (uint32_t x = 0; x < dw; x += 2) {
+                const uint8_t *p00 = r0 + (size_t)x * 4u;
+                const uint8_t *p01 = p00 + 4;
+                const uint8_t *p10 = r1 + (size_t)x * 4u;
+                const uint8_t *p11 = p10 + 4;
+                dy0[x]     = rgb_to_y(p00[2], p00[1], p00[0]);
+                dy0[x + 1] = rgb_to_y(p01[2], p01[1], p01[0]);
+                dy1[x]     = rgb_to_y(p10[2], p10[1], p10[0]);
+                dy1[x + 1] = rgb_to_y(p11[2], p11[1], p11[0]);
+                int cr = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
+                int cg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
+                int cb = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
+                duv[x]     = rgb_to_u(cr, cg, cb);
+                duv[x + 1] = rgb_to_v(cr, cg, cb);
+            }
+        }
+    } else if (sw >= dw * 2u && sh >= dh * 2u && sw <= dw * 2u + 1u && sh <= dh * 2u + 1u) {
+        for (uint32_t y = 0; y < dh; y += 2) {
+            const uint8_t *s0 = bgra + (size_t)(y * 2u) * pitch;
+            const uint8_t *s1 = s0 + pitch;
+            const uint8_t *s2 = s1 + pitch;
+            const uint8_t *s3 = s2 + pitch;
+            uint8_t *dy0 = y_plane + (size_t)y * (size_t)dw;
+            uint8_t *dy1 = dy0 + dw;
+            uint8_t *duv = uv_plane + (size_t)(y >> 1) * (size_t)dw;
+            for (uint32_t x = 0; x < dw; x += 2) {
+                size_t ox0 = (size_t)(x * 2u) * 4u;
+                size_t ox1 = ox0 + 8u;
+                int b00 = (s0[ox0]     + s0[ox0 + 4] + s1[ox0]     + s1[ox0 + 4] + 2) >> 2;
+                int g00 = (s0[ox0 + 1] + s0[ox0 + 5] + s1[ox0 + 1] + s1[ox0 + 5] + 2) >> 2;
+                int r00 = (s0[ox0 + 2] + s0[ox0 + 6] + s1[ox0 + 2] + s1[ox0 + 6] + 2) >> 2;
+
+                int b01 = (s0[ox1]     + s0[ox1 + 4] + s1[ox1]     + s1[ox1 + 4] + 2) >> 2;
+                int g01 = (s0[ox1 + 1] + s0[ox1 + 5] + s1[ox1 + 1] + s1[ox1 + 5] + 2) >> 2;
+                int r01 = (s0[ox1 + 2] + s0[ox1 + 6] + s1[ox1 + 2] + s1[ox1 + 6] + 2) >> 2;
+
+                int b10 = (s2[ox0]     + s2[ox0 + 4] + s3[ox0]     + s3[ox0 + 4] + 2) >> 2;
+                int g10 = (s2[ox0 + 1] + s2[ox0 + 5] + s3[ox0 + 1] + s3[ox0 + 5] + 2) >> 2;
+                int r10 = (s2[ox0 + 2] + s2[ox0 + 6] + s3[ox0 + 2] + s3[ox0 + 6] + 2) >> 2;
+
+                int b11 = (s2[ox1]     + s2[ox1 + 4] + s3[ox1]     + s3[ox1 + 4] + 2) >> 2;
+                int g11 = (s2[ox1 + 1] + s2[ox1 + 5] + s3[ox1 + 1] + s3[ox1 + 5] + 2) >> 2;
+                int r11 = (s2[ox1 + 2] + s2[ox1 + 6] + s3[ox1 + 2] + s3[ox1 + 6] + 2) >> 2;
+
+                dy0[x]     = rgb_to_y(r00, g00, b00);
+                dy0[x + 1] = rgb_to_y(r01, g01, b01);
+                dy1[x]     = rgb_to_y(r10, g10, b10);
+                dy1[x + 1] = rgb_to_y(r11, g11, b11);
+
+                int cr = (r00 + r01 + r10 + r11 + 2) >> 2;
+                int cg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                int cb = (b00 + b01 + b10 + b11 + 2) >> 2;
+                duv[x]     = rgb_to_u(cr, cg, cb);
+                duv[x + 1] = rgb_to_v(cr, cg, cb);
+            }
+        }
+    } else {
+        for (uint32_t y = 0; y < dh; y += 2) {
+            uint32_t sy0 = (uint32_t)(((uint64_t)y * sh) / dh);
+            uint32_t sy1 = (uint32_t)(((uint64_t)(y + 1u) * sh) / dh);
+            if (sy0 >= sh) sy0 = sh - 1u;
+            if (sy1 >= sh) sy1 = sh - 1u;
+            const uint8_t *r0 = bgra + (size_t)sy0 * pitch;
+            const uint8_t *r1 = bgra + (size_t)sy1 * pitch;
+            uint8_t *dy0 = y_plane + (size_t)y * (size_t)dw;
+            uint8_t *dy1 = dy0 + dw;
+            uint8_t *duv = uv_plane + (size_t)(y >> 1) * (size_t)dw;
+            for (uint32_t x = 0; x < dw; x += 2) {
+                uint32_t sx0 = (uint32_t)(((uint64_t)x * sw) / dw);
+                uint32_t sx1 = (uint32_t)(((uint64_t)(x + 1u) * sw) / dw);
+                if (sx0 >= sw) sx0 = sw - 1u;
+                if (sx1 >= sw) sx1 = sw - 1u;
+                const uint8_t *p00 = r0 + (size_t)sx0 * 4u;
+                const uint8_t *p01 = r0 + (size_t)sx1 * 4u;
+                const uint8_t *p10 = r1 + (size_t)sx0 * 4u;
+                const uint8_t *p11 = r1 + (size_t)sx1 * 4u;
+                dy0[x]     = rgb_to_y(p00[2], p00[1], p00[0]);
+                dy0[x + 1] = rgb_to_y(p01[2], p01[1], p01[0]);
+                dy1[x]     = rgb_to_y(p10[2], p10[1], p10[0]);
+                dy1[x + 1] = rgb_to_y(p11[2], p11[1], p11[0]);
+                int cr = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
+                int cg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
+                int cb = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
+                duv[x]     = rgb_to_u(cr, cg, cb);
+                duv[x + 1] = rgb_to_v(cr, cg, cb);
+            }
+        }
+    }
+}
+
+static const uint8_t NV12_CUR[16][11] = {
+    {1,0,0,0,0,0,0,0,0,0,0},
+    {1,1,0,0,0,0,0,0,0,0,0},
+    {1,2,1,0,0,0,0,0,0,0,0},
+    {1,2,2,1,0,0,0,0,0,0,0},
+    {1,2,2,2,1,0,0,0,0,0,0},
+    {1,2,2,2,2,1,0,0,0,0,0},
+    {1,2,2,2,2,2,1,0,0,0,0},
+    {1,2,2,2,2,2,2,1,0,0,0},
+    {1,2,2,2,2,2,2,2,1,0,0},
+    {1,2,2,2,2,2,2,2,2,1,0},
+    {1,2,2,2,2,2,1,1,1,1,1},
+    {1,2,2,1,2,2,1,0,0,0,0},
+    {1,2,1,0,1,2,2,1,0,0,0},
+    {1,1,0,0,1,2,2,1,0,0,0},
+    {0,0,0,0,0,1,2,2,1,0,0},
+    {0,0,0,0,0,0,1,1,0,0,0},
+};
+
+static void draw_cursor_nv12(uint8_t *nv12, uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh, int32_t cx, int32_t cy, int32_t vis) {
+    if (!vis || cx < 0 || cy < 0 || sw == 0 || sh == 0) return;
+    uint32_t dx0 = (uint32_t)(((uint64_t)cx * dw) / sw);
+    uint32_t dy0 = (uint32_t)(((uint64_t)cy * dh) / sh);
+    uint8_t *y_plane = nv12;
+    uint8_t *uv_plane = nv12 + (size_t)dw * (size_t)dh;
+    for (uint32_t r = 0; r < 16u && dy0 + r < dh; r++) {
+        uint8_t *yrow = y_plane + (size_t)(dy0 + r) * (size_t)dw;
+        uint8_t *uvrow = uv_plane + (size_t)((dy0 + r) >> 1) * (size_t)dw;
+        for (uint32_t c = 0; c < 11u && dx0 + c < dw; c++) {
+            uint8_t m = NV12_CUR[r][c];
+            if (m == 0) continue;
+            yrow[dx0 + c] = (m == 1) ? 18u : 235u;
+            uint32_t uvx = (dx0 + c) & ~1u;
+            uvrow[uvx] = 128u;
+            uvrow[uvx + 1u] = 128u;
+        }
+    }
+}
+
+typedef struct {
+    uint32_t dw;
+    uint32_t dh;
+} BgraConvCtx;
+
+static int32_t on_dxgi_bgra(
+    const uint8_t *bgra, uint32_t pitch, uint32_t sw, uint32_t sh,
+    int32_t cur_x, int32_t cur_y, int32_t cur_vis, void *ud
+) {
+    BgraConvCtx *ctx = (BgraConvCtx *)ud;
+    bgra_to_nv12(bgra, pitch, sw, sh, g_nv12_cur, ctx->dw, ctx->dh);
+    draw_cursor_nv12(g_nv12_cur, ctx->dw, ctx->dh, sw, sh, cur_x, cur_y, cur_vis);
+    return 0;
+}
+
+// Encodes current g_nv12_cur directly through MF MFT (shared helper).
+static int32_t encode_current_nv12(
+    int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
+) {
+    size_t nv12_sz = (size_t)g_enc_w * (size_t)g_enc_h * 3u / 2u;
+    if (!force_key && g_has_prev && memcmp(g_nv12_cur, g_nv12_prev, nv12_sz) == 0) {
+        return 0;
+    }
+    memcpy(g_nv12_prev, g_nv12_cur, nv12_sz);
+    g_has_prev = 1;
+
+    if (g_capi) {
+        if (bitrate_bps >= 400000u && bitrate_bps != g_enc_bitrate) {
+            VARIANT vb; vb.vt = VT_UI4; vb.ulVal = (ULONG)bitrate_bps;
+            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &vb);
+            g_enc_bitrate = bitrate_bps;
+        }
+        if (force_key) {
+            VARIANT vk; vk.vt = VT_UI4; vk.ulVal = 1;
+            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncVideoForceKeyFrame, &vk);
+        }
+    }
+
+    int32_t produced = 0;
+    if (g_is_async && g_evg) {
+        for (int tries = 0; tries < 16; tries++) {
+            IMFMediaEvent *ev = NULL;
+            HRESULT hr = IMFMediaEventGenerator_GetEvent(g_evg, 0, &ev);
+            if (FAILED(hr) || !ev) return -2;
+            MediaEventType met = 0;
+            IMFMediaEvent_GetType(ev, &met);
+            IMFMediaEvent_Release(ev);
+            if (met == METransformNeedInput) break;
+            if (met == METransformHaveOutput) {
+                MFT_OUTPUT_DATA_BUFFER ob = {0}; DWORD st = 0;
+                if (SUCCEEDED(IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st)) && ob.pSample) IMFSample_Release(ob.pSample);
+                if (ob.pEvents) IMFCollection_Release(ob.pEvents);
+            }
+        }
+    }
+
+    IMFSample *sample = NULL;
+    IMFMediaBuffer *buf = NULL;
+    if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer((DWORD)nv12_sz, &buf))) {
+        if (buf) IMFMediaBuffer_Release(buf);
+        if (sample) IMFSample_Release(sample);
+        return -3;
+    }
+    BYTE *dst = NULL;
+    IMFMediaBuffer_Lock(buf, &dst, NULL, NULL);
+    memcpy(dst, g_nv12_cur, nv12_sz);
+    IMFMediaBuffer_Unlock(buf);
+    IMFMediaBuffer_SetCurrentLength(buf, (DWORD)nv12_sz);
+    IMFSample_AddBuffer(sample, buf);
+    LONGLONG dur = 10000000LL / (LONGLONG)g_enc_fps;
+    IMFSample_SetSampleTime(sample, (LONGLONG)g_frame_idx * dur);
+    IMFSample_SetSampleDuration(sample, dur);
+    g_frame_idx++;
+
+    HRESULT hr = IMFTransform_ProcessInput(g_mft, 0, sample, 0);
+    IMFMediaBuffer_Release(buf);
+    IMFSample_Release(sample);
+    if (FAILED(hr)) return -4;
+
+    if (g_is_async && g_evg) {
+        for (int tries = 0; tries < 8; tries++) {
+            IMFMediaEvent *ev = NULL;
+            hr = IMFMediaEventGenerator_GetEvent(g_evg, 0, &ev);
+            if (FAILED(hr) || !ev) break;
+            MediaEventType met = 0;
+            IMFMediaEvent_GetType(ev, &met);
+            IMFMediaEvent_Release(ev);
+            if (met == METransformHaveOutput) {
+                MFT_OUTPUT_DATA_BUFFER ob = {0}; DWORD st = 0;
+                hr = IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st);
+                if (SUCCEEDED(hr) && ob.pSample) {
+                    produced = copy_sample_to_out(ob.pSample, out_buf, out_cap, out_flags);
+                    IMFSample_Release(ob.pSample);
+                }
+                if (ob.pEvents) IMFCollection_Release(ob.pEvents);
+                break;
+            }
+            if (met == METransformNeedInput) break;
+        }
+    } else {
+        MFT_OUTPUT_DATA_BUFFER ob = {0};
+        IMFSample *osamp = NULL; IMFMediaBuffer *obuf = NULL;
+        if (!g_provides_samp) {
+            MFCreateSample(&osamp);
+            MFCreateMemoryBuffer(g_out_buf_min, &obuf);
+            IMFSample_AddBuffer(osamp, obuf);
+            ob.pSample = osamp;
+        }
+        DWORD st = 0;
+        hr = IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st);
+        if (SUCCEEDED(hr) && ob.pSample) {
+            produced = copy_sample_to_out(ob.pSample, out_buf, out_cap, out_flags);
+            if (g_provides_samp) IMFSample_Release(ob.pSample);
+        }
+        if (obuf) IMFMediaBuffer_Release(obuf);
+        if (osamp) IMFSample_Release(osamp);
+        if (ob.pEvents) IMFCollection_Release(ob.pEvents);
+    }
+    return produced;
+}
+
+// Zero-copy-RGBA 1-pass DXGI capture + GPU H.264 encode!
+// Returns: >0 bytes encoded, 0 idle skip, -99 DXGI unavailable (caller should fall back to capture_rgba + encode_rgba).
+int32_t bd_h264_capture_and_encode(
+    int32_t force_key,
+    uint32_t bitrate_bps,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint32_t *out_flags
+) {
+    if (!g_mft || !out_buf || out_cap < 1024u) return -1;
+    if (out_flags) *out_flags = 0;
+    BgraConvCtx ctx = { g_enc_w, g_enc_h };
+    int32_t rc = bd_win_dxgi_read_bgra(on_dxgi_bgra, &ctx, force_key);
+    if (rc == 0) return 0;      // Desktop + cursor completely idle -> 0.01 ms skip!
+    if (rc < 0) return -99;     // DXGI unavailable -> fallback to GDI RGBA path
+    return encode_current_nv12(force_key, bitrate_bps, out_buf, out_cap, out_flags);
 }

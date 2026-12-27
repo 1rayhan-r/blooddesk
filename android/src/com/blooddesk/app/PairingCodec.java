@@ -4,11 +4,11 @@ import java.util.Locale;
 
 /**
  * Decodes BloodDesk LAN and WAN (4G/5G over TLS wss://) Pairing Codes and QR URIs:
- * - WAN short code:  `BDK@swift-crimson-tile#534242` (auto-expands `.trycloudflare.com` if no dot)
- *                    `BDK@desk.mydomain.com#534242` or `BDK@desk.mydomain.com:8443#534242`
- * - WAN QR URI:      `blooddesk://w/<host>/<pin>?id=618286199`
- * - Direct HTTPS:    `https://<host>#<pin>` or `https://<host>/?pin=<pin>`
- * - LAN CRC-16 code: `BDK-XXXXX-XXXXX-XXXXX-XXXXX` or `blooddesk://p/BDK-...`
+ * - Clean 12-char alphanumeric LAN code: `R2M0 339A VD23` (port 21118 + CRC-8)
+ * - Clean 20-char alphanumeric LAN code: `XXXX XXXX XXXX XXXX XXXX` (custom port + CRC-16)
+ * - Clean alphanumeric WAN 4G/5G code:   `WXXX XXXX XXXX ...` (Crockford Base32 + 10-bit CRC, zero symbols)
+ * - QR URIs:                             `blooddesk://w/<host>/<pin>?id=...` or `blooddesk://p/<code>?id=...`
+ * - Backward compatible:                 `BDK@<slug>#<pin>`, `BDK-XXXXX-...`, `https://<host>#<pin>`
  */
 public final class PairingCodec {
     private static final String B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -56,7 +56,7 @@ public final class PairingCodec {
 
         String lower = s.toLowerCase(Locale.US);
 
-        // 1. WAN short code: BDK@<slug-or-host>#<pin>
+        // 1. Legacy WAN short code: BDK@<slug-or-host>#<pin>
         if (lower.startsWith("bdk@")) {
             return parseWanShort(s.substring(4), "", s);
         }
@@ -99,7 +99,7 @@ public final class PairingCodec {
             return buildWanParsed(hostPort, pin, deviceId, s);
         }
 
-        // 4. LAN QR URI (`blooddesk://p/BDK-...`) or bare LAN CRC-16 Pairing Code (`BDK-...`)
+        // 4. Unwrap QR URI prefix (`blooddesk://p/...`) if present
         String deviceId = "";
         String codePart = s;
         if (lower.startsWith("blooddesk://")) {
@@ -111,17 +111,62 @@ public final class PairingCodec {
         }
 
         String up = codePart.trim().toUpperCase(Locale.US);
-        if (up.startsWith("BDK-")) up = up.substring(4);
-        int[] vals = new int[20];
-        int vi = 0;
+        boolean hadBdkPrefix = up.startsWith("BDK-");
+        if (hadBdkPrefix) up = up.substring(4);
+
+        // Strip spaces and dashes for pure-alphanumeric matching
+        StringBuilder clean = new StringBuilder(up.length());
         for (int i = 0; i < up.length(); i++) {
             char c = up.charAt(i);
-            if (c == '-' || c == ' ') continue;
-            int v = decodeB32(c);
-            if (v < 0 || vi >= 20) return null;
-            vals[vi++] = v;
+            if (c != ' ' && c != '-') clean.append(c);
         }
-        if (vi != 20) return null;
+        String compact = clean.toString();
+
+        // 5. New pure alphanumeric WAN code: 'W' + Crockford Base32 (checked first if len > 12 or starts with W)
+        if (!hadBdkPrefix && compact.length() > 12 && compact.charAt(0) == 'W') {
+            Parsed wanParsed = parseWanAlphanumeric(compact, deviceId, s);
+            if (wanParsed != null) return wanParsed;
+        }
+
+        // 6. Compact 12-char pure alphanumeric LAN code (`XXXX XXXX XXXX`, port 21118 + CRC-8)
+        if (!hadBdkPrefix && compact.length() == 12) {
+            long v60 = 0L;
+            boolean ok = true;
+            for (int i = 0; i < 12; i++) {
+                int v = decodeB32(compact.charAt(i));
+                if (v < 0) { ok = false; break; }
+                v60 = (v60 << 5) | v;
+            }
+            if (ok) {
+                int ip0 = (int) ((v60 >>> 52) & 0xFFL);
+                int ip1 = (int) ((v60 >>> 44) & 0xFFL);
+                int ip2 = (int) ((v60 >>> 36) & 0xFFL);
+                int ip3 = (int) ((v60 >>> 28) & 0xFFL);
+                int pinVal = (int) ((v60 >>> 8) & 0xFFFFFL);
+                int gotCrc = (int) (v60 & 0xFFL);
+                byte[] chk = new byte[] {
+                        (byte) ip0, (byte) ip1, (byte) ip2, (byte) ip3,
+                        (byte) ((pinVal >>> 16) & 0x0F),
+                        (byte) ((pinVal >>> 8) & 0xFF),
+                        (byte) (pinVal & 0xFF)
+                };
+                if ((crc16Ccitt(chk, 0, 7) & 0xFF) == gotCrc && pinVal <= 999999) {
+                    String host = ip0 + "." + ip1 + "." + ip2 + "." + ip3;
+                    String pin = String.format(Locale.US, "%06d", pinVal);
+                    String id = deviceId.isEmpty() ? (host + ":21118") : formatDeviceId(deviceId);
+                    return new Parsed(host, 21118, pin, id, codePart.trim().toUpperCase(Locale.US), false);
+                }
+            }
+        }
+
+        // 7. 20-char LAN code (new pure alphanumeric or legacy `BDK-XXXXX-...`, custom port + CRC-16)
+        if (compact.length() != 20) return null;
+        int[] vals = new int[20];
+        for (int i = 0; i < 20; i++) {
+            int v = decodeB32(compact.charAt(i));
+            if (v < 0) return null;
+            vals[i] = v;
+        }
 
         byte[] raw = new byte[12];
         int acc = 0;
@@ -146,8 +191,70 @@ public final class PairingCodec {
                 | (((long) (raw[8] & 0xFF)) << 8)
                 | ((raw[9] & 0xFF));
         String pin = String.format(Locale.US, "%06d", pinVal);
-        if (deviceId.isEmpty()) deviceId = host + ":" + port;
-        return new Parsed(host, port, pin, deviceId, codePart.trim().toUpperCase(Locale.US), false);
+        String id = deviceId.isEmpty() ? (host + ":" + port) : formatDeviceId(deviceId);
+        return new Parsed(host, port, pin, id, codePart.trim().toUpperCase(Locale.US), false);
+    }
+
+    /** Decodes bit-packed pure uppercase alphanumeric WAN code (`W...`) matching `src/qr.blood`. */
+    private static Parsed parseWanAlphanumeric(String compact, String deviceId, String raw) {
+        int syms = compact.length() - 1;
+        if (syms < 8 || syms > 128) return null;
+        byte[] bits = new byte[syms * 5];
+        int nb = 0;
+        for (int i = 1; i < compact.length(); i++) {
+            int v = decodeB32(compact.charAt(i));
+            if (v < 0) return null;
+            for (int b = 4; b >= 0; b--) {
+                bits[nb++] = (byte) ((v >>> b) & 1);
+            }
+        }
+        if (nb < 37) return null;
+
+        int mode = bits[0] & 1;
+        int tlen = 0;
+        for (int i = 0; i < 6; i++) tlen = (tlen << 1) | (bits[1 + i] & 1);
+        int pinVal = 0;
+        for (int i = 0; i < 20; i++) pinVal = (pinVal << 1) | (bits[7 + i] & 1);
+        if (tlen <= 0 || tlen > 63 || pinVal > 999999) return null;
+
+        int payloadBits = 27 + (mode == 0 ? tlen * 5 : tlen * 8);
+        if (payloadBits + 10 > nb) return null;
+
+        // Verify 10-bit CRC over byte-packed payload bits (MSB-first, exact match with src/qr.blood)
+        int nBytes = (payloadBits + 7) / 8;
+        byte[] pBytes = new byte[nBytes];
+        for (int i = 0; i < payloadBits; i++) {
+            if (bits[i] != 0) {
+                pBytes[i >>> 3] |= (byte) (1 << (7 - (i & 7)));
+            }
+        }
+        int wantCrc = crc16Ccitt(pBytes, 0, nBytes) & 0x03FF;
+        int gotCrc = 0;
+        for (int i = 0; i < 10; i++) {
+            gotCrc = (gotCrc << 1) | (bits[payloadBits + i] & 1);
+        }
+        if (gotCrc != wantCrc) return null;
+
+        int pos = 27;
+        StringBuilder host = new StringBuilder(tlen + 20);
+        if (mode == 0) {
+            for (int i = 0; i < tlen; i++) {
+                int v = 0;
+                for (int b = 0; b < 5; b++) v = (v << 1) | (bits[pos++] & 1);
+                if (v == 26) host.append('-');
+                else if (v >= 0 && v < 26) host.append((char) ('a' + v));
+                else return null;
+            }
+            host.append(QUICK_TUNNEL_SUFFIX);
+        } else {
+            for (int i = 0; i < tlen; i++) {
+                int v = 0;
+                for (int b = 0; b < 8; b++) v = (v << 1) | (bits[pos++] & 1);
+                host.append((char) v);
+            }
+        }
+        String pin = String.format(Locale.US, "%06d", pinVal);
+        return buildWanParsed(host.toString(), pin, deviceId, raw);
     }
 
     private static Parsed parseWanShort(String body, String deviceId, String raw) {
@@ -172,7 +279,6 @@ public final class PairingCodec {
             }
         }
         if (port <= 0 || port > 65535) return null;
-        // Strip accidental trailing slash and expand compact Cloudflare quick-tunnel slug.
         while (host.endsWith("/")) host = host.substring(0, host.length() - 1);
         host = host.toLowerCase(Locale.US);
         if (host.isEmpty() || host.indexOf(' ') >= 0) return null;

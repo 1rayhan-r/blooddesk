@@ -391,6 +391,9 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                     if (Build.VERSION.SDK_INT >= 30) {
                         fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                     }
+                    // Vendor low-latency decoder flags (Qualcomm/MediaTek); attempt 1 falls back cleanly if unsupported.
+                    fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
+                    fmt.setInteger("vendor.low-latency.enable", 1);
                 }
                 codec.configure(fmt, videoSurface, null, 0);
                 codec.start();
@@ -440,10 +443,15 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             while (drainRunning) {
                 try {
-                    int outIdx = codec.dequeueOutputBuffer(info, 8_000L);
-                    if (outIdx >= 0) {
-                        // Render immediately to GPU TextureView Surface (zero-copy!)
-                        codec.releaseOutputBuffer(outIdx, true);
+                    int latestIdx = codec.dequeueOutputBuffer(info, 8_000L);
+                    if (latestIdx >= 0) {
+                        // Drop any queued stale frames so phone always renders the freshest live frame with zero lag!
+                        int nextIdx;
+                        while ((nextIdx = codec.dequeueOutputBuffer(info, 0L)) >= 0) {
+                            codec.releaseOutputBuffer(latestIdx, false);
+                            latestIdx = nextIdx;
+                        }
+                        codec.releaseOutputBuffer(latestIdx, true);
                     }
                 } catch (Throwable ignored) {
                     break;
@@ -538,6 +546,12 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         targetPanY = (0.5f - normY) * dh;
         animatingCamera = true;
         requestRender();
+    }
+
+    public void centerCursorForKeyboard() {
+        // Re-center viewport gently on the active text cursor once soft keyboard shrinks the view height.
+        float z = (zoom < 1.35f) ? Math.min(2.4f, computeFillZoom()) : zoom;
+        zoomToCursor(z);
     }
 
     public void centerCameraOnCursor() {
@@ -913,7 +927,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
 
     private void throttledCursorSend() {
         long now = System.currentTimeMillis();
-        if (now - lastMoveSentMs >= 8L) {
+        if (now - lastMoveSentMs >= 5L) {
             lastMoveSentMs = now;
             sendCursorNow();
         }

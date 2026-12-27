@@ -62,8 +62,13 @@ public final class BdkSelfTest {
         });
         assertTrue(dirty == 2 && tilesSeen.get() == 2 && crimsonPx.get() == 0xFFD9143A, "tile decode");
 
-        // 3. Reject corrupted Pairing Code via CRC-16 + verify WAN short/QR/HTTPS codes
-        assertTrue(PairingCodec.parseAny("BDK-00000-00000-00000-00000") == null, "corrupt pairing code rejected");
+        // 3. Reject corrupted Pairing Codes + verify new pure-alphanumeric LAN & WAN codes + legacy compatibility
+        assertTrue(PairingCodec.parseAny("0000 0000 0000") == null, "corrupt 12-char code rejected");
+        assertTrue(PairingCodec.parseAny("BDK-00000-00000-00000-00000") == null, "corrupt 20-char code rejected");
+        // Cross-check real 12-char LAN code emitted by Blood host (192.168.1.141:21118 PIN 175540)
+        PairingCodec.Parsed lan12 = PairingCodec.parseAny("R2M0 339A VD23");
+        assertTrue(lan12 != null && !lan12.tls && lan12.port == 21118
+                && "192.168.1.141".equals(lan12.host) && "175540".equals(lan12.pin), "12-char alphanumeric LAN code");
         PairingCodec.Parsed wan1 = PairingCodec.parseAny("BDK@swift-crimson-tile#534242");
         assertTrue(wan1 != null && wan1.tls && wan1.port == 443
                 && "swift-crimson-tile.trycloudflare.com".equals(wan1.host) && "534242".equals(wan1.pin), "WAN short code");

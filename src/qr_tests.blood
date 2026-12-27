@@ -1,26 +1,30 @@
 namespace blooddesk.qr
 
-test "pairing code encodes decodes and detects typos via crc16" {
+test "pairing code encodes decodes and detects typos via crc" {
+    // Default port 21118 -> compact 12-char pure alphanumeric (`XXXX XXXX XXXX`)
     let code = encode_pairing_code(192, 168, 1, 42, 21118, 482917)
-    assert code.starts_with("BDK-")
-    assert code.len() == 27 // BDK-XXXXX-XXXXX-XXXXX-XXXXX
-
+    assert code.len() == 14 // "XXXX XXXX XXXX"
     let dec = decode_pairing_code(code)
     assert dec is .Some(info)
         && info.ip0 == 192 && info.ip1 == 168 && info.ip2 == 1 && info.ip3 == 42
         && info.port == 21118 && info.pin_num == 482917
 
-    // Corrupting the last character must fail CRC-16 check.
-    let bad = "BDK-00000-00000-00000-00000"
-    assert decode_pairing_code(bad) is .None
+    // Custom port -> 20-char pure alphanumeric
+    let c2 = encode_pairing_code(10, 0, 0, 9, 22222, 123456)
+    let dec2 = decode_pairing_code(c2)
+    assert dec2 is .Some(info2)
+        && info2.ip0 == 10 && info2.ip3 == 9 && info2.port == 22222 && info2.pin_num == 123456
+
+    // Corrupting codes must fail checksum.
+    assert decode_pairing_code("0000 0000 0000") is .None
+    assert decode_pairing_code("BDK-00000-00000-00000-00000") is .None
 }
 
-test "iso 18004 qr code generates valid v3 v4 and v5 matrices with wan pair codes" {
-    let uri = "blooddesk://p/BDK-12345-67890-ABCDE-FGHIJ?id=839624473"
+test "iso 18004 qr code generates valid v3 v4 and v5 matrices with pure alphanumeric wan pair codes" {
+    let uri = "blooddesk://p/K7M49P2X8Q3R?id=839624473"
     let q = encode_qr(uri)
-    assert q is .Some(qr) && qr.size == 33
+    assert q is .Some(qr) && qr.size == 29
     if q is .Some(qr) {
-        // Verify top-left finder pattern corners (dark) & separator (light).
         assert qr.get(0, 0) && qr.get(6, 0) && qr.get(3, 3) && !qr.get(7, 0)
         let term = render_qr_terminal(qr, "  ")
         assert term.len() > 200
@@ -29,8 +33,13 @@ test "iso 18004 qr code generates valid v3 v4 and v5 matrices with wan pair code
     }
 
     assert clean_public_host("https://rapid-crimson-tile.trycloudflare.com/") == "rapid-crimson-tile.trycloudflare.com"
-    assert format_wan_pair_code("https://rapid-crimson-tile.trycloudflare.com", "534242") == "BDK@rapid-crimson-tile#534242"
-    assert format_wan_pair_code("desk.example.com", "534242") == "BDK@desk.example.com#534242"
+    let wan_cf = format_wan_pair_code("https://rapid-crimson-tile.trycloudflare.com", "534242")
+    assert wan_cf.starts_with("W")
+    // Verify strictly pure alphanumeric + spaces (zero @, #, -)!
+    for i in 0..wan_cf.len() {
+        let c = wan_cf.byte(i)
+        assert c == ' ' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+    }
 
     let wan_uri = "blooddesk://w/rapid-crimson-falcon-delta-zero.trycloudflare.com/534242?id=618286199"
     let q5 = encode_qr(wan_uri)

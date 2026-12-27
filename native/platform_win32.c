@@ -315,6 +315,78 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
     return (int32_t)need;
 }
 
+// Fast 1-pass DXGI read for H.264: maps GPU staging BGRA directly into caller's NV12 converter
+// without any intermediate 20 MB RGBA swizzle buffer!
+// Returns: 1 = frame supplied to cb, 0 = desktop & cursor completely unchanged (idle skip!), <0 = DXGI unavailable.
+int32_t bd_win_dxgi_read_bgra(
+    int32_t (*cb)(const uint8_t *bgra, uint32_t pitch, uint32_t w, uint32_t h,
+                  int32_t cur_x, int32_t cur_y, int32_t cur_vis, void *ud),
+    void *ud,
+    int32_t force_read
+) {
+    ensure_dpi_and_timer();
+    if (!cb || !dxgi_try_init()) return -1;
+
+    CURSORINFO ci;
+    ci.cbSize = sizeof(ci);
+    int cur_vis = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING);
+    int cur_x = cur_vis ? (int)ci.ptScreenPos.x : -1;
+    int cur_y = cur_vis ? (int)ci.ptScreenPos.y : -1;
+    static int s_last_cx = -9999, s_last_cy = -9999, s_last_cv = -1;
+    int cur_moved = (cur_vis != s_last_cv) || (cur_vis && (cur_x != s_last_cx || cur_y != s_last_cy));
+
+    DXGI_OUTDUPL_FRAME_INFO info;
+    IDXGIResource *res = NULL;
+    UINT timeout_ms = g_dxgi_has_img ? 0u : 16u;
+    HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(g_dupl, timeout_ms, &info, &res);
+
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        if (!g_dxgi_has_img) return -1;
+        if (!force_read && !cur_moved) return 0; // Instant 0.01 ms idle skip!
+        // Reuse already-populated GPU staging texture without CopyResource!
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        hr = ID3D11DeviceContext_Map(g_d3d_ctx, (ID3D11Resource *)g_staging, 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr) || !mapped.pData) return -1;
+        int32_t rc = cb((const uint8_t *)mapped.pData, mapped.RowPitch, (uint32_t)g_dxgi_w, (uint32_t)g_dxgi_h, cur_x, cur_y, cur_vis, ud);
+        ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
+        s_last_cx = cur_x; s_last_cy = cur_y; s_last_cv = cur_vis;
+        if (cur_moved) g_bd_win_frame_gen++;
+        return rc >= 0 ? 1 : rc;
+    }
+
+    if (FAILED(hr) || !res) {
+        if (hr == DXGI_ERROR_ACCESS_LOST) {
+            dxgi_shutdown();
+            g_dxgi_tried = 0;
+            g_cur_saved = 0;
+        }
+        return -1;
+    }
+
+    ID3D11Texture2D *tex = NULL;
+    hr = IDXGIResource_QueryInterface(res, &IID_ID3D11Texture2D, (void **)&tex);
+    IDXGIResource_Release(res);
+    if (FAILED(hr) || !tex) {
+        IDXGIOutputDuplication_ReleaseFrame(g_dupl);
+        return -1;
+    }
+
+    ID3D11DeviceContext_CopyResource(g_d3d_ctx, (ID3D11Resource *)g_staging, (ID3D11Resource *)tex);
+    ID3D11Texture2D_Release(tex);
+    IDXGIOutputDuplication_ReleaseFrame(g_dupl);
+
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    hr = ID3D11DeviceContext_Map(g_d3d_ctx, (ID3D11Resource *)g_staging, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) return -1;
+
+    int32_t rc = cb((const uint8_t *)mapped.pData, mapped.RowPitch, (uint32_t)g_dxgi_w, (uint32_t)g_dxgi_h, cur_x, cur_y, cur_vis, ud);
+    ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
+    g_dxgi_has_img = 1;
+    s_last_cx = cur_x; s_last_cy = cur_y; s_last_cv = cur_vis;
+    g_bd_win_frame_gen++;
+    return rc >= 0 ? 1 : rc;
+}
+
 static int ensure_dib(HDC screen_dc, int w, int h) {
     if (g_mem_dc && g_dib && g_bits && g_cached_w == w && g_cached_h == h) return 1;
     if (g_mem_dc) {

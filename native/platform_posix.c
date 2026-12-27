@@ -198,7 +198,20 @@ int32_t bd_h264_encode_rgba(
     return -1;
 }
 
+int32_t bd_h264_capture_and_encode(
+    int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
+) {
+    (void)force_key; (void)bitrate_bps; (void)out_buf; (void)out_cap;
+    if (out_flags) *out_flags = 0;
+    return -99;
+}
+
 void bd_h264_close(void) {}
+
+int32_t bd_gui_run(int32_t auto_wan) {
+    (void)auto_wan;
+    return -1;
+}
 
 #else
 
@@ -231,6 +244,19 @@ int32_t bd_h264_encode_rgba(
     if (out_flags) *out_flags = 0;
     return -1;
 }
+int32_t bd_h264_capture_and_encode(
+    int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
+) {
+    (void)force_key; (void)bitrate_bps; (void)out_buf; (void)out_cap;
+    if (out_flags) *out_flags = 0;
+    return -99;
+}
+
 void bd_h264_close(void) {}
+
+int32_t bd_gui_run(int32_t auto_wan) {
+    (void)auto_wan;
+    return -1;
+}
 
 #endif
