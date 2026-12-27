@@ -13,11 +13,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood v0.0.24
+      - name: Install Blood
         run: |
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Sync Lockfile for Toolchain
+        run: blood pkg update
 
       - name: Check & Lint
         run: |
@@ -41,16 +44,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood v0.0.24
+      - name: Install Blood
         shell: pwsh
         run: |
-          Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile install.ps1
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -UseBasicParsing -MaximumRetryCount 5 -RetryIntervalSec 3 -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile install.ps1
           ./install.ps1
           echo "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Check, Test & Build blooddesk.exe
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          blood pkg update
           blood check --all-errors
           blood lint
           blood test
