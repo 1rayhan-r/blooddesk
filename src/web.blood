@@ -379,8 +379,9 @@ pub fn viewer_html(
     </div>
     <div class="actions">
       <button class="btn active-ctrl" id="ctrlBtn" type="button">Control</button>
+      <button class="btn" id="qualBtn" type="button" title="Switch quality: 4G / HD / RAW">4G</button>
       <button class="btn hide-sm" id="qrBtn" type="button" title="Pair Android via QR">QR</button>
-      <button class="btn hide-sm" id="clipBtn" type="button" title="Send clipboard to host">Clip</button>
+      <button class="btn hide-sm" id="clipBtn" type="button" title="Sync clipboard">Clip</button>
       <button class="btn hide-sm" id="scaleBtn" type="button" title="Toggle Fit / 1:1">Fit</button>
       <button class="btn" id="kbBtn" type="button" title="Toggle keyboard">Keys</button>
       <button class="btn" id="fsBtn" type="button">Full</button>
@@ -655,6 +656,11 @@ pub fn viewer_html(
         errEl.textContent = msg === 'locked' ? 'Session locked after 3 invalid attempts' : 'Invalid session PIN';
         dot.classList.add('err');
         pinInput.select();
+      } else if (kind === 24 && plen > 0) {
+        const txt = new TextDecoder().decode(new Uint8Array(ev.data, 16, plen));
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(() => showToast('Clipboard pulled from PC')).catch(() => {});
+        }
       } else if (kind === 41 && plen >= 8) {
         const sent = dv.getFloat64(16, true);
         const ms = Math.max(0.1, performance.now() - sent);
@@ -677,8 +683,20 @@ pub fn viewer_html(
     };
   }
 
+  let qualMode = location.protocol === 'https:' ? 2 : 0;
+  const qualLabels = ['RAW', 'HD', '4G'];
+  const qualBtn = document.getElementById('qualBtn');
+  qualBtn.textContent = qualLabels[qualMode];
+  qualBtn.onclick = () => {
+    qualMode = (qualMode + 1) % 3;
+    qualBtn.textContent = qualLabels[qualMode];
+    sendPacket(26, new Uint8Array([qualMode]));
+    showToast('Quality: ' + ['Lossless RAW', 'Balanced HD', 'Turbo 4G'][qualMode]);
+  };
   document.getElementById('connectBtn').onclick = connect;
   pinInput.onkeydown = (e) => { if (e.key === 'Enter') connect(); };
+  const urlPin = new URLSearchParams(location.search).get('pin');
+  if (urlPin) { pinInput.value = urlPin; connect(); }
 
   function mapCoords(e) {
     const r = canvas.getBoundingClientRect();

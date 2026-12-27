@@ -33,6 +33,8 @@ pub enum PacketKind {
     MouseWheel
     KeyEvent
     Clipboard
+    ClipboardReq
+    SetQuality
     FileOffer
     FileChunk
     FileAck
@@ -133,6 +135,8 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .MouseWheel => 22
         .KeyEvent => 23
         .Clipboard => 24
+        .ClipboardReq => 25
+        .SetQuality => 26
         .FileOffer => 30
         .FileChunk => 31
         .FileAck => 32
@@ -164,6 +168,8 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         22 => .MouseWheel
         23 => .KeyEvent
         24 => .Clipboard
+        25 => .ClipboardReq
+        26 => .SetQuality
         30 => .FileOffer
         31 => .FileChunk
         32 => .FileAck

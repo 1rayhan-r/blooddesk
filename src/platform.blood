@@ -27,6 +27,7 @@ extern service NativeHost {
     fn mouse_button(button: u8, down: u8) -> i32 = "bd_win_mouse_button"
     fn mouse_wheel(delta_y: i16) -> i32 = "bd_win_mouse_wheel"
     fn key_event(vk: u16, down: u8) -> i32 = "bd_win_key_event"
+    fn key_unicode(utf16: u16, down: u8) -> i32 = "bd_win_key_unicode"
     fn clipboard_get(@ptr mut dst: [u8], dst_cap: u64) -> i32 = "bd_win_clipboard_get"
     fn clipboard_set(@ptr src: [u8], len: u64) -> i32 = "bd_win_clipboard_set"
 }
@@ -40,6 +41,7 @@ pub service DeskPlatform {
     fn mouse_button(button: u8, down: bool)
     fn mouse_wheel(delta_y: i16)
     fn key_event(vk: u16, down: bool)
+    fn key_unicode(utf16: u16, down: bool)
     fn clipboard_get() -> str
     fn clipboard_set(text: str)
 }
@@ -83,6 +85,10 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn key_event(vk: u16, down: bool) {
         let _ = NativeHost.key_event(vk, if down { 1 } else { 0 })
+    }
+
+    fn key_unicode(utf16: u16, down: bool) {
+        let _ = NativeHost.key_unicode(utf16, if down { 1 } else { 0 })
     }
 
     fn clipboard_get() -> str {

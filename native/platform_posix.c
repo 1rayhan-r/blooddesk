@@ -162,6 +162,16 @@ int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
     return 0;
 }
 
+int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
+    if (!ensure_x11() || !g_key || !g_ks2kc || !g_flush) return -1;
+    unsigned long ks = (utf16 >= 0x20 && utf16 <= 0x7E) ? (unsigned long)utf16 : (0x01000000UL | (unsigned long)utf16);
+    unsigned int kc = g_ks2kc(g_dpy, ks);
+    if (kc == 0) return -1;
+    g_key(g_dpy, kc, down ? 1 : 0, 0);
+    g_flush(g_dpy);
+    return 0;
+}
+
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     (void)dst; (void)dst_cap;
     return -1;
@@ -189,6 +199,17 @@ int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) { (voi
 int32_t bd_win_mouse_button(uint8_t button, uint8_t down) { (void)button;(void)down; return -1; }
 int32_t bd_win_mouse_wheel(int16_t delta_y) { (void)delta_y; return -1; }
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) { (void)vk;(void)down; return -1; }
+int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) { (void)utf16;(void)down; return -1; }
+int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
+    if (!ensure_x11() || !g_key || !g_ks2kc || !g_flush) return -1;
+    unsigned long ks = (utf16 >= 0x20 && utf16 <= 0x7E) ? (unsigned long)utf16 : (0x01000000UL | (unsigned long)utf16);
+    unsigned int kc = g_ks2kc(g_dpy, ks);
+    if (kc == 0) return -1;
+    g_key(g_dpy, kc, down ? 1 : 0, 0);
+    g_flush(g_dpy);
+    return 0;
+}
+
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) { (void)dst;(void)dst_cap; return -1; }
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) { (void)src;(void)len; return -1; }
 

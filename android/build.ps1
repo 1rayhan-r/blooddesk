@@ -47,7 +47,7 @@ $srcFiles = @(
     (Join-Path $root "src\com\blooddesk\app\MainActivity.java"),
     (Join-Path $gen "com\blooddesk\app\R.java")
 )
-& "$jdk\bin\javac.exe" --release 11 -classpath $platformJar -d $obj @srcFiles
+& "$jdk\bin\javac.exe" -encoding UTF-8 --release 11 -classpath $platformJar -d $obj @srcFiles
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 4. Dex bytecode with d8 (min-api 24)

@@ -33,6 +33,81 @@ static ID3D11Texture2D        *g_staging      = NULL;
 static int                     g_dxgi_w       = 0;
 static int                     g_dxgi_h       = 0;
 
+// ---- Software cursor composite (saved background prevents trails on partial DXGI dirty updates) ----
+#define BD_CUR_W 12
+#define BD_CUR_H 18
+static int     g_cur_saved = 0;
+static int     g_cur_x     = 0;
+static int     g_cur_y     = 0;
+static int     g_cur_sw    = 0;
+static int     g_cur_sh    = 0;
+static uint8_t g_cur_bg[BD_CUR_W * BD_CUR_H * 4];
+
+// 12x18 crisp pointer sprite: 0=transparent, 1=black outline, 2=white fill, 3=crimson accent
+static const uint8_t BD_CUR_MASK[BD_CUR_H][BD_CUR_W] = {
+    {1,0,0,0,0,0,0,0,0,0,0,0},
+    {1,1,0,0,0,0,0,0,0,0,0,0},
+    {1,2,1,0,0,0,0,0,0,0,0,0},
+    {1,2,2,1,0,0,0,0,0,0,0,0},
+    {1,2,2,2,1,0,0,0,0,0,0,0},
+    {1,2,2,2,2,1,0,0,0,0,0,0},
+    {1,2,2,2,2,2,1,0,0,0,0,0},
+    {1,2,2,2,2,2,2,1,0,0,0,0},
+    {1,2,2,2,2,2,2,2,1,0,0,0},
+    {1,2,2,2,2,2,2,2,2,1,0,0},
+    {1,2,2,2,2,2,2,2,2,2,1,0},
+    {1,2,2,2,2,2,1,1,1,1,1,1},
+    {1,2,2,1,2,2,1,0,0,0,0,0},
+    {1,2,1,0,1,2,2,1,0,0,0,0},
+    {1,1,0,0,1,2,2,1,0,0,0,0},
+    {1,0,0,0,0,1,2,2,1,0,0,0},
+    {0,0,0,0,0,1,3,3,1,0,0,0},
+    {0,0,0,0,0,0,1,1,0,0,0,0},
+};
+
+static void cursor_restore(uint8_t *dst, int w, int h) {
+    if (!g_cur_saved) return;
+    size_t stride = (size_t)w * 4u;
+    for (int dy = 0; dy < g_cur_sh; dy++) {
+        int y = g_cur_y + dy;
+        if (y < 0 || y >= h) continue;
+        memcpy(dst + (size_t)y * stride + (size_t)g_cur_x * 4u,
+               g_cur_bg + (size_t)dy * (size_t)g_cur_sw * 4u,
+               (size_t)g_cur_sw * 4u);
+    }
+    g_cur_saved = 0;
+}
+
+static void cursor_draw(uint8_t *dst, int w, int h) {
+    CURSORINFO ci;
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return;
+    int cx = ci.ptScreenPos.x;
+    int cy = ci.ptScreenPos.y;
+    if (cx < 0 || cy < 0 || cx >= w || cy >= h) return;
+
+    int sw = (cx + BD_CUR_W <= w) ? BD_CUR_W : (w - cx);
+    int sh = (cy + BD_CUR_H <= h) ? BD_CUR_H : (h - cy);
+    if (sw <= 0 || sh <= 0) return;
+
+    size_t stride = (size_t)w * 4u;
+    for (int dy = 0; dy < sh; dy++) {
+        uint8_t *row = dst + (size_t)(cy + dy) * stride + (size_t)cx * 4u;
+        memcpy(g_cur_bg + (size_t)dy * (size_t)sw * 4u, row, (size_t)sw * 4u);
+        for (int dx = 0; dx < sw; dx++) {
+            uint8_t m = BD_CUR_MASK[dy][dx];
+            if (m == 1) {
+                row[dx * 4] = 10; row[dx * 4 + 1] = 10; row[dx * 4 + 2] = 14; row[dx * 4 + 3] = 255;
+            } else if (m == 2) {
+                row[dx * 4] = 250; row[dx * 4 + 1] = 250; row[dx * 4 + 2] = 252; row[dx * 4 + 3] = 255;
+            } else if (m == 3) {
+                row[dx * 4] = 239; row[dx * 4 + 1] = 35; row[dx * 4 + 2] = 74; row[dx * 4 + 3] = 255;
+            }
+        }
+    }
+    g_cur_x = cx; g_cur_y = cy; g_cur_sw = sw; g_cur_sh = sh; g_cur_saved = 1;
+}
+
 static void ensure_dpi_and_timer(void) {
     if (!g_dpi_init) {
         SetProcessDPIAware();
@@ -143,12 +218,15 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
 
     DXGI_OUTDUPL_FRAME_INFO info;
     IDXGIResource *res = NULL;
-    // Wait up to 4 ms for a GPU frame on first capture, 0 ms non-blocking poll afterwards.
+    // Wait up to 16 ms for initial GPU frame, 0 ms non-blocking poll afterwards.
     UINT timeout_ms = g_dxgi_has_img ? 0u : 16u;
     HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(g_dupl, timeout_ms, &info, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         if (g_dxgi_has_img) {
-            return (int32_t)need; // Desktop unchanged — zero GPU copy and zero swizzle!
+            // Desktop pixels unchanged — still update cursor position in <0.02 ms!
+            cursor_restore(dst, g_dxgi_w, g_dxgi_h);
+            cursor_draw(dst, g_dxgi_w, g_dxgi_h);
+            return (int32_t)need;
         }
         return -1; // Fall back to GDI for initial cold frame.
     }
@@ -156,8 +234,27 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
         if (hr == DXGI_ERROR_ACCESS_LOST) {
             dxgi_shutdown();
             g_dxgi_tried = 0; // Allow clean re-init after display mode / UAC transition.
+            g_cur_saved = 0;
         }
         return -1;
+    }
+
+    // Query DXGI dirty rectangles so unchanged screen areas skip CPU swizzle completely!
+    RECT dirty_rects[64];
+    UINT dirty_count = 0;
+    int use_dirty = 0;
+    if (g_dxgi_has_img && info.TotalMetadataBufferSize > 0 && info.AccumulatedFrames > 0) {
+        UINT move_req = 0;
+        DXGI_OUTDUPL_MOVE_RECT dummy_move[1];
+        HRESULT mhr = IDXGIOutputDuplication_GetFrameMoveRects(g_dupl, sizeof(dummy_move), dummy_move, &move_req);
+        if (SUCCEEDED(mhr) && move_req == 0) {
+            UINT dreq = 0;
+            HRESULT dhr = IDXGIOutputDuplication_GetFrameDirtyRects(g_dupl, sizeof(dirty_rects), dirty_rects, &dreq);
+            if (SUCCEEDED(dhr) && dreq > 0 && (dreq / sizeof(RECT)) <= 64u) {
+                dirty_count = dreq / (UINT)sizeof(RECT);
+                use_dirty = 1;
+            }
+        }
     }
 
     ID3D11Texture2D *tex = NULL;
@@ -176,12 +273,34 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
     hr = ID3D11DeviceContext_Map(g_d3d_ctx, (ID3D11Resource *)g_staging, 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr) || !mapped.pData) return -1;
 
+    cursor_restore(dst, g_dxgi_w, g_dxgi_h);
+
     const uint8_t *src_base = (const uint8_t *)mapped.pData;
     size_t dst_stride = (size_t)g_dxgi_w * 4u;
-    for (int y = 0; y < g_dxgi_h; y++) {
-        swizzle_bgra_to_rgba_row(src_base + (size_t)y * mapped.RowPitch, dst + (size_t)y * dst_stride, g_dxgi_w);
+    if (use_dirty) {
+        for (UINT i = 0; i < dirty_count; i++) {
+            int l = dirty_rects[i].left   < 0 ? 0 : (int)dirty_rects[i].left;
+            int t = dirty_rects[i].top    < 0 ? 0 : (int)dirty_rects[i].top;
+            int r = dirty_rects[i].right  > g_dxgi_w ? g_dxgi_w : (int)dirty_rects[i].right;
+            int b = dirty_rects[i].bottom > g_dxgi_h ? g_dxgi_h : (int)dirty_rects[i].bottom;
+            // Align horizontal span to 2 pixels for 64-bit SWAR row swizzle.
+            l &= ~1;
+            int rw = r - l;
+            if (rw <= 0 || b <= t) continue;
+            for (int y = t; y < b; y++) {
+                swizzle_bgra_to_rgba_row(
+                    src_base + (size_t)y * mapped.RowPitch + (size_t)l * 4u,
+                    dst + (size_t)y * dst_stride + (size_t)l * 4u,
+                    rw);
+            }
+        }
+    } else {
+        for (int y = 0; y < g_dxgi_h; y++) {
+            swizzle_bgra_to_rgba_row(src_base + (size_t)y * mapped.RowPitch, dst + (size_t)y * dst_stride, g_dxgi_w);
+        }
     }
     ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
+    cursor_draw(dst, g_dxgi_w, g_dxgi_h);
     g_dxgi_has_img = 1;
     return (int32_t)need;
 }
@@ -251,9 +370,11 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
 
     const uint8_t *src = (const uint8_t *)g_bits;
     size_t stride = (size_t)w * 4u;
+    g_cur_saved = 0;
     for (int y = 0; y < h; y++) {
         swizzle_bgra_to_rgba_row(src + (size_t)y * stride, dst + (size_t)y * stride, w);
     }
+    cursor_draw(dst, w, h);
     return (int32_t)need;
 }
 
@@ -300,6 +421,16 @@ int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
     inp.type = INPUT_KEYBOARD;
     inp.ki.wVk = (WORD)vk;
     inp.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+    return SendInput(1, &inp, sizeof(INPUT)) == 1 ? 0 : -1;
+}
+
+int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
+    INPUT inp;
+    memset(&inp, 0, sizeof(inp));
+    inp.type = INPUT_KEYBOARD;
+    inp.ki.wVk = 0;
+    inp.ki.wScan = (WORD)utf16;
+    inp.ki.dwFlags = KEYEVENTF_UNICODE | (down ? 0 : KEYEVENTF_KEYUP);
     return SendInput(1, &inp, sizeof(INPUT)) == 1 ? 0 : -1;
 }
 

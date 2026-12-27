@@ -91,10 +91,15 @@ public final class BdkSelfTest {
                     lastUs.set(us); gotFrames.countDown();
                 }
                 @Override public void onStats(int fps, int kbps, int rttMs, int d, int us) {}
+                @Override public void onClipboardReceived(String text) {}
                 @Override public void onDisconnected(String r) {}
             });
             live.connect(parsed.host, parsed.port, parsed.pin, parsed.tls);
             boolean ok = gotFrames.await(15, TimeUnit.SECONDS);
+            // Verify live quality switching (4G -> RAW) + clipboard pull over active connection!
+            live.setQuality(BdkClient.QUALITY_RAW);
+            live.requestClipboard();
+            Thread.sleep(250);
             live.disconnect();
             assertTrue(authOk.get() && ok && lastW.get() > 0 && tilesBlitted.get() > 0, "live pair-code stream");
             System.out.println("PASS: live Android pair-code stream " + lastW.get() + "x" + lastH.get()

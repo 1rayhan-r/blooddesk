@@ -14,11 +14,11 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/language-Blood_v0.0.24-e11d48?style=for-the-badge" alt="Blood v0.0.24" />
-  <img src="https://img.shields.io/badge/1080p_delta-4,651_FPS-ff1e42?style=for-the-badge" alt="4651 FPS 1080p Delta" />
+  <img src="https://img.shields.io/badge/1080p_delta-5,405_FPS-ff1e42?style=for-the-badge" alt="5405 FPS 1080p Delta" />
   <img src="https://img.shields.io/badge/post--quantum-ML--KEM--768-d9143a?style=for-the-badge" alt="NIST FIPS 203 ML-KEM-768" />
-  <img src="https://img.shields.io/badge/portable_cli-1.36_MB-10b981?style=for-the-badge" alt="1.36 MB Portable CLI" />
-  <img src="https://img.shields.io/badge/android_apk-36.5_KB-0ea5e9?style=for-the-badge" alt="36.5 KB Vertical Android APK" />
-  <img src="https://img.shields.io/badge/verify-26/26_Proved-f59e0b?style=for-the-badge" alt="26/26 Proved" />
+  <img src="https://img.shields.io/badge/portable_cli-1.37_MB-10b981?style=for-the-badge" alt="1.37 MB Portable CLI" />
+  <img src="https://img.shields.io/badge/android_apk-48.5_KB-0ea5e9?style=for-the-badge" alt="48.5 KB Vertical Android APK" />
+  <img src="https://img.shields.io/badge/verify-27/27_Proved-f59e0b?style=for-the-badge" alt="27/27 Proved" />
 </p>
 
 ---
@@ -223,7 +223,8 @@ blooddesk/
 - [x] `v0.1.0` — BDK1 wire protocol, 64×64 dirty-tile codec, ChaCha20-Poly1305 AEAD, formal `pkg/verify` model checking, Win32 capture/input/clipboard, unified `hbbs+hbbr` server, zero-install browser viewer.
 - [x] `v0.2.0` — Native zero-dependency Android APK (`28.5 KB`), Unslop + tactile UI polish, constant-time PIN auth & CSP headers, Nano Banana brand logo & Remotion promo video.
 - [x] `v0.3.0` — Pure 0-unsafe **NIST FIPS 203 ML-KEM-768 + X25519** post-quantum crypto, **DXGI Desktop Duplication GPU capture** (`~77–80 FPS` 5MP), **AVX2 `memcmp` `4,651 FPS` codec**, Linux runtime `dlopen` X11+XTest backend, **Terminal/Web QR + CRC-16 Pairing Codes**, vertical portrait **36.5 KB Android APK** with Saved Devices & RustDesk key combos.
-- [ ] `v0.4.0` — Direct UDP NAT hole-punching & QUIC transport multiplexing (`pkg/quic`), PipeWire/Wayland native capture, live audio & chunked drag-and-drop file transfers.
+- [x] `v0.4.0` — **4G/5G WAN over TLS 1.3 (`wss://`)** with zero port forwarding (`blooddesk-wan.ps1` + `--public`), **DXGI dirty-rect capture (`~102 FPS` at `3440×1440`) + live cursor**, **`5,405 FPS` delta**, live **`4G / HD / RAW`** switcher (`1720×720` Turbo 4G mode), **48.5 KB flagship Android APK** (async TX queue, Precision Trackpad + Direct Touch, focal pinch-zoom, Gboard Unicode IME, bidirectional clipboard, auto-reconnect, edge-to-edge notch insets & collapsible RustDesk dock).
+- [ ] `v0.5.0` — Direct UDP NAT hole-punching & QUIC transport multiplexing (`pkg/quic`), PipeWire/Wayland native capture, live audio & chunked drag-and-drop file transfers.
 
 ---
 

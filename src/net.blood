@@ -308,7 +308,12 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
 
     let req_buf = std.bytes.Bytes.with_capacity(8192)
     let fb: Vec<u8> = Vec.filled<u8>(sz.width.to_u64() * sz.height.to_u64() * 4, 0)
+    let half_w: u32 = if sz.width >= 640 { sz.width / 2 } else { sz.width }
+    let half_h: u32 = if sz.height >= 360 { sz.height / 2 } else { sz.height }
+    let fb_half: Vec<u8> = Vec.filled<u8>(half_w.to_u64() * half_h.to_u64() * 4, 0)
     let enc = blooddesk.codec.TileEncoder.new(sz.width, sz.height, .DeflateRaw)?
+    let enc_half = blooddesk.codec.TileEncoder.new(half_w, half_h, .DeflateRaw)?
+    enc_half.set_quant_mask(0xf8)
     let tile_payload = std.bytes.Bytes.with_capacity(512_000)
     let bdk_frame = std.bytes.Bytes.with_capacity(512_000)
     let ws_out = std.bytes.Bytes.with_capacity(512_000)
@@ -334,8 +339,13 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
                             client,
                             pin,
                             target_fps,
+                            has_wan,
+                            sz.width,
+                            sz.height,
                             mut fb,
+                            mut fb_half,
                             mut enc,
+                            mut enc_half,
                             mut tile_payload,
                             mut bdk_frame,
                             mut ws_out,
@@ -349,7 +359,7 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
             }
         } else if req_text.starts_with("GET /manifest.webmanifest") {
             let _ = send_bytes_quiet(client, std.bytes.of_str(manifest_page).view_of())
-        } else if req_text.starts_with("GET / ") || req_text.starts_with("GET /index.html") {
+        } else if req_text.starts_with("GET / ") || req_text.starts_with("GET /?") || req_text.starts_with("GET /index.html") {
             let _ = send_bytes_quiet(client, std.bytes.of_str(http_page).view_of())
         } else {
             let _ = send_bytes_quiet(client, std.bytes.of_str(not_found).view_of())
@@ -362,8 +372,13 @@ priv fn serve_ws_session(
     client: std.os.Fd,
     pin: str,
     target_fps: u32,
+    default_wan: bool,
+    full_w: u32,
+    full_h: u32,
     mut fb: Vec<u8>,
+    mut fb_half: Vec<u8>,
     mut enc: blooddesk.codec.TileEncoder,
+    mut enc_half: blooddesk.codec.TileEncoder,
     mut tile_payload: std.bytes.Bytes,
     mut bdk_frame: std.bytes.Bytes,
     mut ws_out: std.bytes.Bytes,
@@ -390,7 +405,11 @@ priv fn serve_ws_session(
     sess = sess.step(.HostChallenge) ?? sess
     let pin_bytes = std.bytes.of_str(pin)
 
+    // Quality preset: 0 = Lossless native, 1 = Balanced HD (5-bit quant), 2 = Turbo 4G (1/2 res + 5-bit quant)
+    let quality: u8 = if default_wan && full_w >= 1920 { 2 } else { 0 }
+    enc.set_quant_mask(if quality == 1 { 0xf8 } else { 0xff })
     enc.force_keyframe()
+    enc_half.force_keyframe()
     let qos = blooddesk.codec.QosController.new(target_fps, .DeflateRaw)
     let seq: u32 = 1
     let ws_buf: Vec<u8> = []
@@ -444,6 +463,7 @@ priv fn serve_ws_session(
                                             }
                                             seq += 1
                                             enc.force_keyframe()
+                                            enc_half.force_keyframe()
                                             let _logged: bool = try {
                                                 std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Viewer authenticated (full control)\n").view_of())?
                                                 true
@@ -497,7 +517,11 @@ priv fn serve_ws_session(
                                         if sess.can_inject_input() {
                                             let ev = try blooddesk.proto.decode_key_event(pl)
                                             if ev is .Ok(k) {
-                                                blooddesk.platform.DeskPlatform.key_event(k.vk, k.down)
+                                                if k.scan == 0xffff {
+                                                    blooddesk.platform.DeskPlatform.key_unicode(k.vk, k.down)
+                                                } else {
+                                                    blooddesk.platform.DeskPlatform.key_event(k.vk, k.down)
+                                                }
                                             }
                                         }
                                     }
@@ -505,6 +529,33 @@ priv fn serve_ws_session(
                                         if sess.can_inject_input() {
                                             let txt = std.text.from_utf8_slice(pl) ?? ""
                                             blooddesk.platform.DeskPlatform.clipboard_set(txt)
+                                        }
+                                    }
+                                    .ClipboardReq => {
+                                        if sess.can_inject_input() {
+                                            let host_clip = blooddesk.platform.DeskPlatform.clipboard_get()
+                                            let cb = std.bytes.of_str(host_clip)
+                                            if !send_ws_bdk_checked(client, .Clipboard, 0, seq, cb.view_of(), mut bdk_frame, mut ws_out) {
+                                                alive = false
+                                                break
+                                            }
+                                            seq += 1
+                                        }
+                                    }
+                                    .SetQuality => {
+                                        if sess.can_receive_frames() && pl.len >= 1 {
+                                            let q = if pl[0] > 2 { 2 } else { pl[0] }
+                                            quality = q
+                                            if q == 0 {
+                                                enc.set_quant_mask(0xff)
+                                                enc.force_keyframe()
+                                            } else if q == 1 {
+                                                enc.set_quant_mask(0xf8)
+                                                enc.force_keyframe()
+                                            } else {
+                                                enc_half.set_quant_mask(0xf8)
+                                                enc_half.force_keyframe()
+                                            }
                                         }
                                     }
                                     .FileOffer => {
@@ -525,13 +576,18 @@ priv fn serve_ws_session(
             }
         }
 
-        // 2. If authenticated, capture real desktop and push dirty 64x64 tiles with adaptive QoS.
+        // 2. If authenticated, capture real desktop and push dirty 64x64 tiles with live quality & adaptive QoS.
         if alive && sess.can_receive_frames() {
             let t0 = std.perf.now_ns()
             let cap_res = try blooddesk.platform.DeskPlatform.capture_rgba(mut fb)
             if cap_res is .Ok(_) {
                 tile_payload.clear()
-                let enc_res = try enc.encode_frame(fb.view_of(), false, mut tile_payload)
+                let enc_res = if quality == 2 && full_w >= 640 && full_h >= 360 {
+                    let _ = blooddesk.codec.downscale_2x_rgba(fb.view_of(), full_w, full_h, mut fb_half)
+                    try enc_half.encode_frame(fb_half.view_of(), false, mut tile_payload)
+                } else {
+                    try enc.encode_frame(fb.view_of(), false, mut tile_payload)
+                }
                 if enc_res is .Ok(stats) {
                     if stats.dirty_tiles > 0 {
                         let kind: blooddesk.proto.PacketKind = if stats.dirty_tiles == stats.total_tiles {
@@ -545,7 +601,10 @@ priv fn serve_ws_session(
                     }
                     let frame_us = (std.perf.now_ns() - t0) / 1000
                     let need_key = qos.on_frame_ack(frame_us, 0)
-                    if need_key { enc.force_keyframe() }
+                    if need_key {
+                        enc.force_keyframe()
+                        enc_half.force_keyframe()
+                    }
                 }
             }
         }

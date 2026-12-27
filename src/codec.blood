@@ -59,6 +59,7 @@ pub struct TileEncoder {
     pub cols: u32
     pub rows: u32
     pub mode: CodecMode
+    pub quant_mask: u8
     priv prev_frame: Vec<u8>
     priv has_prev: bool
     priv tile_buf: Vec<u8>
@@ -128,6 +129,7 @@ pub fn TileEncoder.new(width: u32, height: u32, mode: CodecMode) -> TileEncoder 
         cols
         rows
         mode
+        quant_mask: 0xff
         prev_frame: Vec.filled<u8>(frame_bytes, 0)
         has_prev: false
         tile_buf: Vec.with_capacity<u8>(TILE_SIZE * TILE_SIZE * 4)
@@ -145,6 +147,42 @@ pub fn TileEncoder.force_keyframe(mut enc: TileEncoder) {
 /// Switches compression mode on the fly (e.g. from adaptive QoS).
 pub fn TileEncoder.set_mode(mut enc: TileEncoder, mode: CodecMode) {
     enc.mode = mode
+}
+
+/// Sets per-channel RGB quantization bitmask (`0xFF` = lossless 8-bit, `0xF8` = perceptual 5-bit for 3-5x smaller 4G/5G tiles).
+pub fn TileEncoder.set_quant_mask(mut enc: TileEncoder, mask: u8) {
+    enc.quant_mask = mask
+}
+
+/// Fast 2x2 box-filter RGBA downscale (`src_w x src_h` -> `(src_w/2) x (src_h/2)`) for Turbo 4G/5G mode.
+pub fn downscale_2x_rgba(src: [u8], src_w: u32, src_h: u32, mut dst: Vec<u8>) -> (u32, u32) {
+    let dw = (src_w / 2).to_u64()
+    let dh = (src_h / 2).to_u64()
+    let need = dw * dh * 4
+    if dst.len() != need {
+        dst.clear()
+        dst.resize_u8(need, 0)
+    }
+    let sstride = src_w.to_u64() * 4
+    let dstride = dw * 4
+    for y in 0..dh {
+        let r0 = (y * 2) * sstride
+        let r1 = r0 + sstride
+        let dr = y * dstride
+        for x in 0..dw {
+            let sx = x * 8
+            let p00 = r0 + sx
+            let p01 = p00 + 4
+            let p10 = r1 + sx
+            let p11 = p10 + 4
+            let dp = dr + x * 4
+            dst[dp] = ((src[p00].to_u32() + src[p01].to_u32() + src[p10].to_u32() + src[p11].to_u32()) >> 2).to_u8()
+            dst[dp + 1] = ((src[p00 + 1].to_u32() + src[p01 + 1].to_u32() + src[p10 + 1].to_u32() + src[p11 + 1].to_u32()) >> 2).to_u8()
+            dst[dp + 2] = ((src[p00 + 2].to_u32() + src[p01 + 2].to_u32() + src[p10 + 2].to_u32() + src[p11 + 2].to_u32()) >> 2).to_u8()
+            dst[dp + 3] = 255
+        }
+    }
+    (dw.to_u32(), dh.to_u32())
 }
 
 /// Checks whether a tile matches `prev_frame` row-by-row via LLVM SIMD `memcmp` (`slice.eq`).
@@ -212,14 +250,28 @@ priv fn pack_tile_rgba(
     y0: u64,
     tw: u64,
     th: u64,
+    quant_mask: u8,
     mut dst: Vec<u8>,
 ) {
     dst.clear()
     let row_bytes = tw * 4
-    for dy in 0..th {
-        let base = (y0 + dy) * stride_bytes + x0 * 4
-        let slice = rgba[base..(base + row_bytes)]
-        dst.push_bytes(slice)
+    if quant_mask == 0xff {
+        for dy in 0..th {
+            let base = (y0 + dy) * stride_bytes + x0 * 4
+            let slice = rgba[base..(base + row_bytes)]
+            dst.push_bytes(slice)
+        }
+    } else {
+        for dy in 0..th {
+            let base = (y0 + dy) * stride_bytes + x0 * 4
+            for dx in 0..tw {
+                let p = base + dx * 4
+                dst.push(rgba[p] & quant_mask)
+                dst.push(rgba[p + 1] & quant_mask)
+                dst.push(rgba[p + 2] & quant_mask)
+                dst.push(255)
+            }
+        }
     }
 }
 
@@ -314,7 +366,7 @@ pub fn TileEncoder.encode_frame(
                 continue
             }
 
-            pack_tile_rgba(rgba, stride, x0, y0, tw, th, mut enc.tile_buf)
+            pack_tile_rgba(rgba, stride, x0, y0, tw, th, enc.quant_mask, mut enc.tile_buf)
             match enc.mode {
                 .Raw => {
                     out.push_byte(TileEncoding.Raw.to_u8())

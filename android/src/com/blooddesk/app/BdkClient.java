@@ -11,6 +11,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 import javax.net.ssl.SNIHostName;
@@ -19,9 +20,11 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
- * Ultra-lightweight native BDK1 + RFC 6455 WebSocket client for BloodDesk.
- * Zero external libraries: TCP_NODELAY socket + native C zlib (Inflater) + tile-granular dirty blitting
- * (updates only changed 64x64 rects — up to 1,200x less memory bandwidth on 3440x1440 deltas).
+ * Ultra-lightweight native BDK1 + RFC 6455 WebSocket (ws:// and TLS 1.3 wss://) client for BloodDesk.
+ * Zero external libraries:
+ * - Dedicated background TX queue thread (zero NetworkOnMainThreadException + mouse-move coalescing)
+ * - TCP_NODELAY socket + SNI TLS 1.3 + native C zlib Inflater + tile-granular dirty blitting
+ * - Full Unicode key injection, live 4G/HD/RAW quality switching, and bidirectional clipboard sync
  */
 public final class BdkClient {
     public static final int KIND_AUTH_PROOF = 4;
@@ -34,11 +37,28 @@ public final class BdkClient {
     public static final int KIND_MOUSE_WHEEL = 22;
     public static final int KIND_KEY_EVENT = 23;
     public static final int KIND_CLIPBOARD = 24;
+    public static final int KIND_CLIPBOARD_REQ = 25;
+    public static final int KIND_SET_QUALITY = 26;
     public static final int KIND_PING = 40;
     public static final int KIND_PONG = 41;
 
+    public static final int QUALITY_RAW = 0;
+    public static final int QUALITY_HD = 1;
+    public static final int QUALITY_4G = 2;
+
     public static final int MAX_WS_PAYLOAD = 16 * 1024 * 1024;
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    private static final class TxItem {
+        final int opcode;
+        final int kind;
+        final byte[] payload;
+        TxItem(int opcode, int kind, byte[] payload) {
+            this.opcode = opcode;
+            this.kind = kind;
+            this.payload = payload;
+        }
+    }
 
     public interface TileSink {
         void onResize(int width, int height);
@@ -50,24 +70,28 @@ public final class BdkClient {
         void onAuthOk();
         void onAuthReject(String reason);
         void onStats(int fps, int kbps, int rttMs, int lastDirty, int lastDecodeUs);
+        void onClipboardReceived(String text);
         void onDisconnected(String reason);
     }
 
     private final Listener listener;
-    private final Object sendLock = new Object();
     private final SecureRandom rng = new SecureRandom();
     private final Inflater inflater = new Inflater(true); // raw deflate (RFC 1951)
     private final byte[] tileRawBuf = new byte[64 * 64 * 4];
     private final int[] tileArgbBuf = new int[64 * 64];
+    private final LinkedBlockingQueue<TxItem> txQueue = new LinkedBlockingQueue<>(256);
 
     private volatile boolean running;
+    private volatile boolean userDisconnected;
     private Socket socket;
-    private OutputStream out;
+    private volatile OutputStream out;
     private Thread rxThread;
+    private Thread txThread;
     private int seq = 1;
     private int fbW;
     private int fbH;
     private volatile int lastRttMs;
+    private volatile TxItem pendingMove;
 
     public BdkClient(Listener listener) {
         this.listener = listener;
@@ -94,45 +118,64 @@ public final class BdkClient {
             submitPin(pin);
             return;
         }
+        userDisconnected = false;
         running = true;
+        txQueue.clear();
+        pendingMove = null;
         rxThread = new Thread(() -> runLoop(host, port, pin, tls), "blooddesk-rx");
         rxThread.setPriority(Thread.MAX_PRIORITY);
         rxThread.start();
     }
 
     public void submitPin(final String pin) {
-        sendBdkAsync(KIND_AUTH_PROOF, pin.trim().getBytes(StandardCharsets.UTF_8));
+        enqueueBdk(KIND_AUTH_PROOF, pin.trim().getBytes(StandardCharsets.UTF_8));
     }
 
     public void disconnect() {
+        userDisconnected = true;
+        closeTransport();
+    }
+
+    private void closeTransport() {
         running = false;
+        txQueue.clear();
+        pendingMove = null;
         Socket s = socket;
         socket = null;
         out = null;
+        if (txThread != null) {
+            txThread.interrupt();
+            txThread = null;
+        }
         if (s != null) {
             try { s.close(); } catch (IOException ignored) {}
         }
     }
 
     public void sendMouseMove(int x, int y, int w, int h) {
+        if (!running) return;
         byte[] b = new byte[8];
         putU16LE(b, 0, x);
         putU16LE(b, 2, y);
         putU16LE(b, 4, w);
         putU16LE(b, 6, h);
-        sendBdkAsync(KIND_MOUSE_MOVE, b);
+        // Coalesce mouse moves so high-rate 120Hz touch input never builds queue lag.
+        TxItem move = new TxItem(0x02, KIND_MOUSE_MOVE, b);
+        boolean wake = (pendingMove == null);
+        pendingMove = move;
+        if (wake) txQueue.offer(new TxItem(-1, 0, null));
     }
 
     /** button: 0 = left, 1 = right, 2 = middle (matches platform_win32.c). */
     public void sendMouseButton(int button, boolean down) {
-        sendBdkAsync(KIND_MOUSE_BUTTON, new byte[] { (byte) button, (byte) (down ? 1 : 0) });
+        enqueueBdk(KIND_MOUSE_BUTTON, new byte[] { (byte) button, (byte) (down ? 1 : 0) });
     }
 
     public void sendMouseWheel(int deltaY) {
         byte[] b = new byte[4];
         putU16LE(b, 0, 0);
         putU16LE(b, 2, deltaY & 0xFFFF);
-        sendBdkAsync(KIND_MOUSE_WHEEL, b);
+        enqueueBdk(KIND_MOUSE_WHEEL, b);
     }
 
     public void sendKeyEvent(int vk, boolean down) {
@@ -141,32 +184,95 @@ public final class BdkClient {
         putU16LE(b, 2, 0);
         b[4] = (byte) (down ? 1 : 0);
         b[5] = 0;
-        sendBdkAsync(KIND_KEY_EVENT, b);
+        enqueueBdk(KIND_KEY_EVENT, b);
+    }
+
+    /** Sends a UTF-16 character using Windows KEYEVENTF_UNICODE (`scan = 0xFFFF`). */
+    public void sendUnicodeChar(char ch) {
+        for (int pass = 0; pass < 2; pass++) {
+            byte[] b = new byte[6];
+            putU16LE(b, 0, ch);
+            putU16LE(b, 2, 0xFFFF);
+            b[4] = (byte) (pass == 0 ? 1 : 0);
+            b[5] = 0;
+            enqueueBdk(KIND_KEY_EVENT, b);
+        }
+    }
+
+    public void sendUnicodeText(String text) {
+        if (text == null || text.isEmpty()) return;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\n') {
+                sendKeyEvent(0x0D, true);
+                sendKeyEvent(0x0D, false);
+            } else {
+                sendUnicodeChar(c);
+            }
+        }
+    }
+
+    public void sendClipboard(String text) {
+        if (text == null) return;
+        enqueueBdk(KIND_CLIPBOARD, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public void requestClipboard() {
+        enqueueBdk(KIND_CLIPBOARD_REQ, new byte[0]);
+    }
+
+    /** Switches host stream preset live: 0 = RAW Lossless, 1 = HD Balanced, 2 = Turbo 4G. */
+    public void setQuality(int preset) {
+        int clamped = Math.max(0, Math.min(2, preset));
+        enqueueBdk(KIND_SET_QUALITY, new byte[] { (byte) clamped });
     }
 
     public void sendPing() {
         long now = System.nanoTime();
         byte[] b = new byte[8];
         for (int i = 0; i < 8; i++) b[i] = (byte) ((now >>> (i * 8)) & 0xFFL);
-        sendBdkAsync(KIND_PING, b);
+        enqueueBdk(KIND_PING, b);
     }
 
-    private void sendBdkAsync(final int kind, final byte[] payload) {
-        if (!running || out == null) return;
-        final byte[] bdk = encodeBdkPacket(kind, seq++, payload);
-        synchronized (sendLock) {
-            OutputStream o = out;
-            if (o == null) return;
+    private void enqueueBdk(int kind, byte[] payload) {
+        if (!running) return;
+        txQueue.offer(new TxItem(0x02, kind, payload));
+    }
+
+    private void startTxThread(final OutputStream os) {
+        txThread = new Thread(() -> {
             try {
-                writeMaskedWsFrame(o, 0x02, bdk, rng);
-                o.flush();
+                while (running) {
+                    TxItem item = txQueue.take();
+                    if (!running) break;
+                    // Flush latest coalesced mouse move before any button/key event so clicks land accurately!
+                    TxItem mv = pendingMove;
+                    if (mv != null) {
+                        pendingMove = null;
+                        byte[] mvPkt = encodeBdkPacket(KIND_MOUSE_MOVE, seq++, mv.payload);
+                        writeMaskedWsFrame(os, 0x02, mvPkt, rng);
+                    }
+                    if (item.opcode >= 0) {
+                        byte[] wire = (item.opcode == 0x02)
+                                ? encodeBdkPacket(item.kind, seq++, item.payload)
+                                : item.payload;
+                        writeMaskedWsFrame(os, item.opcode, wire, rng);
+                    }
+                    // Drain any immediately queued items before flushing TCP socket.
+                    if (txQueue.isEmpty() && pendingMove == null) {
+                        os.flush();
+                    }
+                }
+            } catch (InterruptedException ignored) {
             } catch (IOException e) {
-                if (running) {
-                    disconnect();
-                    listener.onDisconnected("Send failed: " + e.getMessage());
+                if (running && !userDisconnected) {
+                    closeTransport();
+                    if (listener != null) listener.onDisconnected("Send failed: " + e.getMessage());
                 }
             }
-        }
+        }, "blooddesk-tx");
+        txThread.setPriority(Thread.MAX_PRIORITY);
+        txThread.start();
     }
 
     private void runLoop(String host, int port, String pin, boolean tls) {
@@ -175,6 +281,7 @@ public final class BdkClient {
             Socket raw = new Socket();
             raw.setTcpNoDelay(true);
             raw.setReceiveBufferSize(512 * 1024);
+            raw.setSendBufferSize(128 * 1024);
             raw.connect(new InetSocketAddress(host, port), tls ? 8000 : 5000);
             Socket s = raw;
             if (tls) {
@@ -190,16 +297,14 @@ public final class BdkClient {
                 s = ssl;
             }
             socket = s;
-            out = s.getOutputStream();
+            OutputStream os = s.getOutputStream();
+            out = os;
             DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
 
-            performWsHandshake(host, port, tls, in, out);
+            performWsHandshake(host, port, tls, in, os);
+            startTxThread(os);
 
-            byte[] pinBytes = pin.trim().getBytes(StandardCharsets.UTF_8);
-            synchronized (sendLock) {
-                writeMaskedWsFrame(out, 0x02, encodeBdkPacket(KIND_AUTH_PROOF, seq++, pinBytes), rng);
-                out.flush();
-            }
+            submitPin(pin);
 
             int frames = 0;
             long bytesRx = 0;
@@ -234,10 +339,7 @@ public final class BdkClient {
                     reason = "Host closed connection";
                     break;
                 } else if (opcode == 0x09) {
-                    synchronized (sendLock) {
-                        writeMaskedWsFrame(out, 0x0A, data, rng);
-                        out.flush();
-                    }
+                    txQueue.offer(new TxItem(0x0A, 0, data));
                     continue;
                 } else if (opcode != 0x02 || data.length < 16) {
                     continue;
@@ -250,14 +352,19 @@ public final class BdkClient {
                 if (16 + plen > data.length) continue;
 
                 if (kind == KIND_AUTH_OK) {
-                    listener.onAuthOk();
+                    if (listener != null) listener.onAuthOk();
                     lastPing = System.nanoTime();
                     sendPing();
                 } else if (kind == KIND_AUTH_REJECT) {
                     String msg = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
-                    listener.onAuthReject("locked".equals(msg)
-                            ? "Session locked after 3 invalid attempts"
-                            : "Invalid session PIN");
+                    if (listener != null) {
+                        listener.onAuthReject("locked".equals(msg)
+                                ? "Session locked after 3 invalid attempts"
+                                : "Invalid session PIN");
+                    }
+                } else if (kind == KIND_CLIPBOARD) {
+                    String clip = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
+                    if (listener != null) listener.onClipboardReceived(clip);
                 } else if (kind == KIND_PONG && plen >= 8) {
                     long sentNs = 0;
                     for (int i = 0; i < 8; i++) sentNs |= ((long) (data[16 + i] & 0xFF)) << (i * 8);
@@ -271,7 +378,7 @@ public final class BdkClient {
                         frames++;
                         lastDirty = dirty;
                         lastDecodeUs = decodeUs;
-                        listener.onFrameComplete(fbW, fbH, dirty, decodeUs, data.length);
+                        if (listener != null) listener.onFrameComplete(fbW, fbH, dirty, decodeUs, data.length);
                     }
                 }
 
@@ -282,20 +389,20 @@ public final class BdkClient {
                 }
                 if (now - statStart >= 1_000_000_000L) {
                     int kbps = (int) Math.round(bytesRx / 1024.0);
-                    listener.onStats(frames, kbps, lastRttMs, lastDirty, lastDecodeUs);
+                    if (listener != null) listener.onStats(frames, kbps, lastRttMs, lastDirty, lastDecodeUs);
                     frames = 0;
                     bytesRx = 0;
                     statStart = now;
                 }
             }
         } catch (Exception e) {
-            if (running) {
+            if (running && !userDisconnected) {
                 reason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             }
         } finally {
-            boolean wasRunning = running;
-            disconnect();
-            if (wasRunning) listener.onDisconnected(reason);
+            boolean notify = running && !userDisconnected;
+            closeTransport();
+            if (notify && listener != null) listener.onDisconnected(reason);
         }
     }
 
@@ -308,7 +415,7 @@ public final class BdkClient {
         String req = "GET /ws HTTP/1.1\r\n"
                 + "Host: " + hostHdr + "\r\n"
                 + "Origin: " + origin + "\r\n"
-                + "User-Agent: BloodDesk-Android/0.3\r\n"
+                + "User-Agent: BloodDesk-Android/0.4\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + key + "\r\n"
