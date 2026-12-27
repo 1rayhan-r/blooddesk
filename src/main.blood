@@ -75,7 +75,7 @@ priv fn run_cli() needs {
 } {
     let args = std.os.args()
     if args.len() == 0 {
-        let rc = blooddesk.platform.DeskPlatform.gui_run(false)
+        let rc = blooddesk.platform.DeskPlatform.gui_run(true)
         if rc < 0 { print_usage()? }
         return
     }
@@ -84,8 +84,7 @@ priv fn run_cli() needs {
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         print_usage()?
     } else if cmd == "ui" {
-        let auto_wan = has_flag(args, "--wan")
-        let rc = blooddesk.platform.DeskPlatform.gui_run(auto_wan)
+        let rc = blooddesk.platform.DeskPlatform.gui_run(true)
         if rc < 0 { print_usage()? }
     } else if cmd == "bench" {
         blooddesk.bench.run_all()?

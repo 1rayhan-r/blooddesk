@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/release-v0.9.0-d9143a?style=for-the-badge" alt="Release v0.9.0" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/tag/v0.9.1"><img src="https://img.shields.io/badge/release-v0.9.1-d9143a?style=for-the-badge" alt="Release v0.9.1" /></a>
   <img src="https://img.shields.io/badge/Windows_GUI_+_CLI-1.54_MiB-111319?style=for-the-badge" alt="1.54 MiB Windows App" />
   <img src="https://img.shields.io/badge/Android_APK-145_KB-10b981?style=for-the-badge" alt="145 KB Android APK" />
   <img src="https://img.shields.io/badge/video-1--Pass_DXGI_GPU_H.264-ef234a?style=for-the-badge" alt="1-Pass DXGI GPU H.264" />
@@ -37,33 +37,33 @@
 
 ## Downloads & Quick Start
 
-Grab pre-built portable binaries from [**Release `v0.9.0`**](https://github.com/Dafenxz0/blooddesk/releases/tag/v0.9.0) — zero installer, zero Electron/Flutter runtime, zero accounts:
+Grab pre-built portable binaries from [**Release `v0.9.1`**](https://github.com/Dafenxz0/blooddesk/releases/tag/v0.9.1) — zero installer, zero Electron/Flutter runtime, zero accounts:
 
 | Artifact | Platform | Size | Notes |
 | :--- | :--- | :---: | :--- |
-| [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v0.9.0/blooddesk-windows-x86_64.exe) | Windows 10/11 x64 | **`1.54 MiB`** | Double-click for Native GUI, or run CLI (`host`, `server`, `bench`) |
-| [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v0.9.0/blooddesk-android.apk) | Android 7.0+ (API 24+) | **`145.3 KB`** | Signed v2/v3 APK with built-in Camera2 QR scanner & GPU H.264 |
-| [`blooddesk-promo.mp4`](https://github.com/Dafenxz0/blooddesk/releases/download/v0.9.0/blooddesk-promo.mp4) | 1080p60 Launch Film | **`11.1 MB`** | 24-second promotional film rendered with HyperFrames |
+| [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v0.9.1/blooddesk-windows-x86_64.exe) | Windows 10/11 x64 | **`1.54 MiB`** | Double-click for Native GUI (4G/Internet ON by default), or run CLI |
+| [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v0.9.1/blooddesk-android.apk) | Android 7.0+ (API 24+) | **`145.3 KB`** | Signed v2/v3 APK with built-in Camera2 QR scanner & GPU H.264 |
+| [`blooddesk-promo.mp4`](https://github.com/Dafenxz0/blooddesk/releases/download/v0.9.1/blooddesk-promo.mp4) | 1080p60 Launch Film | **`11.1 MB`** | 24-second promotional film rendered with HyperFrames |
 | Linux CLI (`blood build -o blooddesk`) | Linux x64/arm64 | **`~1.4 MiB`** | Runtime `dlopen` X11 + XTest backend (no X11 dev headers required) |
 
 ### 30-Second Start
 
-1. **On Windows:** Double-click `blooddesk-windows-x86_64.exe`. Your 9-digit **ID**, **PIN**, live **QR code**, and clean alphanumeric **Access Code** (`R2M0 339A VD23`) appear immediately. Toggle **Acceso 4G / Internet** (or run `blooddesk-wan.ps1`) to reach your PC over 4G/5G without port forwarding.
+1. **On Windows:** Double-click `blooddesk-windows-x86_64.exe`. Your crisp **QR code** appears in `<1s` and automatically connects over **Internet 4G/5G (TLS 1.3)** by default with zero port forwarding or switches.
 2. **On Android:** Install `blooddesk-android.apk`, tap **Escanear QR** (built-in native camera scanner — no external app needed) or paste the alphanumeric code. Connected hosts are saved for 1-tap reconnection.
-3. **In Any Browser:** Open `http://<lan-ip>:21118` or your `https://*.trycloudflare.com` link and enter the 6-digit PIN — zero installation.
+3. **In Any Browser:** Click **Abrir visor web** (or share **Copiar enlace**) and enter the 6-digit PIN — zero installation.
 
 ---
 
 ## Native Windows Desktop App
 
-Double-clicking `blooddesk.exe` launches a pure Win32 C11 HiDPI darkroom application (`17.7 MB` working set RAM, `<40 ms` startup, custom titlebar icon, ClearType typography, Windows 11 dark frame) modeled on RustDesk's proven workflow with Blood's obsidian-and-crimson craft:
+Double-clicking `blooddesk.exe` launches a pure Win32 C11 HiDPI darkroom application (`17.4 MB` working set RAM, `<40 ms` startup, custom titlebar icon, ClearType typography, Windows 11 dark frame) with zero clutter:
 
 <p align="center">
-  <img src="assets/windows-gui-preview.png" alt="BloodDesk Native Windows Desktop GUI" width="92%" />
+  <img src="assets/windows-gui-preview.png" alt="BloodDesk Native Windows Desktop GUI" width="90%" />
 </p>
 
-- **Left Sidebar (`Tu escritorio`):** 9-digit Device ID + Copy, 6-digit PIN (Show/Hide/Regenerate), live scannable ISO/IEC 18004 vector QR, clean pure-alphanumeric Access Code, and 1-click **Acceso 4G / Internet** TLS 1.3 tunnel toggle.
-- **Right Workspace (`Controlar escritorio remoto`):** Paste any alphanumeric BloodDesk code, URL, or LAN IP to launch a remote session; manage **Recientes**, inspect hardware **Estado** (display, NVENC, TLS/ML-KEM-768), and adjust **Ajustes** (`60 FPS` / `30 FPS`).
+- **Left Panel:** BloodDesk mark + live `En línea` dot, large crisp scannable QR centerpiece (auto-upgraded to Internet 4G/5G after UDP `1.1.1.1` DNS verification), 1-click **Copiar código de acceso**, and compact `ID` + `PIN` (`Nuevo`).
+- **Right Panel:** Single-bar **Conectar a otro PC** input + crimson **Conectar** button, clean **Recientes** list, and quiet bottom-right **Abrir visor web** / **Copiar enlace** actions.
 - **Full CLI Preserved:** Running `blooddesk host`, `blooddesk server`, `blooddesk connect`, `blooddesk bench`, or `blooddesk info` from a terminal stays 100% headless and scriptable.
 
 ---
@@ -203,7 +203,8 @@ blooddesk/
 
 ## Release History
 
-- **`v0.9.0`** — Native Windows Desktop GUI (`1.54 MiB`, `17.7 MB` RAM, RustDesk layout + live QR + 4G toggle), built-in Android `Camera2` QR scanner (`145.3 KB` APK), clean pure-alphanumeric LAN & WAN pairing codes, 1-pass DXGI BGRA→NV12 GPU H.264 + Android stale-frame drop, adapted single-row mobile keyboard bar, unslopped Android Home/sheets, and RustDesk-style collapsible Web Viewer.
+- **`v0.9.1`** — Simplified, zero-slop Native Windows Desktop GUI (`860×560`, `1.54 MiB`, `17.4 MB` RAM), Internet 4G/5G always ON by default (no toggle, auto-downloads `cloudflared` if missing, raw UDP `1.1.1.1` DNS verification so scanned QR connects on the first try), automatic free-port selection, and compact space-free QR URIs.
+- **`v0.9.0`** — Native Windows Desktop GUI, built-in Android `Camera2` QR scanner (`145.3 KB` APK), clean pure-alphanumeric LAN & WAN pairing codes, 1-pass DXGI BGRA→NV12 GPU H.264 + Android stale-frame drop, adapted single-row mobile keyboard bar, unslopped Android Home/sheets, and RustDesk-style collapsible Web Viewer.
 - **`v0.8.0`** — Hardware Media Foundation GPU H.264 NVENC/AMF/QSV encoder (`1.51 ms`) + Android zero-copy `MediaCodec` `TextureView` (`52 FPS` over 4G TLS 1.3), full-width 9:16 bottom sheets, giant cursor removed, and 1080p60 HyperFrames launch film.
 - **`v0.4.0`** — Zero-config 4G/5G WAN over TLS 1.3 (`wss://`), DXGI dirty-rect capture, live `4G / HD / RAW` quality switcher, and trackpad/touch mobile controls.
 - **`v0.3.0`** — Pure 0-unsafe NIST FIPS 203 **ML-KEM-768 + X25519** PQC, AVX2 `5,464 FPS` dirty-tile codec, Linux `dlopen` X11 backend, and ISO/IEC 18004 QR pairing.

@@ -265,10 +265,12 @@ pub fn run_host(
     } else {
         lan_pair_code
     }
+    let qr_target = if has_wan { blooddesk.qr.compact_wan_target(clean_pub) } else { "" }
+    let lan_compact = strip_spaces(lan_pair_code)
     let qr_uri = if has_wan {
-        "blooddesk://w/$clean_pub/$pin?id=$compact_id"
+        "blooddesk://w/$qr_target/$pin"
     } else {
-        "blooddesk://p/$lan_pair_code?id=$compact_id"
+        "blooddesk://p/$lan_compact?id=$compact_id"
     }
     let qr_opt = blooddesk.qr.encode_qr(qr_uri)
     let qr_term = match qr_opt {

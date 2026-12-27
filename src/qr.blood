@@ -210,20 +210,26 @@ pub fn clean_public_host(raw: str) -> str {
     out.to_str() ?? ""
 }
 
+/// Strips `.trycloudflare.com` when present so QR URIs stay compact (Version 3/4, fast camera scan).
+pub fn compact_wan_target(public_host: str) -> str {
+    let h = clean_public_host(public_host)
+    let suffix = ".trycloudflare.com"
+    if h.ends_with(suffix) && h.len() > suffix.len() {
+        let cut = h.len() - suffix.len()
+        let sub = std.bytes.Bytes.with_capacity(cut)
+        for i in 0..cut { sub.push_byte(h.byte(i)) }
+        return sub.to_str() ?? h
+    }
+    h
+}
+
 /// Formats a pure uppercase alphanumeric WAN 4G/5G pairing code (`W...`, grouped by 4, zero `@`/`#`/`-`!).
 /// Packs `.trycloudflare.com` slugs cleanly using 5-bit encoding (`a..z` + `-`) + 20-bit PIN + 10-bit CRC.
 pub fn format_wan_pair_code(public_host: str, pin: str) -> str {
     let h = clean_public_host(public_host)
     let suffix = ".trycloudflare.com"
     let is_cf = h.ends_with(suffix) && h.len() > suffix.len()
-    let target = if is_cf {
-        let cut = h.len() - suffix.len()
-        let sub = std.bytes.Bytes.with_capacity(cut)
-        for i in 0..cut { sub.push_byte(h.byte(i)) }
-        sub.to_str() ?? h
-    } else {
-        h
-    }
+    let target = compact_wan_target(public_host)
     let pin_val = parse_pin_digits(pin) & 0x000f_ffff
 
     // Check if Cloudflare slug fits compact 5-bit alphabet ([a-z-] only, len <= 63).
