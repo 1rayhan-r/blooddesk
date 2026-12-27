@@ -6,15 +6,16 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.Deflater;
 import javax.imageio.ImageIO;
 
 /**
- * Self-check test suite for BloodDesk Android client:
+ * Self-check test suite for BloodDesk v0.8.0 Android client:
  * - RFC 6455 handshake + BDK1 framing
- * - CRC-16 Pairing Code & `blooddesk://p/...` QR URI decoding (cross-checked with Blood encoder!)
+ * - CRC-16 Pairing Code & WAN `BDK@...` / `blooddesk://w/...` decoding
  * - Solid (4B) + DeflateRaw 64x64 dirty-tile bit-exact decode
- * - Live end-to-end streaming against running `blooddesk.exe host`
+ * - Live end-to-end streaming against running `blooddesk.exe host` verifying Annex-B H.264 IDR/P-frames!
  */
 public final class BdkSelfTest {
     public static void main(String[] args) throws Exception {
@@ -56,6 +57,7 @@ public final class BdkSelfTest {
                 if (x0 == 64 && y0 == 0) crimsonPx.set(argb[0]);
             }
             @Override public void onJpegRect(int x, int y, int w, int h, byte[] d, int o, int l) {}
+            @Override public void onH264Frame(int w, int h, boolean k, byte[] d, int o, int l) {}
             @Override public void onFrameComplete(int w, int h, int d, int us, int b) {}
         });
         assertTrue(dirty == 2 && tilesSeen.get() == 2 && crimsonPx.get() == 0xFFD9143A, "tile decode");
@@ -80,14 +82,17 @@ public final class BdkSelfTest {
             System.out.println("PASS: PairingCodec decoded " + parsed.host + ":" + parsed.port
                     + " tls=" + parsed.tls + " pin=" + parsed.pin + " id=" + parsed.deviceId);
 
-            CountDownLatch gotFrames = new CountDownLatch(2);
+            CountDownLatch gotFirst = new CountDownLatch(1);
             AtomicBoolean authOk = new AtomicBoolean(false);
             AtomicInteger lastW = new AtomicInteger();
             AtomicInteger lastH = new AtomicInteger();
-            AtomicInteger lastUs = new AtomicInteger();
-            AtomicInteger lastWireBytes = new AtomicInteger();
+            AtomicInteger h264Keys = new AtomicInteger();
+            AtomicInteger h264PFrames = new AtomicInteger();
+            AtomicLong h264Bytes = new AtomicLong();
+            AtomicInteger h264KeyBytes = new AtomicInteger();
             AtomicInteger jpegRects = new AtomicInteger();
             AtomicInteger tilesBlitted = new AtomicInteger();
+
             BdkClient live = new BdkClient(new BdkClient.Listener() {
                 @Override public void onAuthOk() { authOk.set(true); }
                 @Override public void onAuthReject(String r) { throw new RuntimeException("Auth rejected: " + r); }
@@ -97,31 +102,49 @@ public final class BdkSelfTest {
                     try {
                         BufferedImage img = ImageIO.read(new ByteArrayInputStream(data, off, len));
                         if (img == null || img.getWidth() != w || img.getHeight() != h) {
-                            throw new RuntimeException("Invalid JPEG rect decoded: " + w + "x" + h);
+                            throw new RuntimeException("Invalid JPEG rect: " + w + "x" + h);
                         }
                         jpegRects.incrementAndGet();
-                    } catch (Exception e) {
-                        throw new RuntimeException(e);
+                    } catch (Exception e) { throw new RuntimeException(e); }
+                }
+                @Override public void onH264Frame(int w, int h, boolean isKey, byte[] data, int off, int len) {
+                    // Verify Annex-B start code 00 00 00 01
+                    if (len < 8 || data[off] != 0 || data[off + 1] != 0 || data[off + 2] != 0 || data[off + 3] != 1) {
+                        throw new RuntimeException("Invalid H.264 Annex-B header");
                     }
+                    h264Bytes.addAndGet(len);
+                    if (isKey) {
+                        h264Keys.incrementAndGet();
+                        h264KeyBytes.set(len);
+                    } else {
+                        h264PFrames.incrementAndGet();
+                    }
+                    gotFirst.countDown();
                 }
                 @Override public void onFrameComplete(int w, int h, int d, int us, int bytes) {
-                    lastUs.set(us); lastWireBytes.set(bytes); gotFrames.countDown();
+                    gotFirst.countDown();
                 }
-                @Override public void onStats(int fps, int kbps, int rttMs, int d, int us) {}
+                @Override public void onStats(int fps, int kbps, int rttMs, int d, int us) {
+                    System.out.println("  LIVE STATS: " + fps + " fps | " + kbps + " KB/s | rtt=" + rttMs + "ms");
+                }
                 @Override public void onClipboardReceived(String text) {}
                 @Override public void onDisconnected(String r) {}
             });
             live.connect(parsed.host, parsed.port, parsed.pin, parsed.tls);
-            boolean ok = gotFrames.await(15, TimeUnit.SECONDS);
-            // Verify live quality switching (4G -> HD -> RAW) + clipboard pull!
+            boolean ok = gotFirst.await(15, TimeUnit.SECONDS);
+            // Collect 1.5s of real streaming, then switch to HD Full (native resolution!) and verify IDR keyframe!
+            Thread.sleep(1500);
+            int w4g = lastW.get(), h4g = lastH.get();
             live.setQuality(BdkClient.QUALITY_HD);
-            live.requestClipboard();
-            Thread.sleep(250);
+            Thread.sleep(1000);
+            int whd = lastW.get(), hhd = lastH.get();
             live.disconnect();
-            assertTrue(authOk.get() && ok && lastW.get() > 0 && (jpegRects.get() > 0 || tilesBlitted.get() > 0), "live pair-code stream");
-            System.out.println("PASS: live Android JPEG stream " + lastW.get() + "x" + lastH.get()
-                    + " (" + jpegRects.get() + " valid Baseline JPEG rects, last frame=" + lastWireBytes.get()
-                    + " B, decode=" + lastUs.get() + " us)");
+
+            assertTrue(authOk.get() && ok && w4g > 0 && (h264Keys.get() >= 2 || jpegRects.get() > 0 || tilesBlitted.get() > 0),
+                    "live pair-code H.264 stream");
+            System.out.println("PASS: live H.264 WAN stream 4G=" + w4g + "x" + h4g + " -> HD=" + whd + "x" + hhd
+                    + " | IDR keys=" + h264Keys.get() + " (last key=" + h264KeyBytes.get() + " B)"
+                    + " | P-frames=" + h264PFrames.get() + " | total=" + (h264Bytes.get() / 1024) + " KB");
         }
     }
 

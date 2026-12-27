@@ -33,6 +33,9 @@ static ID3D11Texture2D        *g_staging      = NULL;
 static int                     g_dxgi_w       = 0;
 static int                     g_dxgi_h       = 0;
 
+// Shared capture generation counter read by h264_win32.c to skip RGBA->NV12 when desktop + cursor are idle.
+uint64_t g_bd_win_frame_gen = 0;
+
 // ---- Software cursor composite (saved background prevents trails on partial DXGI dirty updates) ----
 #define BD_CUR_W 12
 #define BD_CUR_H 18
@@ -43,7 +46,7 @@ static int     g_cur_sw    = 0;
 static int     g_cur_sh    = 0;
 static uint8_t g_cur_bg[BD_CUR_W * BD_CUR_H * 4];
 
-// 12x18 crisp pointer sprite: 0=transparent, 1=black outline, 2=white fill, 3=crimson accent
+// 12x18 crisp standard white/black pointer sprite: 0=transparent, 1=black outline, 2=white fill
 static const uint8_t BD_CUR_MASK[BD_CUR_H][BD_CUR_W] = {
     {1,0,0,0,0,0,0,0,0,0,0,0},
     {1,1,0,0,0,0,0,0,0,0,0,0},
@@ -61,7 +64,7 @@ static const uint8_t BD_CUR_MASK[BD_CUR_H][BD_CUR_W] = {
     {1,2,1,0,1,2,2,1,0,0,0,0},
     {1,1,0,0,1,2,2,1,0,0,0,0},
     {1,0,0,0,0,1,2,2,1,0,0,0},
-    {0,0,0,0,0,1,3,3,1,0,0,0},
+    {0,0,0,0,0,1,2,2,1,0,0,0},
     {0,0,0,0,0,0,1,1,0,0,0,0},
 };
 
@@ -97,11 +100,9 @@ static void cursor_draw(uint8_t *dst, int w, int h) {
         for (int dx = 0; dx < sw; dx++) {
             uint8_t m = BD_CUR_MASK[dy][dx];
             if (m == 1) {
-                row[dx * 4] = 10; row[dx * 4 + 1] = 10; row[dx * 4 + 2] = 14; row[dx * 4 + 3] = 255;
+                row[dx * 4] = 12; row[dx * 4 + 1] = 12; row[dx * 4 + 2] = 14; row[dx * 4 + 3] = 255;
             } else if (m == 2) {
-                row[dx * 4] = 250; row[dx * 4 + 1] = 250; row[dx * 4 + 2] = 252; row[dx * 4 + 3] = 255;
-            } else if (m == 3) {
-                row[dx * 4] = 239; row[dx * 4 + 1] = 35; row[dx * 4 + 2] = 74; row[dx * 4 + 3] = 255;
+                row[dx * 4] = 252; row[dx * 4 + 1] = 252; row[dx * 4 + 2] = 254; row[dx * 4 + 3] = 255;
             }
         }
     }
@@ -223,9 +224,17 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
     HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(g_dupl, timeout_ms, &info, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         if (g_dxgi_has_img) {
-            // Desktop pixels unchanged — still update cursor position in <0.02 ms!
-            cursor_restore(dst, g_dxgi_w, g_dxgi_h);
-            cursor_draw(dst, g_dxgi_w, g_dxgi_h);
+            // Desktop pixels unchanged — only redraw cursor & bump generation if cursor actually moved!
+            CURSORINFO ci;
+            ci.cbSize = sizeof(ci);
+            int showing = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING);
+            int moved = (!showing && g_cur_saved) ||
+                (showing && (!g_cur_saved || ci.ptScreenPos.x != g_cur_x || ci.ptScreenPos.y != g_cur_y));
+            if (moved) {
+                cursor_restore(dst, g_dxgi_w, g_dxgi_h);
+                cursor_draw(dst, g_dxgi_w, g_dxgi_h);
+                g_bd_win_frame_gen++;
+            }
             return (int32_t)need;
         }
         return -1; // Fall back to GDI for initial cold frame.
@@ -302,6 +311,7 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
     ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
     cursor_draw(dst, g_dxgi_w, g_dxgi_h);
     g_dxgi_has_img = 1;
+    g_bd_win_frame_gen++;
     return (int32_t)need;
 }
 
@@ -375,6 +385,7 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
         swizzle_bgra_to_rgba_row(src + (size_t)y * stride, dst + (size_t)y * stride, w);
     }
     cursor_draw(dst, w, h);
+    g_bd_win_frame_gen++;
     return (int32_t)need;
 }
 

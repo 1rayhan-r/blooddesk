@@ -4,15 +4,14 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 /**
- * Persistent preferences mirroring RustDesk's mobile display, input, and accessibility options.
+ * Persistent preferences for BloodDesk mobile display, input, and accessibility.
  */
 public final class UiPrefs {
-    private static final String PREF = "blooddesk_ui_prefs_v2";
+    private static final String PREF = "blooddesk_ui_prefs_v3";
 
-    public boolean touchMode = false;          // false = Mouse/Trackpad mode (RustDesk default), true = Touch mode
-    public boolean showFloatingMouse = false;  // RustDesk Floating Virtual Mouse overlay
-    public boolean lockCanvas = false;         // RustDesk "Lock canvas" toggle
-    public int cursorSize = 1;                 // 0 = Normal, 1 = Large, 2 = XL high-visibility
+    public boolean touchMode = false;          // false = Mouse/Trackpad mode, true = Touch mode
+    public boolean showFloatingMouse = false;  // Optional translucent floating virtual mouse
+    public boolean lockCanvas = false;         // Lock zoom/pan canvas
     public int pointerSpeed = 1;               // 0 = Precise, 1 = Normal, 2 = Fast
     public boolean autoFollowCursor = true;
     public boolean scrollRail = true;
@@ -26,7 +25,6 @@ public final class UiPrefs {
         touchMode = sp.getBoolean("touch_mode", false);
         showFloatingMouse = sp.getBoolean("floating_mouse", false);
         lockCanvas = sp.getBoolean("lock_canvas", false);
-        cursorSize = sp.getInt("cursor_size", 1);
         pointerSpeed = sp.getInt("pointer_speed", 1);
         autoFollowCursor = sp.getBoolean("auto_follow", true);
         scrollRail = sp.getBoolean("scroll_rail", true);
@@ -39,7 +37,6 @@ public final class UiPrefs {
                 .putBoolean("touch_mode", touchMode)
                 .putBoolean("floating_mouse", showFloatingMouse)
                 .putBoolean("lock_canvas", lockCanvas)
-                .putInt("cursor_size", cursorSize)
                 .putInt("pointer_speed", pointerSpeed)
                 .putBoolean("auto_follow", autoFollowCursor)
                 .putBoolean("scroll_rail", scrollRail)
@@ -52,11 +49,5 @@ public final class UiPrefs {
         if (pointerSpeed == 0) return 0.72f;
         if (pointerSpeed == 2) return 1.45f;
         return 1.0f;
-    }
-
-    public float cursorScaleFactor() {
-        if (cursorSize == 0) return 1.0f;
-        if (cursorSize == 2) return 1.85f;
-        return 1.35f;
     }
 }

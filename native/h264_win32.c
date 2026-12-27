@@ -1,0 +1,603 @@
+// BloodDesk zero-dependency Windows Media Foundation Hardware H.264 encoder (NVENC / AMF / QSV / SW fallback).
+// Uses built-in Windows mfplat.dll MFTs with CODECAPI_AVLowLatencyMode, 0 B-frames, LowDelayVBR,
+// BT.601 studio-swing 2x2 box-filtered RGBA->NV12 conversion, and cached Annex-B SPS/PPS emission.
+
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#include <windows.h>
+#include <strmif.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <codecapi.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Shared dirty-frame generation counter from platform_win32.c (0 in synthetic/unit-test callers).
+extern uint64_t g_bd_win_frame_gen;
+
+static int                     g_mf_started    = 0;
+static IMFTransform           *g_mft           = NULL;
+static ICodecAPI              *g_capi          = NULL;
+static IMFMediaEventGenerator *g_evg           = NULL;
+static UINT32                  g_is_async      = 0;
+static int                     g_provides_samp = 0;
+static DWORD                   g_out_buf_min   = 524288;
+static uint32_t                g_enc_w         = 0;
+static uint32_t                g_enc_h         = 0;
+static uint32_t                g_enc_fps       = 60;
+static uint32_t                g_enc_bitrate   = 3500000;
+static uint64_t                g_frame_idx     = 0;
+
+static uint8_t                *g_nv12_cur      = NULL;
+static uint8_t                *g_nv12_prev     = NULL;
+static size_t                  g_nv12_cap      = 0;
+static int                     g_has_prev      = 0;
+static uint64_t                g_last_win_gen  = 0;
+static const uint8_t          *g_last_rgba_ptr = NULL;
+static uint32_t                g_last_src_w    = 0;
+static uint32_t                g_last_src_h    = 0;
+
+// Cached Annex-B SPS + PPS NAL units so every IDR keyframe is 100% self-contained for Android MediaCodec & WebCodecs.
+static uint8_t                 g_sps_pps[512];
+static size_t                  g_sps_pps_len   = 0;
+
+static void release_mft_only(void) {
+    if (g_mft) {
+        IMFTransform_ProcessMessage(g_mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        IMFTransform_ProcessMessage(g_mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+    if (g_evg)  { IMFMediaEventGenerator_Release(g_evg); g_evg = NULL; }
+    if (g_capi) { ICodecAPI_Release(g_capi); g_capi = NULL; }
+    if (g_mft)  { IMFTransform_Release(g_mft); g_mft = NULL; }
+    g_is_async = 0;
+    g_provides_samp = 0;
+    g_enc_w = 0;
+    g_enc_h = 0;
+    g_frame_idx = 0;
+    g_has_prev = 0;
+    g_last_win_gen = 0;
+    g_last_rgba_ptr = NULL;
+    g_sps_pps_len = 0;
+}
+
+void bd_h264_close(void) {
+    release_mft_only();
+    if (g_nv12_cur)  { free(g_nv12_cur);  g_nv12_cur = NULL; }
+    if (g_nv12_prev) { free(g_nv12_prev); g_nv12_prev = NULL; }
+    g_nv12_cap = 0;
+}
+
+static inline uint8_t clamp_u8(int v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return (uint8_t)v;
+}
+
+static inline uint8_t rgb_to_y(int r, int g, int b) {
+    return clamp_u8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+}
+
+static inline uint8_t rgb_to_u(int r, int g, int b) {
+    return clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+}
+
+static inline uint8_t rgb_to_v(int r, int g, int b) {
+    return clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+}
+
+// Fast RGBA -> NV12 converter supporting 1:1, crisp 2x2 box downscale, and arbitrary resolution scaling.
+static void rgba_to_nv12(
+    const uint8_t *restrict rgba, uint32_t sw, uint32_t sh,
+    uint8_t *restrict nv12, uint32_t dw, uint32_t dh
+) {
+    uint8_t *y_plane = nv12;
+    uint8_t *uv_plane = nv12 + (size_t)dw * (size_t)dh;
+    size_t sstride = (size_t)sw * 4u;
+
+    if (sw == dw && sh == dh) {
+        for (uint32_t y = 0; y < dh; y += 2) {
+            const uint8_t *r0 = rgba + (size_t)y * sstride;
+            const uint8_t *r1 = r0 + sstride;
+            uint8_t *dy0 = y_plane + (size_t)y * (size_t)dw;
+            uint8_t *dy1 = dy0 + dw;
+            uint8_t *duv = uv_plane + (size_t)(y >> 1) * (size_t)dw;
+            for (uint32_t x = 0; x < dw; x += 2) {
+                const uint8_t *p00 = r0 + (size_t)x * 4u;
+                const uint8_t *p01 = p00 + 4;
+                const uint8_t *p10 = r1 + (size_t)x * 4u;
+                const uint8_t *p11 = p10 + 4;
+                dy0[x]     = rgb_to_y(p00[0], p00[1], p00[2]);
+                dy0[x + 1] = rgb_to_y(p01[0], p01[1], p01[2]);
+                dy1[x]     = rgb_to_y(p10[0], p10[1], p10[2]);
+                dy1[x + 1] = rgb_to_y(p11[0], p11[1], p11[2]);
+                int cr = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
+                int cg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
+                int cb = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
+                duv[x]     = rgb_to_u(cr, cg, cb);
+                duv[x + 1] = rgb_to_v(cr, cg, cb);
+            }
+        }
+    } else if (sw >= dw * 2u && sh >= dh * 2u && sw <= dw * 2u + 1u && sh <= dh * 2u + 1u) {
+        // Exact 2x2 box-filtered downscale preserves thin 1px desktop text without shimmer!
+        for (uint32_t y = 0; y < dh; y += 2) {
+            const uint8_t *s0 = rgba + (size_t)(y * 2u) * sstride;
+            const uint8_t *s1 = s0 + sstride;
+            const uint8_t *s2 = s1 + sstride;
+            const uint8_t *s3 = s2 + sstride;
+            uint8_t *dy0 = y_plane + (size_t)y * (size_t)dw;
+            uint8_t *dy1 = dy0 + dw;
+            uint8_t *duv = uv_plane + (size_t)(y >> 1) * (size_t)dw;
+            for (uint32_t x = 0; x < dw; x += 2) {
+                size_t ox0 = (size_t)(x * 2u) * 4u;
+                size_t ox1 = ox0 + 8u;
+                int r00 = (s0[ox0]     + s0[ox0 + 4] + s1[ox0]     + s1[ox0 + 4] + 2) >> 2;
+                int g00 = (s0[ox0 + 1] + s0[ox0 + 5] + s1[ox0 + 1] + s1[ox0 + 5] + 2) >> 2;
+                int b00 = (s0[ox0 + 2] + s0[ox0 + 6] + s1[ox0 + 2] + s1[ox0 + 6] + 2) >> 2;
+
+                int r01 = (s0[ox1]     + s0[ox1 + 4] + s1[ox1]     + s1[ox1 + 4] + 2) >> 2;
+                int g01 = (s0[ox1 + 1] + s0[ox1 + 5] + s1[ox1 + 1] + s1[ox1 + 5] + 2) >> 2;
+                int b01 = (s0[ox1 + 2] + s0[ox1 + 6] + s1[ox1 + 2] + s1[ox1 + 6] + 2) >> 2;
+
+                int r10 = (s2[ox0]     + s2[ox0 + 4] + s3[ox0]     + s3[ox0 + 4] + 2) >> 2;
+                int g10 = (s2[ox0 + 1] + s2[ox0 + 5] + s3[ox0 + 1] + s3[ox0 + 5] + 2) >> 2;
+                int b10 = (s2[ox0 + 2] + s2[ox0 + 6] + s3[ox0 + 2] + s3[ox0 + 6] + 2) >> 2;
+
+                int r11 = (s2[ox1]     + s2[ox1 + 4] + s3[ox1]     + s3[ox1 + 4] + 2) >> 2;
+                int g11 = (s2[ox1 + 1] + s2[ox1 + 5] + s3[ox1 + 1] + s3[ox1 + 5] + 2) >> 2;
+                int b11 = (s2[ox1 + 2] + s2[ox1 + 6] + s3[ox1 + 2] + s3[ox1 + 6] + 2) >> 2;
+
+                dy0[x]     = rgb_to_y(r00, g00, b00);
+                dy0[x + 1] = rgb_to_y(r01, g01, b01);
+                dy1[x]     = rgb_to_y(r10, g10, b10);
+                dy1[x + 1] = rgb_to_y(r11, g11, b11);
+
+                int cr = (r00 + r01 + r10 + r11 + 2) >> 2;
+                int cg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                int cb = (b00 + b01 + b10 + b11 + 2) >> 2;
+                duv[x]     = rgb_to_u(cr, cg, cb);
+                duv[x + 1] = rgb_to_v(cr, cg, cb);
+            }
+        }
+    } else {
+        for (uint32_t y = 0; y < dh; y += 2) {
+            uint32_t sy0 = (uint32_t)(((uint64_t)y * sh) / dh);
+            uint32_t sy1 = (uint32_t)(((uint64_t)(y + 1u) * sh) / dh);
+            if (sy0 >= sh) sy0 = sh - 1u;
+            if (sy1 >= sh) sy1 = sh - 1u;
+            const uint8_t *r0 = rgba + (size_t)sy0 * sstride;
+            const uint8_t *r1 = rgba + (size_t)sy1 * sstride;
+            uint8_t *dy0 = y_plane + (size_t)y * (size_t)dw;
+            uint8_t *dy1 = dy0 + dw;
+            uint8_t *duv = uv_plane + (size_t)(y >> 1) * (size_t)dw;
+            for (uint32_t x = 0; x < dw; x += 2) {
+                uint32_t sx0 = (uint32_t)(((uint64_t)x * sw) / dw);
+                uint32_t sx1 = (uint32_t)(((uint64_t)(x + 1u) * sw) / dw);
+                if (sx0 >= sw) sx0 = sw - 1u;
+                if (sx1 >= sw) sx1 = sw - 1u;
+                const uint8_t *p00 = r0 + (size_t)sx0 * 4u;
+                const uint8_t *p01 = r0 + (size_t)sx1 * 4u;
+                const uint8_t *p10 = r1 + (size_t)sx0 * 4u;
+                const uint8_t *p11 = r1 + (size_t)sx1 * 4u;
+                dy0[x]     = rgb_to_y(p00[0], p00[1], p00[2]);
+                dy0[x + 1] = rgb_to_y(p01[0], p01[1], p01[2]);
+                dy1[x]     = rgb_to_y(p10[0], p10[1], p10[2]);
+                dy1[x + 1] = rgb_to_y(p11[0], p11[1], p11[2]);
+                int cr = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
+                int cg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
+                int cb = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
+                duv[x]     = rgb_to_u(cr, cg, cb);
+                duv[x + 1] = rgb_to_v(cr, cg, cb);
+            }
+        }
+    }
+}
+
+static int try_activate_mft(IMFActivate *act, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate) {
+    IMFTransform *mft = NULL;
+    HRESULT hr = IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&mft);
+    if (FAILED(hr) || !mft) return 0;
+
+    IMFAttributes *attrs = NULL;
+    UINT32 is_async = 0;
+    if (SUCCEEDED(IMFTransform_GetAttributes(mft, &attrs)) && attrs) {
+        IMFAttributes_GetUINT32(attrs, &MF_TRANSFORM_ASYNC, &is_async);
+        if (is_async) IMFAttributes_SetUINT32(attrs, &MF_TRANSFORM_ASYNC_UNLOCK, 1);
+        IMFAttributes_SetUINT32(attrs, &CODECAPI_AVLowLatencyMode, 1);
+        IMFAttributes_Release(attrs);
+    }
+
+    ICodecAPI *capi = NULL;
+    if (SUCCEEDED(IMFTransform_QueryInterface(mft, &IID_ICodecAPI, (void **)&capi)) && capi) {
+        VARIANT v;
+        v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+        ICodecAPI_SetValue(capi, &CODECAPI_AVLowLatencyMode, &v);
+        v.vt = VT_UI4; v.ulVal = 0;
+        ICodecAPI_SetValue(capi, &CODECAPI_AVEncMPVDefaultBPictureCount, &v);
+        v.vt = VT_UI4; v.ulVal = eAVEncCommonRateControlMode_LowDelayVBR;
+        ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonRateControlMode, &v);
+        v.vt = VT_UI4; v.ulVal = (ULONG)bitrate;
+        ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
+        v.vt = VT_UI4; v.ulVal = (ULONG)(fps * 2u);
+        ICodecAPI_SetValue(capi, &CODECAPI_AVEncMPVGOPSize, &v);
+    }
+
+    IMFMediaType *outType = NULL;
+    MFCreateMediaType(&outType);
+    IMFMediaType_SetGUID(outType, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(outType, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+    IMFMediaType_SetUINT32(outType, &MF_MT_AVG_BITRATE, bitrate);
+    IMFMediaType_SetUINT32(outType, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    IMFMediaType_SetUINT64(outType, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | (UINT64)h);
+    IMFMediaType_SetUINT64(outType, &MF_MT_FRAME_RATE, ((UINT64)fps << 32) | 1ULL);
+    IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+    hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
+    if (FAILED(hr)) {
+        // Retry Baseline profile for encoders that reject Main at certain dimensions.
+        IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+        hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
+    }
+    IMFMediaType_Release(outType);
+    if (FAILED(hr)) {
+        if (capi) ICodecAPI_Release(capi);
+        IMFTransform_Release(mft);
+        return 0;
+    }
+
+    IMFMediaType *inType = NULL;
+    MFCreateMediaType(&inType);
+    IMFMediaType_SetGUID(inType, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(inType, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+    IMFMediaType_SetUINT32(inType, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    IMFMediaType_SetUINT64(inType, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | (UINT64)h);
+    IMFMediaType_SetUINT64(inType, &MF_MT_FRAME_RATE, ((UINT64)fps << 32) | 1ULL);
+    hr = IMFTransform_SetInputType(mft, 0, inType, 0);
+    IMFMediaType_Release(inType);
+    if (FAILED(hr)) {
+        if (capi) ICodecAPI_Release(capi);
+        IMFTransform_Release(mft);
+        return 0;
+    }
+
+    IMFMediaEventGenerator *evg = NULL;
+    if (is_async) {
+        hr = IMFTransform_QueryInterface(mft, &IID_IMFMediaEventGenerator, (void **)&evg);
+        if (FAILED(hr) || !evg) {
+            if (capi) ICodecAPI_Release(capi);
+            IMFTransform_Release(mft);
+            return 0;
+        }
+    }
+
+    MFT_OUTPUT_STREAM_INFO osi;
+    memset(&osi, 0, sizeof(osi));
+    IMFTransform_GetOutputStreamInfo(mft, 0, &osi);
+
+    hr = IMFTransform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    if (FAILED(hr)) {
+        if (evg) IMFMediaEventGenerator_Release(evg);
+        if (capi) ICodecAPI_Release(capi);
+        IMFTransform_Release(mft);
+        return 0;
+    }
+    IMFTransform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+    g_mft = mft;
+    g_capi = capi;
+    g_evg = evg;
+    g_is_async = is_async;
+    g_provides_samp = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+    g_out_buf_min = osi.cbSize > 524288u ? osi.cbSize : 524288u;
+    g_enc_w = w;
+    g_enc_h = h;
+    g_enc_fps = fps;
+    g_enc_bitrate = bitrate;
+    g_frame_idx = 0;
+    g_has_prev = 0;
+    g_sps_pps_len = 0;
+    return 1;
+}
+
+static int encoder_priority(IMFActivate *act) {
+    WCHAR name[256] = {0};
+    UINT32 nlen = 0;
+    IMFActivate_GetString(act, &MFT_FRIENDLY_NAME_Attribute, name, 256, &nlen);
+    if (wcsstr(name, L"NVIDIA")) return 100;
+    if (wcsstr(name, L"Intel") || wcsstr(name, L"QuickSync")) return 85;
+    if (wcsstr(name, L"AMD")) return 75;
+    if (wcsstr(name, L"DX12")) return 60;
+    return 20; // Built-in Microsoft SW H264 Encoder MFT fallback
+}
+
+// Initializes (or re-initializes on resolution change) the hardware/software H.264 MFT encoder.
+// Returns 0 on success, <0 on failure (caller falls back to JPEG/Tile codec).
+int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    w &= ~1u;
+    h &= ~1u;
+    if (w < 64u || h < 64u) return -1;
+    if (fps < 5u) fps = 30u;
+    if (fps > 120u) fps = 60u;
+    if (bitrate_bps < 400000u) bitrate_bps = 400000u;
+
+    if (g_mft && g_enc_w == w && g_enc_h == h && g_enc_fps == fps) {
+        if (g_capi && g_enc_bitrate != bitrate_bps) {
+            VARIANT v; v.vt = VT_UI4; v.ulVal = (ULONG)bitrate_bps;
+            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
+            g_enc_bitrate = bitrate_bps;
+        }
+        return 0;
+    }
+
+    release_mft_only();
+
+    if (!g_mf_started) {
+        CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return -2;
+        g_mf_started = 1;
+    }
+
+    size_t nv12_sz = (size_t)w * (size_t)h * 3u / 2u;
+    if (nv12_sz > g_nv12_cap) {
+        uint8_t *c = (uint8_t *)realloc(g_nv12_cur, nv12_sz);
+        uint8_t *p = (uint8_t *)realloc(g_nv12_prev, nv12_sz);
+        if (!c || !p) {
+            if (c) g_nv12_cur = c;
+            if (p) g_nv12_prev = p;
+            return -3;
+        }
+        g_nv12_cur = c;
+        g_nv12_prev = p;
+        g_nv12_cap = nv12_sz;
+    }
+
+    MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, MFVideoFormat_H264 };
+    IMFActivate **acts = NULL;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        NULL, &outInfo, &acts, &count);
+    if (FAILED(hr) || !acts || count == 0) return -4;
+
+    // Sort candidate indices by priority: NVIDIA NVENC > Intel QSV > AMD AMF > SW H264 MFT.
+    UINT32 order[32];
+    int prio[32];
+    UINT32 n = count > 32u ? 32u : count;
+    for (UINT32 i = 0; i < n; i++) {
+        order[i] = i;
+        prio[i] = encoder_priority(acts[i]);
+    }
+    for (UINT32 i = 0; i < n; i++) {
+        for (UINT32 j = i + 1; j < n; j++) {
+            if (prio[j] > prio[i]) {
+                int tp = prio[i]; prio[i] = prio[j]; prio[j] = tp;
+                UINT32 to = order[i]; order[i] = order[j]; order[j] = to;
+            }
+        }
+    }
+
+    int ok = 0;
+    for (UINT32 i = 0; i < n; i++) {
+        if (try_activate_mft(acts[order[i]], w, h, fps, bitrate_bps)) {
+            ok = 1;
+            break;
+        }
+    }
+    for (UINT32 i = 0; i < count; i++) IMFActivate_Release(acts[i]);
+    CoTaskMemFree(acts);
+    return ok ? 0 : -5;
+}
+
+// Scans Annex-B NAL units to cache SPS(7)+PPS(8) and detect whether an IDR(5) slice is present.
+static void inspect_nals(const uint8_t *buf, size_t len, int *has_sps_pps, int *has_idr) {
+    *has_sps_pps = 0;
+    *has_idr = 0;
+    size_t sps_start = 0, sps_end = 0;
+    size_t pps_start = 0, pps_end = 0;
+
+    size_t i = 0;
+    while (i + 4 < len) {
+        size_t sc_len = 0;
+        if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 1) sc_len = 4;
+        else if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 1) sc_len = 3;
+        if (!sc_len) { i++; continue; }
+
+        uint8_t ntype = buf[i + sc_len] & 0x1Fu;
+        size_t next = i + sc_len + 1;
+        while (next + 3 < len) {
+            if (buf[next] == 0 && buf[next+1] == 0 &&
+                (buf[next+2] == 1 || (buf[next+2] == 0 && next + 3 < len && buf[next+3] == 1))) {
+                break;
+            }
+            next++;
+        }
+        if (next + 3 >= len) next = len;
+
+        if (ntype == 7) { sps_start = i; sps_end = next; }
+        else if (ntype == 8) { pps_start = i; pps_end = next; }
+        else if (ntype == 5) { *has_idr = 1; }
+        i = next;
+    }
+
+    if (sps_end > sps_start && pps_end > pps_start) {
+        *has_sps_pps = 1;
+        size_t slen = sps_end - sps_start;
+        size_t plen = pps_end - pps_start;
+        if (slen + plen <= sizeof(g_sps_pps)) {
+            memcpy(g_sps_pps, buf + sps_start, slen);
+            memcpy(g_sps_pps + slen, buf + pps_start, plen);
+            g_sps_pps_len = slen + plen;
+        }
+    }
+}
+
+static int32_t copy_sample_to_out(IMFSample *samp, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
+    IMFMediaBuffer *mb = NULL;
+    if (FAILED(IMFSample_ConvertToContiguousBuffer(samp, &mb)) || !mb) return -1;
+    BYTE *p = NULL;
+    DWORD len = 0;
+    if (FAILED(IMFMediaBuffer_Lock(mb, &p, NULL, &len)) || !p) {
+        IMFMediaBuffer_Release(mb);
+        return -1;
+    }
+
+    int has_sps = 0, has_idr = 0;
+    inspect_nals(p, (size_t)len, &has_sps, &has_idr);
+
+    size_t prefix = (has_idr && !has_sps && g_sps_pps_len > 0) ? g_sps_pps_len : 0;
+    int32_t res = -2;
+    if (prefix + (size_t)len <= out_cap) {
+        if (prefix > 0) memcpy(out_buf, g_sps_pps, prefix);
+        memcpy(out_buf + prefix, p, (size_t)len);
+        res = (int32_t)(prefix + (size_t)len);
+        if (out_flags) *out_flags = has_idr ? 1u : 0u;
+    }
+    IMFMediaBuffer_Unlock(mb);
+    IMFMediaBuffer_Release(mb);
+    return res;
+}
+
+// Encodes an RGBA framebuffer into Annex-B H.264 bytes in `out_buf`.
+// Returns: >0 bytes written, 0 if identical frame (skip transmit), <0 on error.
+// `out_flags[0]` receives bit0 = 1 if keyframe (IDR+SPS+PPS), 0 if P-frame.
+int32_t bd_h264_encode_rgba(
+    const uint8_t *rgba,
+    uint32_t src_w,
+    uint32_t src_h,
+    int32_t force_key,
+    uint32_t bitrate_bps,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint32_t *out_flags
+) {
+    if (!g_mft || !rgba || !out_buf || out_cap < 1024u) return -1;
+    if (out_flags) *out_flags = 0;
+
+    // Ultra-fast idle skip when live DXGI capture confirms neither desktop pixels nor cursor changed!
+    if (!force_key && g_has_prev && g_bd_win_frame_gen != 0 && g_bd_win_frame_gen == g_last_win_gen
+        && rgba == g_last_rgba_ptr && src_w == g_last_src_w && src_h == g_last_src_h) {
+        return 0;
+    }
+
+    size_t nv12_sz = (size_t)g_enc_w * (size_t)g_enc_h * 3u / 2u;
+    rgba_to_nv12(rgba, src_w, src_h, g_nv12_cur, g_enc_w, g_enc_h);
+
+    if (!force_key && g_has_prev && memcmp(g_nv12_cur, g_nv12_prev, nv12_sz) == 0) {
+        g_last_win_gen = g_bd_win_frame_gen;
+        g_last_rgba_ptr = rgba;
+        g_last_src_w = src_w;
+        g_last_src_h = src_h;
+        return 0;
+    }
+    memcpy(g_nv12_prev, g_nv12_cur, nv12_sz);
+    g_has_prev = 1;
+    g_last_win_gen = g_bd_win_frame_gen;
+    g_last_rgba_ptr = rgba;
+    g_last_src_w = src_w;
+    g_last_src_h = src_h;
+
+    if (g_capi) {
+        if (bitrate_bps >= 400000u && bitrate_bps != g_enc_bitrate) {
+            VARIANT vb; vb.vt = VT_UI4; vb.ulVal = (ULONG)bitrate_bps;
+            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &vb);
+            g_enc_bitrate = bitrate_bps;
+        }
+        if (force_key) {
+            VARIANT vk; vk.vt = VT_UI4; vk.ulVal = 1;
+            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncVideoForceKeyFrame, &vk);
+        }
+    }
+
+    int32_t produced = 0;
+
+    if (g_is_async && g_evg) {
+        // Wait for METransformNeedInput, draining any stray output first.
+        for (int tries = 0; tries < 16; tries++) {
+            IMFMediaEvent *ev = NULL;
+            HRESULT hr = IMFMediaEventGenerator_GetEvent(g_evg, 0, &ev);
+            if (FAILED(hr) || !ev) return -2;
+            MediaEventType met = 0;
+            IMFMediaEvent_GetType(ev, &met);
+            IMFMediaEvent_Release(ev);
+            if (met == METransformNeedInput) break;
+            if (met == METransformHaveOutput) {
+                MFT_OUTPUT_DATA_BUFFER ob = {0};
+                DWORD st = 0;
+                if (SUCCEEDED(IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st)) && ob.pSample) {
+                    IMFSample_Release(ob.pSample);
+                }
+                if (ob.pEvents) IMFCollection_Release(ob.pEvents);
+            }
+        }
+    }
+
+    IMFSample *sample = NULL;
+    IMFMediaBuffer *buf = NULL;
+    if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer((DWORD)nv12_sz, &buf))) {
+        if (buf) IMFMediaBuffer_Release(buf);
+        if (sample) IMFSample_Release(sample);
+        return -3;
+    }
+    BYTE *dst = NULL;
+    IMFMediaBuffer_Lock(buf, &dst, NULL, NULL);
+    memcpy(dst, g_nv12_cur, nv12_sz);
+    IMFMediaBuffer_Unlock(buf);
+    IMFMediaBuffer_SetCurrentLength(buf, (DWORD)nv12_sz);
+    IMFSample_AddBuffer(sample, buf);
+    LONGLONG dur = 10000000LL / (LONGLONG)g_enc_fps;
+    IMFSample_SetSampleTime(sample, (LONGLONG)g_frame_idx * dur);
+    IMFSample_SetSampleDuration(sample, dur);
+    g_frame_idx++;
+
+    HRESULT hr = IMFTransform_ProcessInput(g_mft, 0, sample, 0);
+    IMFMediaBuffer_Release(buf);
+    IMFSample_Release(sample);
+    if (FAILED(hr)) return -4;
+
+    if (g_is_async && g_evg) {
+        for (int tries = 0; tries < 8; tries++) {
+            IMFMediaEvent *ev = NULL;
+            hr = IMFMediaEventGenerator_GetEvent(g_evg, 0, &ev);
+            if (FAILED(hr) || !ev) break;
+            MediaEventType met = 0;
+            IMFMediaEvent_GetType(ev, &met);
+            IMFMediaEvent_Release(ev);
+            if (met == METransformHaveOutput) {
+                MFT_OUTPUT_DATA_BUFFER ob = {0};
+                DWORD st = 0;
+                hr = IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st);
+                if (SUCCEEDED(hr) && ob.pSample) {
+                    produced = copy_sample_to_out(ob.pSample, out_buf, out_cap, out_flags);
+                    IMFSample_Release(ob.pSample);
+                }
+                if (ob.pEvents) IMFCollection_Release(ob.pEvents);
+                break;
+            }
+            if (met == METransformNeedInput) break;
+        }
+    } else {
+        MFT_OUTPUT_DATA_BUFFER ob = {0};
+        IMFSample *osamp = NULL;
+        IMFMediaBuffer *obuf = NULL;
+        if (!g_provides_samp) {
+            MFCreateSample(&osamp);
+            MFCreateMemoryBuffer(g_out_buf_min, &obuf);
+            IMFSample_AddBuffer(osamp, obuf);
+            ob.pSample = osamp;
+        }
+        DWORD st = 0;
+        hr = IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st);
+        if (SUCCEEDED(hr) && ob.pSample) {
+            produced = copy_sample_to_out(ob.pSample, out_buf, out_cap, out_flags);
+            if (g_provides_samp) IMFSample_Release(ob.pSample);
+        }
+        if (obuf) IMFMediaBuffer_Release(obuf);
+        if (osamp) IMFSample_Release(osamp);
+        if (ob.pEvents) IMFCollection_Release(ob.pEvents);
+    }
+
+    return produced;
+}

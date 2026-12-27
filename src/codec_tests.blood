@@ -195,3 +195,49 @@ test "merged dirty-rect baseline jpeg achieves >15x compression with valid SOI/E
         assert dst_st.rect_count == 1 && dst_st.dirty_tiles == 1 && dst_st.wire_bytes < 2500
     }
 }
+
+test "native hardware h264 encoder produces valid annex-b idr keyframe skips idle and emits tiny p-frame" {
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let w: u32 = 320
+        let h: u32 = 192
+        let ok = blooddesk.platform.DeskPlatform.h264_init(w, h, 60, 2_000_000)
+        if !ok { return }
+        defer blooddesk.platform.DeskPlatform.h264_close()
+
+        let src: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let p = (y * w.to_u64() + x) * 4
+                src[p] = ((x * 2 + y) & 0xff).to_u8()
+                src[p + 1] = ((x + y * 3) & 0xff).to_u8()
+                src[p + 2] = 64
+                src[p + 3] = 255
+            }
+        }
+        let out: Vec<u8> = []
+        let (klen, kflags) = blooddesk.platform.DeskPlatform.h264_encode_rgba(src.view_of(), w, h, true, 2_000_000, mut out)
+        assert klen > 32
+        assert (kflags & 1) == 1
+        let kv = out.view_of()
+        assert kv[0] == 0 && kv[1] == 0 && kv[2] == 0 && kv[3] == 1
+
+        // Identical frame -> 0 bytes (idle skip!)
+        let (ilen, _) = blooddesk.platform.DeskPlatform.h264_encode_rgba(src.view_of(), w, h, false, 2_000_000, mut out)
+        assert ilen == 0
+
+        // Mutate a small box -> compact P-frame!
+        for dy in 16..48 {
+            for dx in 16..64 {
+                let p = (dy * w.to_u64() + dx) * 4
+                src[p] = 230
+                src[p + 1] = 24
+                src[p + 2] = 62
+            }
+        }
+        let (plen, pflags) = blooddesk.platform.DeskPlatform.h264_encode_rgba(src.view_of(), w, h, false, 2_000_000, mut out)
+        assert plen > 8 && (pflags & 1) == 0
+    }
+}

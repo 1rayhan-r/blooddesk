@@ -182,6 +182,24 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     return -1;
 }
 
+int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    (void)w; (void)h; (void)fps; (void)bitrate_bps;
+    return -1;
+}
+
+int32_t bd_h264_encode_rgba(
+    const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
+    int32_t force_key, uint32_t bitrate_bps,
+    uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
+) {
+    (void)rgba; (void)src_w; (void)src_h; (void)force_key; (void)bitrate_bps;
+    (void)out_buf; (void)out_cap;
+    if (out_flags) *out_flags = 0;
+    return -1;
+}
+
+void bd_h264_close(void) {}
+
 #else
 
 int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
@@ -200,17 +218,19 @@ int32_t bd_win_mouse_button(uint8_t button, uint8_t down) { (void)button;(void)d
 int32_t bd_win_mouse_wheel(int16_t delta_y) { (void)delta_y; return -1; }
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) { (void)vk;(void)down; return -1; }
 int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) { (void)utf16;(void)down; return -1; }
-int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
-    if (!ensure_x11() || !g_key || !g_ks2kc || !g_flush) return -1;
-    unsigned long ks = (utf16 >= 0x20 && utf16 <= 0x7E) ? (unsigned long)utf16 : (0x01000000UL | (unsigned long)utf16);
-    unsigned int kc = g_ks2kc(g_dpy, ks);
-    if (kc == 0) return -1;
-    g_key(g_dpy, kc, down ? 1 : 0, 0);
-    g_flush(g_dpy);
-    return 0;
-}
-
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) { (void)dst;(void)dst_cap; return -1; }
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) { (void)src;(void)len; return -1; }
+int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { (void)w;(void)h;(void)fps;(void)bitrate_bps; return -1; }
+int32_t bd_h264_encode_rgba(
+    const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
+    int32_t force_key, uint32_t bitrate_bps,
+    uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
+) {
+    (void)rgba; (void)src_w; (void)src_h; (void)force_key; (void)bitrate_bps;
+    (void)out_buf; (void)out_cap;
+    if (out_flags) *out_flags = 0;
+    return -1;
+}
+void bd_h264_close(void) {}
 
 #endif

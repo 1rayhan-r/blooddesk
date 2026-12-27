@@ -616,7 +616,55 @@ pub fn viewer_html(
     tilesEl.textContent = String(count);
   }
 
+  let vdec = null, vdecW = 0, vdecH = 0, vdecTs = 0, vdecNeedKey = true;
+
+  function decodeH264Frame(dv, payloadOff, payloadLen) {
+    if (payloadLen < 10) return;
+    const w = dv.getUint16(payloadOff, true);
+    const h = dv.getUint16(payloadOff + 2, true);
+    const isKey = (dv.getUint8(payloadOff + 4) & 1) !== 0;
+    const nlen = dv.getUint32(payloadOff + 6, true);
+    if (10 + nlen > payloadLen) return;
+    if (typeof VideoDecoder === 'undefined') {
+      // Browser lacks WebCodecs: switch host to lossless DeflateRaw tiles cleanly.
+      sendPacket(26, new Uint8Array([0]));
+      return;
+    }
+    if (!vdec || vdec.state === 'closed' || vdecW !== w || vdecH !== h) {
+      if (vdec && vdec.state !== 'closed') { try { vdec.close(); } catch {} }
+      vdecW = w; vdecH = h; vdecNeedKey = true;
+      vdec = new VideoDecoder({
+        output: (vf) => {
+          if (canvas.width !== vf.displayWidth || canvas.height !== vf.displayHeight) {
+            canvas.width = vf.displayWidth; canvas.height = vf.displayHeight;
+          }
+          ctx.drawImage(vf, 0, 0);
+          vf.close();
+          frames++;
+          tilesEl.textContent = 'H264';
+        },
+        error: () => { vdecNeedKey = true; }
+      });
+      vdec.configure({ codec: 'avc1.4d0033', codedWidth: w, codedHeight: h, optimizeForLatency: true });
+    }
+    if (vdecNeedKey && !isKey) return;
+    if (isKey) vdecNeedKey = false;
+    const data = new Uint8Array(dv.buffer, dv.byteOffset + payloadOff + 10, nlen);
+    vdec.decode(new EncodedVideoChunk({
+      type: isKey ? 'key' : 'delta',
+      timestamp: (vdecTs += 16667),
+      data
+    }));
+  }
+
   async function processFrameQueue(kind, seq, dv, plen) {
+    if (kind === 14) {
+      decodeH264Frame(dv, 16, plen);
+      const ack = new Uint8Array(4);
+      new DataView(ack.buffer).setUint32(0, seq, true);
+      sendPacket(13, ack);
+      return;
+    }
     if (decoding) {
       pendingFrame = { kind, seq, dv, plen };
       return;
@@ -702,7 +750,7 @@ pub fn viewer_html(
         const sent = dv.getFloat64(16, true);
         const ms = Math.max(0.1, performance.now() - sent);
         rttEl.textContent = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
-      } else if (kind === 10 || kind === 11 || kind === 12) {
+      } else if (kind === 10 || kind === 11 || kind === 12 || kind === 14) {
         const seq = dv.getUint32(8, true);
         await processFrameQueue(kind, seq, dv, plen);
       }

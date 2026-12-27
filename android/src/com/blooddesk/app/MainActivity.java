@@ -31,6 +31,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -45,36 +46,33 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.List;
-import java.util.Locale;
 
 /**
- * BloodDesk v0.7.0 — RustDesk-Architecture Mobile Remote Client in Native Android (~72 KB, 0 dependencies):
- * - True Immersive Fullscreen canvas (98% desktop area, hides system bars like RustDesk remote_page.dart)
- * - Slim collapsible RustDesk BottomAppBar with crisp 24dp VectorDrawable icons + floating restore FAB
- * - RustDesk's exact 1024-char invisible EditText IME trick (zero Backspace glitches, full Gboard/Spanish/swipe)
- *   paired with translucent KeyHelpTools bar (Ctrl/Alt/Shift/Win/Fn/F1-F12/Pin/Arrows/Shortcuts)
- * - RustDesk Display & Custom Scale Slider sheet + Gesture/Mouse/Touch Mode sheet + Floating Virtual Mouse
- * - Clean human-first ES/EN Home with QR scan, auto-clipboard banner & Saved Computers
+ * BloodDesk v0.8.0 — Hardware H.264 Zero-Copy Mobile Remote Client (~78 KB, 0 dependencies):
+ * - Hardware GPU MediaCodec("video/avc") -> TextureView zero-copy 60 FPS video + 120 FPS Matrix zoom/pan
+ * - Clean 9:16 full-width darkroom bottom sheets with scrim backdrop, safe insets, bounded height & in-place toggles
+ * - 5-item labeled thumb-zone bottom bar + punch-hole-safe telemetry badge + collapsible fullscreen mode
+ * - 1024-char invisible IME buffer (flawless Gboard/Spanish/Backspace) + translucent KeyHelpTools bar
  */
 public final class MainActivity extends Activity implements BdkClient.Listener,
         RemoteSurfaceView.InputSink, FloatingMouseView.Callback {
 
     private static final int COL_BG = Color.rgb(9, 9, 12);
-    private static final int COL_SURFACE = Color.rgb(18, 19, 25);
-    private static final int COL_SURFACE_2 = Color.rgb(27, 29, 38);
-    private static final int COL_SHEET = Color.rgb(20, 22, 29);
-    private static final int COL_BAR = Color.argb(236, 16, 17, 23);
-    private static final int COL_KEYBAR = Color.argb(206, 10, 10, 14);
-    private static final int COL_HAIRLINE = Color.argb(30, 255, 255, 255);
-    private static final int COL_HAIRLINE_HI = Color.argb(54, 255, 255, 255);
+    private static final int COL_SURFACE = Color.rgb(18, 20, 26);
+    private static final int COL_SURFACE_2 = Color.rgb(26, 29, 38);
+    private static final int COL_SHEET = Color.rgb(21, 23, 32);
+    private static final int COL_BAR = Color.argb(244, 15, 17, 24);
+    private static final int COL_KEYBAR = Color.argb(226, 12, 13, 19);
+    private static final int COL_HAIRLINE = Color.argb(28, 255, 255, 255);
+    private static final int COL_HAIRLINE_HI = Color.argb(56, 255, 255, 255);
     private static final int COL_TEXT = Color.rgb(245, 246, 248);
-    private static final int COL_SECONDARY = Color.rgb(176, 182, 196);
-    private static final int COL_MUTED = Color.rgb(122, 128, 144);
+    private static final int COL_SECONDARY = Color.rgb(176, 183, 198);
+    private static final int COL_MUTED = Color.rgb(122, 129, 146);
     private static final int COL_CRIMSON = Color.rgb(217, 20, 58);
-    private static final int COL_CRIMSON_TINT = Color.argb(48, 217, 20, 58);
-    private static final int COL_RIPPLE = Color.argb(68, 255, 255, 255);
+    private static final int COL_CRIMSON_TINT = Color.argb(46, 217, 20, 58);
+    private static final int COL_RIPPLE = Color.argb(66, 255, 255, 255);
     private static final int COL_EMERALD = Color.rgb(16, 185, 129);
-    private static final int COL_EMERALD_TINT = Color.argb(40, 16, 185, 129);
+    private static final int COL_EMERALD_TINT = Color.argb(38, 16, 185, 129);
     private static final int COL_AMBER = Color.rgb(245, 158, 11);
 
     private static final int REQ_QR_SCAN = 1001;
@@ -92,13 +90,29 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private static final int VK_PGUP = 0x21;
     private static final int VK_PGDN = 0x22;
 
-    // RustDesk's exact 1024-char buffer trick: Backspace works hundreds of times without hitting empty!
     private static final String INIT_TEXT = buildInitText();
 
     private static String buildInitText() {
         StringBuilder sb = new StringBuilder(1024);
         for (int i = 0; i < 1024; i++) sb.append('1');
         return sb.toString();
+    }
+
+    /** ScrollView capped at a fraction of screen height so bottom sheets never overflow on 9:16 or landscape. */
+    private static final class MaxHeightScrollView extends ScrollView {
+        private final int maxHeightPx;
+
+        MaxHeightScrollView(Context ctx, int maxHeightPx) {
+            super(ctx);
+            this.maxHeightPx = maxHeightPx;
+            setOverScrollMode(OVER_SCROLL_IF_CONTENT_SCROLLS);
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int capped = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST);
+            super.onMeasure(widthMeasureSpec, capped);
+        }
     }
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -120,6 +134,10 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private EditText manualHostInput;
     private EditText manualPinInput;
 
+    // Safe system bar insets cached for 9:16 portrait notch + gesture pill clearance
+    private int insetTopPx = 0;
+    private int insetBottomPx = 0;
+
     // Immersive Remote Session views
     private RemoteSurfaceView surfaceView;
     private FloatingMouseView floatingMouse;
@@ -127,7 +145,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private View telemetryDot;
     private TextView telemetryText;
 
-    // RustDesk 1024-char hidden EditText + translucent KeyHelpTools bar
+    // 1024-char hidden EditText + translucent KeyHelpTools bar
     private EditText hiddenImeInput;
     private String lastImeValue = INIT_TEXT;
     private boolean suppressingIme = false;
@@ -139,9 +157,10 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private boolean showFnRow = false;
     private boolean showMoreKeysRow = true;
 
-    // RustDesk slim collapsible BottomAppBar + floating restore FAB
-    private LinearLayout bottomBar;
-    private ImageButton barModeIcon;
+    // 5-item labeled 9:16 Bottom Bar + floating restore FAB
+    private LinearLayout bottomBarWrap;
+    private ImageView barModeIcon;
+    private TextView barModeLabel;
     private ImageButton floatingFab;
     private boolean bottomBarVisible = true;
 
@@ -168,17 +187,19 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         rootContainer = buildRoot();
         setContentView(rootContainer);
 
-        // Apply safe insets on Home; in immersive remote session only apply IME bottom inset!
         rootContainer.setOnApplyWindowInsetsListener((v, insets) -> {
             int top = insets.getSystemWindowInsetTop();
             int bot = insets.getSystemWindowInsetBottom();
             int left = insets.getSystemWindowInsetLeft();
             int right = insets.getSystemWindowInsetRight();
+            if (top > 0) insetTopPx = top;
+            if (bot > 0 && bot < dp(100)) insetBottomPx = bot;
+
             boolean inSession = sessionScreen != null && sessionScreen.getVisibility() == View.VISIBLE;
             if (inSession) {
-                // Only push bottom up when soft keyboard is actually open (> 120dp).
                 int kbPad = (bot > dp(120)) ? bot : 0;
                 v.setPadding(0, 0, 0, kbPad);
+                applySessionSafeInsets();
             } else {
                 v.setPadding(left, top, right, bot);
             }
@@ -189,12 +210,35 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         handleIncomingIntent(getIntent());
     }
 
+    private void applySessionSafeInsets() {
+        if (telemetryPill != null) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) telemetryPill.getLayoutParams();
+            int safeTop = Math.max(dp(12), insetTopPx + dp(6));
+            if (lp.topMargin != safeTop) {
+                lp.topMargin = safeTop;
+                telemetryPill.setLayoutParams(lp);
+            }
+        }
+        if (bottomBarWrap != null) {
+            int safeBot = softKeyboardOpen ? 0 : Math.max(dp(4), insetBottomPx);
+            bottomBarWrap.setPadding(0, 0, 0, safeBot);
+        }
+        if (floatingFab != null) {
+            FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) floatingFab.getLayoutParams();
+            int safeBot = softKeyboardOpen ? dp(14) : (Math.max(dp(14), insetBottomPx + dp(10)));
+            if (flp.bottomMargin != safeBot) {
+                flp.bottomMargin = safeBot;
+                floatingFab.setLayoutParams(flp);
+            }
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private void configureSystemBars() {
         Window w = getWindow();
         w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
         w.setStatusBarColor(COL_BG);
-        w.setNavigationBarColor(COL_SURFACE);
+        w.setNavigationBarColor(COL_BG);
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams lp = w.getAttributes();
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
@@ -246,6 +290,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     @Override
     protected void onDestroy() {
         cancelReconnect();
+        if (surfaceView != null) surfaceView.resetDecoder();
         if (client != null) client.disconnect();
         super.onDestroy();
     }
@@ -292,7 +337,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         return root;
     }
 
-    // ==================== HOME SCREEN (CLEAN PLAY-STORE FINISH) ====================
+    // ==================== 9:16 PORTRAIT HOME SCREEN ====================
 
     private View buildHomeScreen() {
         LinearLayout page = new LinearLayout(this);
@@ -302,12 +347,12 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(18), dp(12), dp(12), dp(12));
+        bar.setPadding(dp(20), dp(14), dp(14), dp(14));
 
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.ic_launcher);
         logo.setContentDescription("BloodDesk");
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(38), dp(38));
         llp.setMarginEnd(dp(12));
         bar.addView(logo, llp);
 
@@ -321,14 +366,14 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         titleStack.addView(appTitle);
 
         TextView appSub = new TextView(this);
-        appSub.setText(I18n.t("Escritorio remoto · 4G y Wi-Fi", "Remote desktop · 4G & Wi-Fi"));
+        appSub.setText(I18n.t("H.264 60 FPS · 4G y Wi-Fi", "H.264 60 FPS · 4G & Wi-Fi"));
         appSub.setTextColor(COL_SECONDARY);
-        appSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        appSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         titleStack.addView(appSub);
         bar.addView(titleStack, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         bar.addView(makeVectorIconBtn(R.drawable.ic_settings, COL_SURFACE,
-                I18n.t("Ajustes de control y accesibilidad", "Control & accessibility settings"),
+                I18n.t("Ajustes de control", "Control settings"),
                 v -> showInputModeSheet()));
 
         page.addView(bar);
@@ -340,7 +385,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         ScrollView scroll = new ScrollView(this);
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(16), dp(16), dp(16), dp(32));
+        body.setPadding(dp(18), dp(18), dp(18), dp(32));
 
         // Auto-detected Clipboard Banner
         clipBanner = new LinearLayout(this);
@@ -365,7 +410,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
         clipBannerSub = new TextView(this);
         clipBannerSub.setTextColor(COL_SECONDARY);
-        clipBannerSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        clipBannerSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         clipBannerSub.setSingleLine(true);
         cbTxt.addView(clipBannerSub);
         clipBanner.addView(cbTxt, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -375,7 +420,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         cbGo.setTextColor(Color.BLACK);
         cbGo.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
         cbGo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        cbGo.setPadding(dp(14), dp(10), dp(14), dp(10));
+        cbGo.setPadding(dp(16), dp(10), dp(16), dp(10));
         cbGo.setBackground(box(COL_EMERALD, COL_EMERALD, dp(10)));
         clipBanner.addView(cbGo);
 
@@ -384,11 +429,11 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         cblp.bottomMargin = dp(16);
         body.addView(clipBanner, cblp);
 
-        // Connect Card
+        // Primary Connect Card
         LinearLayout pairCard = new LinearLayout(this);
         pairCard.setOrientation(LinearLayout.VERTICAL);
         pairCard.setPadding(dp(20), dp(20), dp(20), dp(18));
-        pairCard.setBackground(box(COL_SURFACE, COL_HAIRLINE_HI, dp(18)));
+        pairCard.setBackground(box(COL_SURFACE, COL_HAIRLINE_HI, dp(20)));
 
         TextView pairHdr = new TextView(this);
         pairHdr.setText(I18n.t("Conectar con tu PC", "Connect to your PC"));
@@ -399,18 +444,18 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
         TextView pairSub = new TextView(this);
         pairSub.setText(I18n.t(
-                "Escanea el QR o pega el código que muestra BloodDesk en tu ordenador.",
-                "Scan the QR or paste the code shown by BloodDesk on your computer."));
+                "Escanea el QR o pega el código que aparece en BloodDesk en tu PC.",
+                "Scan the QR or paste the code shown by BloodDesk on your PC."));
         pairSub.setTextColor(COL_SECONDARY);
         pairSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        pairSub.setLineSpacing(dp(2), 1.0f);
         pairSub.setPadding(0, dp(6), 0, dp(18));
         pairCard.addView(pairSub);
 
-        // Primary Crimson Scan QR Button with crisp vector icon
         LinearLayout scanBtn = new LinearLayout(this);
         scanBtn.setOrientation(LinearLayout.HORIZONTAL);
         scanBtn.setGravity(Gravity.CENTER);
-        scanBtn.setBackground(rippleBox(COL_CRIMSON, COL_CRIMSON, dp(12)));
+        scanBtn.setBackground(rippleBox(COL_CRIMSON, COL_CRIMSON, dp(14)));
         scanBtn.setOnClickListener(v -> { haptic(v); launchQrScanner(); });
 
         ImageView qrIv = new ImageView(this);
@@ -436,7 +481,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         orLbl.setPadding(0, dp(18), 0, dp(8));
         pairCard.addView(orLbl);
 
-        codeInput = makeInput(I18n.t("Pega aquí el código de tu PC...", "Paste your PC code here..."),
+        codeInput = makeInput(I18n.t("Pega aquí el código BDK@...", "Paste BDK@... code here"),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         codeInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         pairCard.addView(codeInput, new LinearLayout.LayoutParams(
@@ -454,7 +499,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         pasteBtn.setTextColor(COL_TEXT);
         pasteBtn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
         pasteBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        pasteBtn.setBackground(rippleBox(COL_SURFACE_2, COL_HAIRLINE_HI, dp(10)));
+        pasteBtn.setBackground(rippleBox(COL_SURFACE_2, COL_HAIRLINE_HI, dp(12)));
         pasteBtn.setOnClickListener(v -> {
             haptic(v);
             if (!tryPastePairingCode()) {
@@ -463,7 +508,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             }
         });
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, dp(50), 1f);
-        plp.setMarginEnd(dp(8));
+        plp.setMarginEnd(dp(10));
         btnRow.addView(pasteBtn, plp);
 
         Button goBtn = new Button(this);
@@ -472,17 +517,17 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         goBtn.setTextColor(Color.WHITE);
         goBtn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
         goBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        goBtn.setBackground(rippleBox(COL_CRIMSON, COL_CRIMSON, dp(10)));
+        goBtn.setBackground(rippleBox(COL_CRIMSON, COL_CRIMSON, dp(12)));
         goBtn.setOnClickListener(v -> {
             haptic(v);
             connectWithCodeOrUri(codeInput.getText().toString());
         });
-        btnRow.addView(goBtn, new LinearLayout.LayoutParams(0, dp(50), 1.2f));
+        btnRow.addView(goBtn, new LinearLayout.LayoutParams(0, dp(50), 1.3f));
         pairCard.addView(btnRow, brlp);
 
         homeStatus = new TextView(this);
         homeStatus.setTextColor(Color.rgb(255, 128, 150));
-        homeStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        homeStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         homeStatus.setPadding(0, dp(12), 0, 0);
         homeStatus.setVisibility(View.GONE);
         pairCard.addView(homeStatus);
@@ -491,7 +536,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         manualToggle.setText(I18n.t("Conexión manual (IP o URL)", "Manual host (IP or URL)"));
         manualToggle.setTextColor(COL_MUTED);
         manualToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        manualToggle.setPadding(0, dp(14), 0, dp(4));
+        manualToggle.setPadding(0, dp(16), 0, dp(4));
         manualToggle.setOnClickListener(v ->
                 manualBox.setVisibility(manualBox.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
         pairCard.addView(manualToggle);
@@ -536,7 +581,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private View buildManualFallbackBox() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(0, dp(10), 0, 0);
+        box.setPadding(0, dp(12), 0, 0);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -556,28 +601,28 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         mBtn.setAllCaps(false);
         mBtn.setTextColor(COL_TEXT);
         mBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        mBtn.setBackground(rippleBox(COL_BG, COL_HAIRLINE_HI, dp(10)));
+        mBtn.setBackground(rippleBox(COL_BG, COL_HAIRLINE_HI, dp(12)));
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
-        mlp.topMargin = dp(8);
+        mlp.topMargin = dp(10);
         mBtn.setOnClickListener(v -> triggerManualConnect());
         box.addView(mBtn, mlp);
         return box;
     }
 
-    // ==================== RUSTDESK-ARCHITECTURE IMMERSIVE REMOTE SESSION ====================
+    // ==================== IMMERSIVE 9:16 REMOTE SESSION ====================
 
     private View buildSessionScreen() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(6, 6, 8));
 
-        // 1. 100% Full-Screen Hardware Desktop Canvas
+        // 1. Hardware GPU TextureView + Zero-Cursor Overlay Viewport
         surfaceView = new RemoteSurfaceView(this, this);
         surfaceView.applyPrefs(prefs);
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 2. Invisible 1x1 px RustDesk 1024-char EditText (zero UI clutter, infinite Backspace!)
+        // 2. Invisible 1x1 px 1024-char IME input
         hiddenImeInput = new EditText(this);
         hiddenImeInput.setAlpha(0f);
         hiddenImeInput.setBackground(null);
@@ -591,25 +636,19 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             @Override
             public void afterTextChanged(Editable s) {
                 if (suppressingIme) return;
-                handleRustDeskSoftKeyboardDiff(s.toString());
+                handleSoftKeyboardDiff(s.toString());
             }
         });
         hiddenImeInput.setOnKeyListener((v, keyCode, event) -> {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                if (keyCode == KeyEvent.KEYCODE_ENTER) {
-                    sendKeyWithMods(0x0D);
-                    return true;
-                }
-                if (keyCode == KeyEvent.KEYCODE_DEL) {
-                    sendKeyWithMods(0x08);
-                    return true;
-                }
+                if (keyCode == KeyEvent.KEYCODE_ENTER) { sendKeyWithMods(0x0D); return true; }
+                if (keyCode == KeyEvent.KEYCODE_DEL) { sendKeyWithMods(0x08); return true; }
             }
             return false;
         });
         root.addView(hiddenImeInput, new FrameLayout.LayoutParams(1, 1));
 
-        // 3. Optional RustDesk Translucent Floating Virtual Mouse
+        // 3. Optional Translucent Floating Virtual Mouse
         floatingMouse = new FloatingMouseView(this, this);
         floatingMouse.setVisibility(prefs.showFloatingMouse ? View.VISIBLE : View.GONE);
         FrameLayout.LayoutParams fmlp = new FrameLayout.LayoutParams(dp(92), dp(112));
@@ -617,23 +656,23 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         fmlp.topMargin = dp(180);
         root.addView(floatingMouse, fmlp);
 
-        // 4. RustDesk Top-Right Translucent Quality Monitor Pill (zero screen space stolen!)
+        // 4. Notch-Safe Top-Right Translucent Telemetry Pill
         telemetryPill = new LinearLayout(this);
         telemetryPill.setOrientation(LinearLayout.HORIZONTAL);
         telemetryPill.setGravity(Gravity.CENTER_VERTICAL);
-        telemetryPill.setPadding(dp(10), dp(5), dp(10), dp(5));
-        telemetryPill.setBackground(box(Color.argb(155, 10, 10, 14), COL_HAIRLINE, dp(14)));
+        telemetryPill.setPadding(dp(11), dp(6), dp(11), dp(6));
+        telemetryPill.setBackground(box(Color.argb(172, 12, 13, 19), COL_HAIRLINE_HI, dp(16)));
         telemetryPill.setOnClickListener(v -> { haptic(v); showDisplaySheet(); });
 
         telemetryDot = new View(this);
         telemetryDot.setBackground(box(COL_EMERALD, COL_EMERALD, dp(4)));
         LinearLayout.LayoutParams tdlp = new LinearLayout.LayoutParams(dp(7), dp(7));
-        tdlp.setMarginEnd(dp(6));
+        tdlp.setMarginEnd(dp(7));
         telemetryPill.addView(telemetryDot, tdlp);
 
         telemetryText = new TextView(this);
-        telemetryText.setText("4G · 1.0×");
-        telemetryText.setTextColor(Color.argb(225, 245, 246, 248));
+        telemetryText.setText("H.264 · 4G");
+        telemetryText.setTextColor(Color.argb(235, 245, 246, 248));
         telemetryText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         telemetryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         telemetryPill.addView(telemetryText);
@@ -641,93 +680,123 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         FrameLayout.LayoutParams tplp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
-        tplp.setMargins(0, dp(12), dp(12), 0);
+        tplp.setMargins(0, dp(14), dp(12), 0);
         telemetryPill.setVisibility(prefs.showTelemetry ? View.VISIBLE : View.GONE);
         root.addView(telemetryPill, tplp);
 
-        // 5. Bottom Overlay Stack: RustDesk Translucent KeyHelpTools + Slim BottomAppBar
+        // 5. Bottom Overlay Stack: KeyHelpTools + Clean 5-Item Labeled 9:16 Bottom Bar
         LinearLayout bottomStack = new LinearLayout(this);
         bottomStack.setOrientation(LinearLayout.VERTICAL);
 
-        keyHelpBar = buildRustDeskKeyHelpBar();
+        keyHelpBar = buildKeyHelpBar();
         keyHelpBar.setVisibility(View.GONE);
         bottomStack.addView(keyHelpBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        bottomBar = buildRustDeskBottomBar();
-        bottomStack.addView(bottomBar, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(52)));
+        bottomBarWrap = buildBottomBar();
+        bottomStack.addView(bottomBarWrap, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         FrameLayout.LayoutParams bslp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
         root.addView(bottomStack, bslp);
 
-        // 6. RustDesk Floating Circular Restore / Dismiss-Keyboard FAB (bottom-right)
+        // 6. Sleek Floating Restore / Dismiss-Keyboard FAB
         floatingFab = new ImageButton(this);
         floatingFab.setImageResource(R.drawable.ic_expand_less);
-        floatingFab.setContentDescription(I18n.t("Mostrar barra de herramientas", "Show toolbar"));
+        floatingFab.setContentDescription(I18n.t("Mostrar barra", "Show toolbar"));
         floatingFab.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        floatingFab.setPadding(dp(10), dp(10), dp(10), dp(10));
-        floatingFab.setBackground(rippleBox(Color.argb(225, 217, 20, 58), COL_CRIMSON, dp(24)));
+        floatingFab.setPadding(dp(11), dp(11), dp(11), dp(11));
+        floatingFab.setBackground(rippleBox(Color.argb(232, 217, 20, 58), COL_CRIMSON, dp(24)));
         floatingFab.setVisibility(View.GONE);
         floatingFab.setOnClickListener(v -> {
             haptic(v);
-            if (softKeyboardOpen) {
-                closeSoftKeyboard();
-            } else {
-                setBottomBarVisible(true);
-            }
+            if (softKeyboardOpen) closeSoftKeyboard();
+            else setBottomBarVisible(true);
         });
-        FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(dp(46), dp(46), Gravity.BOTTOM | Gravity.END);
-        fabLp.setMargins(0, 0, dp(14), dp(14));
+        FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM | Gravity.END);
+        fabLp.setMargins(0, 0, dp(14), dp(16));
         root.addView(floatingFab, fabLp);
 
         return root;
     }
 
-    /** Exact RustDesk slim BottomAppBar with crisp 24dp VectorDrawable icons! */
-    private LinearLayout buildRustDeskBottomBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(COL_BAR);
-        bar.setPadding(dp(6), dp(4), dp(6), dp(4));
+    /** Clean 5-item labeled thumb-zone bottom bar designed for 9:16 portrait (72dp per tab, >=56dp height). */
+    private LinearLayout buildBottomBar() {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackgroundColor(COL_BAR);
 
-        bar.addView(makeBarIcon(R.drawable.ic_close, I18n.t("Cerrar conexión", "Disconnect"),
-                v -> { cancelReconnect(); disconnectToHome(I18n.t("Sesión finalizada", "Session closed")); }), barIconLp());
+        View topBorder = new View(this);
+        topBorder.setBackgroundColor(COL_HAIRLINE_HI);
+        wrap.addView(topBorder, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1));
 
-        bar.addView(makeBarIcon(R.drawable.ic_display, I18n.t("Pantalla, zoom y calidad", "Display, zoom & quality"),
-                v -> showDisplaySheet()), barIconLp());
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(4), dp(4), dp(4), dp(4));
 
-        bar.addView(makeBarIcon(R.drawable.ic_keyboard, I18n.t("Abrir teclado", "Open keyboard"),
-                v -> toggleSoftKeyboard()), barIconLp());
+        row.addView(makeBarTab(R.drawable.ic_display, I18n.t("Vista", "View"),
+                v -> showDisplaySheet()), barTabLp());
 
-        barModeIcon = makeBarIcon(
+        row.addView(makeBarTab(R.drawable.ic_keyboard, I18n.t("Teclado", "Keys"),
+                v -> toggleSoftKeyboard()), barTabLp());
+
+        LinearLayout modeTab = makeBarTab(
                 prefs.touchMode ? R.drawable.ic_touch : R.drawable.ic_mouse,
-                I18n.t("Modo ratón, táctil y gestos", "Mouse, touch mode & gestures"),
+                prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"),
                 v -> showInputModeSheet());
-        bar.addView(barModeIcon, barIconLp());
+        barModeIcon = (ImageView) modeTab.getChildAt(0);
+        barModeLabel = (TextView) modeTab.getChildAt(1);
+        row.addView(modeTab, barTabLp());
 
-        bar.addView(makeBarIcon(R.drawable.ic_rotate, I18n.t("Girar pantalla", "Rotate screen"),
-                v -> toggleOrientation()), barIconLp());
+        row.addView(makeBarTab(R.drawable.ic_rotate, I18n.t("Girar", "Rotate"),
+                v -> toggleOrientation()), barTabLp());
 
-        bar.addView(makeBarIcon(R.drawable.ic_more, I18n.t("Portapapeles y acciones", "Clipboard & actions"),
-                v -> showMoreActionsSheet()), barIconLp());
+        row.addView(makeBarTab(R.drawable.ic_more, I18n.t("Más", "More"),
+                v -> showMoreActionsSheet()), barTabLp());
 
-        bar.addView(makeBarIcon(R.drawable.ic_expand_more, I18n.t("Ocultar barra (pantalla completa)", "Hide bar (fullscreen)"),
-                v -> setBottomBarVisible(false)), barIconLp());
-
-        return bar;
+        wrap.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)));
+        return wrap;
     }
 
-    /** Exact RustDesk translucent KeyHelpTools bar (`remote_page.dart:995`) floating cleanly over keyboard! */
-    private LinearLayout buildRustDeskKeyHelpBar() {
+    private LinearLayout makeBarTab(int iconRes, String label, View.OnClickListener click) {
+        LinearLayout tab = new LinearLayout(this);
+        tab.setOrientation(LinearLayout.VERTICAL);
+        tab.setGravity(Gravity.CENTER);
+        tab.setPadding(dp(2), dp(6), dp(2), dp(6));
+        tab.setBackground(rippleBox(Color.TRANSPARENT, Color.TRANSPARENT, dp(12)));
+        tab.setContentDescription(label);
+        tab.setOnClickListener(v -> { haptic(v); click.onClick(v); });
+
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(iconRes);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(22), dp(22));
+        ilp.bottomMargin = dp(3);
+        tab.addView(iv, ilp);
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(COL_SECONDARY);
+        tv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tv.setSingleLine(true);
+        tab.addView(tv);
+        return tab;
+    }
+
+    private LinearLayout.LayoutParams barTabLp() {
+        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+    }
+
+    /** Translucent KeyHelpTools bar floating cleanly over soft keyboard. */
+    private LinearLayout buildKeyHelpBar() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackgroundColor(COL_KEYBAR);
-        box.setPadding(dp(6), dp(6), dp(6), dp(6));
+        box.setPadding(dp(8), dp(7), dp(8), dp(7));
 
-        // Row 1: Sticky Ctrl / Alt / Shift / Win + Fn + Pin + ... + Dictate
         HorizontalScrollView r1Scroll = new HorizontalScrollView(this);
         r1Scroll.setHorizontalScrollBarEnabled(false);
         LinearLayout r1 = new LinearLayout(this);
@@ -759,12 +828,11 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         r1Scroll.addView(r1);
         box.addView(r1Scroll);
 
-        // Row 2A: F1..F12
         HorizontalScrollView fnScroll = new HorizontalScrollView(this);
         fnScroll.setHorizontalScrollBarEnabled(false);
         fnKeysRow = new LinearLayout(this);
         fnKeysRow.setOrientation(LinearLayout.HORIZONTAL);
-        fnKeysRow.setPadding(0, dp(5), 0, 0);
+        fnKeysRow.setPadding(0, dp(6), 0, 0);
         for (int i = 1; i <= 12; i++) {
             final int vk = 0x70 + (i - 1);
             fnKeysRow.addView(makeKeyChip("F" + i, false, v -> sendKeyWithMods(vk)));
@@ -773,12 +841,11 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         fnScroll.setVisibility(View.GONE);
         box.addView(fnScroll);
 
-        // Row 2B: Esc, Tab, Arrows, Home, End, Del, PgUp, PgDn, Ctrl+C/V/Z, Alt+Tab, Win+D
         HorizontalScrollView moreScroll = new HorizontalScrollView(this);
         moreScroll.setHorizontalScrollBarEnabled(false);
         moreKeysRow = new LinearLayout(this);
         moreKeysRow.setOrientation(LinearLayout.HORIZONTAL);
-        moreKeysRow.setPadding(0, dp(5), 0, 0);
+        moreKeysRow.setPadding(0, dp(6), 0, 0);
 
         moreKeysRow.addView(makeKeyChip("Esc", false, v -> sendKeyWithMods(VK_ESC)));
         moreKeysRow.addView(makeKeyChip("Tab", false, v -> sendKeyWithMods(VK_TAB)));
@@ -798,7 +865,6 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         moreKeysRow.addView(makeKeyChip("Win+D", false, v -> sendCombo(new int[] { VK_LWIN, 'D' })));
         moreScroll.addView(moreKeysRow);
         box.addView(moreScroll);
-
         return box;
     }
 
@@ -816,7 +882,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     private void setBottomBarVisible(boolean show) {
         bottomBarVisible = show;
-        bottomBar.setVisibility(show ? View.VISIBLE : View.GONE);
+        bottomBarWrap.setVisibility(show ? View.VISIBLE : View.GONE);
         updateFabState();
     }
 
@@ -830,9 +896,10 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         } else {
             floatingFab.setVisibility(View.GONE);
         }
+        applySessionSafeInsets();
     }
 
-    // ==================== RUSTDESK 1024-CHAR SOFT KEYBOARD ENGINE ====================
+    // ==================== 1024-CHAR SOFT KEYBOARD ENGINE ====================
 
     private void toggleSoftKeyboard() {
         if (softKeyboardOpen) closeSoftKeyboard();
@@ -841,7 +908,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     private void openSoftKeyboard() {
         softKeyboardOpen = true;
-        setImmersiveMode(false); // Allow Android IME adjustResize cleanly while typing!
+        setImmersiveMode(false);
         suppressingIme = true;
         lastImeValue = INIT_TEXT;
         hiddenImeInput.setText(INIT_TEXT);
@@ -872,8 +939,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         }
     }
 
-    /** Exact RustDesk `_handleNonIOSSoftKeyboardInput` diffing over the 1024-char buffer! */
-    private void handleRustDeskSoftKeyboardDiff(String newVal) {
+    private void handleSoftKeyboardDiff(String newVal) {
         if (!isControlEnabled()) return;
         String oldVal = lastImeValue;
         lastImeValue = newVal;
@@ -882,7 +948,6 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             int deletes = oldVal.length() - newVal.length();
             for (int i = 0; i < deletes; i++) sendKeyWithMods(0x08);
             if (newVal.length() < 128) {
-                // Re-seed buffer quietly if user deleted ~900 chars in one session
                 suppressingIme = true;
                 lastImeValue = INIT_TEXT;
                 hiddenImeInput.setText(INIT_TEXT);
@@ -890,7 +955,6 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                 suppressingIme = false;
             }
         } else if (newVal.length() > oldVal.length()) {
-            // Find common prefix so swipe/autocorrect replacements also work cleanly!
             int common = 0;
             int minLen = Math.min(oldVal.length(), newVal.length());
             while (common < minLen && oldVal.charAt(common) == newVal.charAt(common)) common++;
@@ -906,52 +970,93 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         }
     }
 
-    /** Clean voice-dictation / draft dialog for writing whole paragraphs with autocorrect. */
     private void showDictateDialog() {
-        final Dialog dlg = createDarkSheetDialog();
-        LinearLayout sheet = buildSheetContainer(I18n.t("Escribir o dictar texto al PC", "Type or dictate to PC"));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+
         final EditText et = makeInput(I18n.t("Usa el micrófono o escribe aquí...", "Use voice mic or type here..."),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        sheet.addView(et, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(54)));
+        content.addView(et, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(54)));
 
+        final Dialog[] holder = new Dialog[1];
         Button send = new Button(this);
-        send.setText(I18n.t("Enviar al PC", "Send to PC"));
+        send.setText(I18n.t("Enviar texto al PC", "Send text to PC"));
         send.setAllCaps(false);
         send.setTextColor(Color.WHITE);
         send.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
         send.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         send.setBackground(rippleBox(COL_CRIMSON, COL_CRIMSON, dp(12)));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50));
-        lp.topMargin = dp(12);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
+        lp.topMargin = dp(14);
         send.setOnClickListener(v -> {
             String txt = et.getText().toString();
             if (!txt.isEmpty()) client.sendUnicodeText(txt);
-            dlg.dismiss();
+            if (holder[0] != null) holder[0].dismiss();
         });
-        sheet.addView(send, lp);
-        dlg.setContentView(sheet);
-        dlg.show();
+        content.addView(send, lp);
+
+        holder[0] = presentBottomSheet(I18n.t("Escribir o dictar al PC", "Type or dictate to PC"), content);
     }
 
-    // ==================== RUSTDESK SHEETS (DISPLAY/ZOOM · MOUSE/TOUCH · MORE) ====================
+    // ==================== FULL-WIDTH 9:16 BOTTOM SHEETS (ZERO FLICKER!) ====================
 
-    /** Exact RustDesk `showOptions` + `MobileCustomScaleControls` slider! */
     private void showDisplaySheet() {
-        final Dialog dlg = createDarkSheetDialog();
-        ScrollView sv = new ScrollView(this);
-        LinearLayout sheet = buildSheetContainer(I18n.t("Pantalla, zoom y calidad", "Display, zoom & quality"));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
 
-        // 1. Scale Slider (100% - 800%) + Fit / Fill quick buttons
-        final TextView scaleLbl = new TextView(this);
-        scaleLbl.setText(I18n.t("Zoom de pantalla: ", "Screen zoom: ")
+        // 1. Video Quality (GPU H.264 4G / Native HD / Lossless RAW)
+        body.addView(makeSectionHeader(I18n.t("Motor de vídeo y calidad", "Video engine & quality")));
+
+        LinearLayout qRow = new LinearLayout(this);
+        qRow.setOrientation(LinearLayout.HORIZONTAL);
+        final Button[] qBtns = new Button[3];
+        final TextView qDesc = new TextView(this);
+        qDesc.setTextColor(COL_SECONDARY);
+        qDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        qDesc.setPadding(dp(2), dp(8), dp(2), dp(16));
+
+        final Runnable syncQuality = () -> {
+            styleSegmentPill(qBtns[0], qualityPreset == BdkClient.QUALITY_4G);
+            styleSegmentPill(qBtns[1], qualityPreset == BdkClient.QUALITY_HD);
+            styleSegmentPill(qBtns[2], qualityPreset == BdkClient.QUALITY_RAW);
+            if (qualityPreset == BdkClient.QUALITY_4G) {
+                qDesc.setText(I18n.t("H.264 GPU a 60 FPS optimizado para datos móviles 4G/5G.",
+                        "60 FPS GPU H.264 optimized for smooth 4G/5G streaming."));
+            } else if (qualityPreset == BdkClient.QUALITY_HD) {
+                qDesc.setText(I18n.t("H.264 GPU a resolución nativa completa del monitor (máxima nitidez).",
+                        "Full native monitor resolution GPU H.264 for sharpest text."));
+            } else {
+                qDesc.setText(I18n.t("Sin pérdida (píxel exacto) ideal para Wi-Fi local y texto fino.",
+                        "Bit-exact lossless tiles for local Wi-Fi precision."));
+            }
+        };
+
+        qBtns[0] = makeSegmentPill("4G H.264", v -> {
+            qualityPreset = BdkClient.QUALITY_4G; client.setQuality(qualityPreset); syncQuality.run();
+        });
+        qBtns[1] = makeSegmentPill("HD Nativo", v -> {
+            qualityPreset = BdkClient.QUALITY_HD; client.setQuality(qualityPreset); syncQuality.run();
+        });
+        qBtns[2] = makeSegmentPill("RAW", v -> {
+            qualityPreset = BdkClient.QUALITY_RAW; client.setQuality(qualityPreset); syncQuality.run();
+        });
+
+        LinearLayout.LayoutParams q1 = new LinearLayout.LayoutParams(0, dp(48), 1f); q1.setMarginEnd(dp(8));
+        LinearLayout.LayoutParams q2 = new LinearLayout.LayoutParams(0, dp(48), 1f); q2.setMarginEnd(dp(8));
+        qRow.addView(qBtns[0], q1);
+        qRow.addView(qBtns[1], q2);
+        qRow.addView(qBtns[2], new LinearLayout.LayoutParams(0, dp(48), 1f));
+        body.addView(qRow);
+        body.addView(qDesc);
+        syncQuality.run();
+
+        // 2. Zoom Slider (100% - 800%) + Fit / Fill
+        final TextView scaleLbl = makeSectionHeader(I18n.t("Zoom de pantalla: ", "Screen zoom: ")
                 + Math.round(surfaceView.getZoom() * 100f) + "%");
-        scaleLbl.setTextColor(COL_TEXT);
-        scaleLbl.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        scaleLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        sheet.addView(scaleLbl);
+        body.addView(scaleLbl);
 
-        SeekBar sb = new SeekBar(this);
-        sb.setMax(70); // 1.0x .. 8.0x in 0.1x steps
+        final SeekBar sb = new SeekBar(this);
+        sb.setMax(70);
         sb.setProgress(Math.max(0, Math.min(70, Math.round((surfaceView.getZoom() - 1.0f) * 10f))));
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
@@ -964,185 +1069,230 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         });
         LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        sblp.topMargin = dp(8); sblp.bottomMargin = dp(10);
-        sheet.addView(sb, sblp);
+        sblp.bottomMargin = dp(10);
+        body.addView(sb, sblp);
 
-        LinearLayout zoomBtns = new LinearLayout(this);
-        zoomBtns.setOrientation(LinearLayout.HORIZONTAL);
-        Button fitB = makeSheetPill(I18n.t("Encajar (100%)", "Fit (100%)"), surfaceView.getZoom() <= 1.15f, v -> {
-            surfaceView.resetZoom(); dlg.dismiss();
+        LinearLayout zoomRow = new LinearLayout(this);
+        zoomRow.setOrientation(LinearLayout.HORIZONTAL);
+        final Dialog[] dlgRef = new Dialog[1];
+        Button fitB = makeSegmentPill(I18n.t("Encajar (100%)", "Fit (100%)"), v -> {
+            surfaceView.resetZoom();
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
         });
-        Button fillB = makeSheetPill(I18n.t("Llenar altura", "Fill height"), surfaceView.getZoom() > 1.15f, v -> {
-            surfaceView.toggleFitOrFill(); dlg.dismiss();
+        styleSegmentPill(fitB, surfaceView.getZoom() <= 1.15f);
+        Button fillB = makeSegmentPill(I18n.t("Llenar altura", "Fill height"), v -> {
+            surfaceView.toggleFitOrFill();
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
         });
-        LinearLayout.LayoutParams zlp1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        zlp1.setMarginEnd(dp(8));
-        zoomBtns.addView(fitB, zlp1);
-        zoomBtns.addView(fillB, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        styleSegmentPill(fillB, surfaceView.getZoom() > 1.15f);
+        LinearLayout.LayoutParams zl1 = new LinearLayout.LayoutParams(0, dp(48), 1f); zl1.setMarginEnd(dp(10));
+        zoomRow.addView(fitB, zl1);
+        zoomRow.addView(fillB, new LinearLayout.LayoutParams(0, dp(48), 1f));
         LinearLayout.LayoutParams zrlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        zrlp.bottomMargin = dp(16);
-        sheet.addView(zoomBtns, zrlp);
+        zrlp.bottomMargin = dp(18);
+        body.addView(zoomRow, zrlp);
 
-        // 2. Quality Preset (4G Auto JPEG / HD Full JPEG / RAW Lossless)
-        TextView qHdr = new TextView(this);
-        qHdr.setText(I18n.t("Calidad de imagen", "Image quality"));
-        qHdr.setTextColor(COL_SECONDARY);
-        qHdr.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        qHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        qHdr.setPadding(0, 0, 0, dp(8));
-        sheet.addView(qHdr);
-
-        LinearLayout qRow = new LinearLayout(this);
-        qRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        qlp.setMarginEnd(dp(6));
-        qRow.addView(makeSheetPill(I18n.t("4G Fluido", "4G Fast"), qualityPreset == BdkClient.QUALITY_4G, v -> {
-            qualityPreset = BdkClient.QUALITY_4G; client.setQuality(qualityPreset); dlg.dismiss();
-        }), qlp);
-        LinearLayout.LayoutParams qlp2 = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        qlp2.setMarginEnd(dp(6));
-        qRow.addView(makeSheetPill("HD Full", qualityPreset == BdkClient.QUALITY_HD, v -> {
-            qualityPreset = BdkClient.QUALITY_HD; client.setQuality(qualityPreset); dlg.dismiss();
-        }), qlp2);
-        qRow.addView(makeSheetPill(I18n.t("Sin pérdida", "Lossless"), qualityPreset == BdkClient.QUALITY_RAW, v -> {
-            qualityPreset = BdkClient.QUALITY_RAW; client.setQuality(qualityPreset); dlg.dismiss();
-        }), new LinearLayout.LayoutParams(0, dp(46), 1f));
-        LinearLayout.LayoutParams qrlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        qrlp.bottomMargin = dp(16);
-        sheet.addView(qRow, qrlp);
-
-        // 3. RustDesk Display Toggles
-        sheet.addView(buildSettingRow(
+        // 3. Live In-Place Toggles (zero dialog flicker!)
+        body.addView(buildLiveToggleRow(
                 I18n.t("Bloquear lienzo", "Lock canvas"),
                 I18n.t("Evita mover o hacer zoom accidentalmente", "Prevent accidental pinch-zoom or pan"),
-                prefs.lockCanvas ? I18n.t("Sí", "On") : I18n.t("No", "Off"),
-                prefs.lockCanvas,
-                v -> {
+                () -> prefs.lockCanvas,
+                () -> {
                     prefs.lockCanvas = !prefs.lockCanvas; prefs.save();
                     surfaceView.applyPrefs(prefs);
-                    dlg.dismiss(); showDisplaySheet();
                 }));
 
-        sheet.addView(buildSettingRow(
-                I18n.t("Mostrar FPS y latencia", "Show FPS & latency badge"),
-                I18n.t("Indicador discreto arriba a la derecha", "Compact corner status badge"),
-                prefs.showTelemetry ? I18n.t("Sí", "On") : I18n.t("No", "Off"),
-                prefs.showTelemetry,
-                v -> {
+        body.addView(buildLiveToggleRow(
+                I18n.t("Indicador FPS y latencia", "FPS & latency badge"),
+                I18n.t("Muestra velocidad real arriba a la derecha", "Compact live telemetry pill"),
+                () -> prefs.showTelemetry,
+                () -> {
                     prefs.showTelemetry = !prefs.showTelemetry; prefs.save();
                     telemetryPill.setVisibility(prefs.showTelemetry ? View.VISIBLE : View.GONE);
-                    dlg.dismiss(); showDisplaySheet();
                 }));
 
-        sv.addView(sheet);
-        dlg.setContentView(sv);
-        dlg.show();
+        dlgRef[0] = presentBottomSheet(I18n.t("Pantalla y calidad", "Display & quality"), body);
     }
 
-    /** Exact RustDesk `GestureHelp`: Mouse Mode vs Touch Mode + Floating Virtual Mouse + Pointer Tuning! */
     private void showInputModeSheet() {
-        final Dialog dlg = createDarkSheetDialog();
-        ScrollView sv = new ScrollView(this);
-        LinearLayout sheet = buildSheetContainer(I18n.t("Control, ratón y gestos", "Control, mouse & gestures"));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
 
-        // Segmented Switch: Mouse Mode vs Touch Mode
+        // 1. Mouse vs Touch Mode Segmented Control (updates hint in place!)
         LinearLayout seg = new LinearLayout(this);
         seg.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, dp(48), 1f);
-        s1.setMarginEnd(dp(8));
-        seg.addView(makeSheetPill(I18n.t("Modo Ratón", "Mouse mode"), !prefs.touchMode, v -> {
-            prefs.touchMode = false; prefs.save();
+        final Button[] modeBtns = new Button[2];
+        final TextView hint = new TextView(this);
+        hint.setTextColor(COL_SECONDARY);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        hint.setLineSpacing(dp(3), 1.0f);
+        hint.setPadding(dp(14), dp(12), dp(14), dp(12));
+        hint.setBackground(box(COL_BG, COL_HAIRLINE, dp(12)));
+
+        final Runnable syncMode = () -> {
+            styleSegmentPill(modeBtns[0], !prefs.touchMode);
+            styleSegmentPill(modeBtns[1], prefs.touchMode);
+            hint.setText(!prefs.touchMode
+                    ? I18n.t("• 1 dedo: mover cursor · Toque: clic izq · 2 dedos toque: clic dcho\n• 2 dedos pellizco/arrastre: zoom y mover · 3 dedos: scroll",
+                             "• 1 finger: move pointer · Tap: click · 2-finger tap: right-click\n• 2-finger pinch/drag: zoom & pan · 3-finger drag: scroll")
+                    : I18n.t("• Toque: clic directo · Mantener: clic dcho · 1 dedo: arrastrar\n• 2 dedos pellizco/arrastre: zoom y mover · 3 dedos: scroll",
+                             "• Tap: direct click · Long-press: right-click · 1-finger: drag\n• 2-finger pinch/drag: zoom & pan · 3-finger drag: scroll"));
             syncInputModeUi();
-            dlg.dismiss(); showInputModeSheet();
-        }), s1);
-        seg.addView(makeSheetPill(I18n.t("Modo Táctil", "Touch mode"), prefs.touchMode, v -> {
-            prefs.touchMode = true; prefs.save();
-            syncInputModeUi();
-            dlg.dismiss(); showInputModeSheet();
-        }), new LinearLayout.LayoutParams(0, dp(48), 1f));
+        };
+
+        modeBtns[0] = makeSegmentPill(I18n.t("Modo Ratón", "Mouse mode"), v -> {
+            prefs.touchMode = false; prefs.save(); syncMode.run();
+        });
+        modeBtns[1] = makeSegmentPill(I18n.t("Modo Táctil", "Touch mode"), v -> {
+            prefs.touchMode = true; prefs.save(); syncMode.run();
+        });
+
+        LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, dp(48), 1f); s1.setMarginEnd(dp(10));
+        seg.addView(modeBtns[0], s1);
+        seg.addView(modeBtns[1], new LinearLayout.LayoutParams(0, dp(48), 1f));
         LinearLayout.LayoutParams seglp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         seglp.bottomMargin = dp(12);
-        sheet.addView(seg, seglp);
+        body.addView(seg, seglp);
 
-        // Concise Gesture Summary for active mode
-        TextView hint = new TextView(this);
-        hint.setText(!prefs.touchMode
-                ? I18n.t("• 1 dedo: mover cursor · Toque: clic · 2 dedos toque: clic dcho\n• 2 dedos pellizco/arrastre: zoom y mover pantalla · 3 dedos: scroll",
-                         "• 1 finger: move cursor · Tap: left-click · 2-finger tap: right-click\n• 2-finger pinch/drag: zoom & pan · 3-finger drag: scroll")
-                : I18n.t("• Toque: clic directo · Mantener pulsado: clic dcho · 1 dedo: arrastrar\n• 2 dedos pellizco/arrastre: zoom y mover pantalla · 3 dedos: scroll",
-                         "• Tap: direct click · Long-press: right-click · 1-finger: drag\n• 2-finger pinch/drag: zoom & pan · 3-finger drag: scroll"));
-        hint.setTextColor(COL_SECONDARY);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        hint.setPadding(dp(12), dp(10), dp(12), dp(10));
-        hint.setBackground(box(COL_BG, COL_HAIRLINE, dp(10)));
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        hlp.bottomMargin = dp(12);
-        sheet.addView(hint, hlp);
+        hlp.bottomMargin = dp(14);
+        body.addView(hint, hlp);
+        syncMode.run();
 
-        sheet.addView(buildSettingRow(
-                I18n.t("Ratón virtual flotante", "Show floating virtual mouse"),
-                I18n.t("Ratón translúcido L / R / rueda sobre la pantalla", "Translucent L / R / wheel mouse overlay"),
-                prefs.showFloatingMouse ? I18n.t("Sí", "On") : I18n.t("No", "Off"),
-                prefs.showFloatingMouse,
-                v -> {
+        // 2. Live In-Place Settings (No cursor-size bloat — native PC cursor only!)
+        body.addView(buildLiveToggleRow(
+                I18n.t("Ratón virtual flotante", "Floating virtual mouse"),
+                I18n.t("Botones L / R / rueda flotantes sobre el escritorio", "Translucent L / R / wheel overlay"),
+                () -> prefs.showFloatingMouse,
+                () -> {
                     prefs.showFloatingMouse = !prefs.showFloatingMouse; prefs.save();
                     if (floatingMouse != null) floatingMouse.setVisibility(prefs.showFloatingMouse ? View.VISIBLE : View.GONE);
-                    dlg.dismiss(); showInputModeSheet();
                 }));
 
-        String[] curLbls = { I18n.t("Normal", "Normal"), I18n.t("Grande", "Large"), "XL" };
-        sheet.addView(buildSettingRow(
-                I18n.t("Tamaño del cursor", "Cursor size"),
-                I18n.t("Alta visibilidad en pantallas pequeñas", "High-contrast pointer visibility"),
-                curLbls[prefs.cursorSize],
-                prefs.cursorSize > 0,
-                v -> {
-                    prefs.cursorSize = (prefs.cursorSize + 1) % 3; prefs.save();
-                    surfaceView.applyPrefs(prefs);
-                    dlg.dismiss(); showInputModeSheet();
-                }));
-
-        String[] spdLbls = { I18n.t("Preciso", "Precise"), I18n.t("Normal", "Normal"), I18n.t("Rápido", "Fast") };
-        sheet.addView(buildSettingRow(
+        final String[] spdLbls = { I18n.t("Preciso", "Precise"), I18n.t("Normal", "Normal"), I18n.t("Rápido", "Fast") };
+        body.addView(buildLiveCycleRow(
                 I18n.t("Velocidad del ratón", "Pointer speed"),
-                I18n.t("Sensibilidad en modo Trackpad", "Trackpad sensitivity"),
-                spdLbls[prefs.pointerSpeed],
-                true,
-                v -> {
+                I18n.t("Sensibilidad en modo Trackpad", "Trackpad pointer gain"),
+                () -> spdLbls[prefs.pointerSpeed],
+                () -> {
                     prefs.pointerSpeed = (prefs.pointerSpeed + 1) % 3; prefs.save();
                     surfaceView.applyPrefs(prefs);
-                    dlg.dismiss(); showInputModeSheet();
                 }));
 
-        sheet.addView(buildSettingRow(
-                I18n.t("Cámara sigue al cursor", "Auto-follow cursor on zoom"),
-                I18n.t("Desplaza la vista automáticamente al llegar al borde", "Glides zoomed viewport with cursor"),
-                prefs.autoFollowCursor ? I18n.t("Sí", "On") : I18n.t("No", "Off"),
-                prefs.autoFollowCursor,
-                v -> {
+        body.addView(buildLiveToggleRow(
+                I18n.t("Cámara sigue al cursor", "Auto-follow cursor"),
+                I18n.t("Desplaza el zoom suavemente al llegar al borde", "Glides zoomed camera with cursor"),
+                () -> prefs.autoFollowCursor,
+                () -> {
                     prefs.autoFollowCursor = !prefs.autoFollowCursor; prefs.save();
                     surfaceView.applyPrefs(prefs);
-                    dlg.dismiss(); showInputModeSheet();
                 }));
 
-        sheet.addView(buildSettingRow(
+        body.addView(buildLiveToggleRow(
                 I18n.t("Barra lateral de scroll", "Edge scroll rail"),
-                I18n.t("Desliza el borde derecho para bajar páginas con 1 dedo", "Right-edge 1-thumb vertical scrolling"),
-                prefs.scrollRail ? I18n.t("Sí", "On") : I18n.t("No", "Off"),
-                prefs.scrollRail,
-                v -> {
+                I18n.t("Desliza el borde derecho para bajar con 1 dedo", "Right-edge 1-thumb scrolling"),
+                () -> prefs.scrollRail,
+                () -> {
                     prefs.scrollRail = !prefs.scrollRail; prefs.save();
                     surfaceView.applyPrefs(prefs);
-                    dlg.dismiss(); showInputModeSheet();
                 }));
 
-        sv.addView(sheet);
-        dlg.setContentView(sv);
-        dlg.show();
+        presentBottomSheet(I18n.t("Control y gestos", "Control & gestures"), body);
+    }
+
+    private void showMoreActionsSheet() {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        final Dialog[] dlgRef = new Dialog[1];
+
+        // 2x2 Quick Action Grid (spacious 54dp cards for 9:16 thumbs)
+        LinearLayout grid1 = new LinearLayout(this);
+        grid1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams gl1 = new LinearLayout.LayoutParams(0, dp(52), 1f); gl1.setMarginEnd(dp(10));
+        grid1.addView(makeGridAction(I18n.t("Enviar texto", "Push clip"), v -> {
+            pushClipboardToPc(); if (dlgRef[0] != null) dlgRef[0].dismiss();
+        }), gl1);
+        grid1.addView(makeGridAction(I18n.t("Traer del PC", "Pull clip"), v -> {
+            client.requestClipboard();
+            announce(I18n.t("Solicitando portapapeles del PC...", "Requesting PC clipboard..."));
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+        }), new LinearLayout.LayoutParams(0, dp(52), 1f));
+        LinearLayout.LayoutParams gr1lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        gr1lp.bottomMargin = dp(10);
+        body.addView(grid1, gr1lp);
+
+        LinearLayout grid2 = new LinearLayout(this);
+        grid2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams gl2 = new LinearLayout.LayoutParams(0, dp(52), 1f); gl2.setMarginEnd(dp(10));
+        grid2.addView(makeGridAction(I18n.t("Ocultar barra", "Hide toolbar"), v -> {
+            setBottomBarVisible(false); if (dlgRef[0] != null) dlgRef[0].dismiss();
+        }), gl2);
+        grid2.addView(makeGridAction(
+                surfaceView.isDragLocked() ? I18n.t("Soltar clic", "Release drag") : I18n.t("Mantener clic", "Hold drag"),
+                v -> {
+                    surfaceView.setDragLocked(!surfaceView.isDragLocked());
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                }), new LinearLayout.LayoutParams(0, dp(52), 1f));
+        LinearLayout.LayoutParams gr2lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        gr2lp.bottomMargin = dp(16);
+        body.addView(grid2, gr2lp);
+
+        // Clean Session & Shortcut Rows
+        body.addView(makeSectionHeader(I18n.t("Atajos y sesión", "Shortcuts & session")));
+
+        body.addView(makeActionRow(
+                keyBarPinned ? I18n.t("Ocultar barra fija de teclas", "Unpin key bar")
+                        : I18n.t("Fijar barra de teclas (Ctrl / Alt / F1-F12)", "Pin key bar (Ctrl / Alt / F1-F12)"),
+                false, v -> {
+                    keyBarPinned = !keyBarPinned;
+                    styleKeyChip(pinToggleBtn, keyBarPinned);
+                    syncKeyHelpBarVisibility();
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                }));
+
+        body.addView(makeActionRow(
+                controlEnabled ? I18n.t("Cambiar a modo solo lectura", "Switch to View-Only")
+                        : I18n.t("Activar control total", "Enable Full Control"),
+                false, v -> {
+                    controlEnabled = !controlEnabled;
+                    announce(controlEnabled ? I18n.t("Control activado", "Control enabled")
+                            : I18n.t("Solo lectura", "View-only"));
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                }));
+
+        body.addView(makeActionRow("Ctrl + Alt + Del", false, v -> {
+            sendCombo(new int[] { VK_CTRL, VK_ALT, VK_DEL });
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+        }));
+
+        body.addView(makeActionRow(I18n.t("Administrador de tareas (Ctrl+Shift+Esc)", "Task Manager (Ctrl+Shift+Esc)"),
+                false, v -> {
+                    sendCombo(new int[] { VK_CTRL, VK_SHIFT, VK_ESC });
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                }));
+
+        body.addView(makeActionRow(I18n.t("Bloquear ordenador (Win+L)", "Lock PC (Win+L)"),
+                false, v -> {
+                    sendCombo(new int[] { VK_LWIN, 'L' });
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                }));
+
+        // Prominent Full-Width Disconnect Button
+        View spacer = new View(this);
+        body.addView(spacer, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(8)));
+
+        body.addView(makeActionRow(I18n.t("Desconectar sesión", "Disconnect session"), true, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            cancelReconnect();
+            disconnectToHome(I18n.t("Sesión finalizada", "Session closed"));
+        }));
+
+        dlgRef[0] = presentBottomSheet(activeDevice != null ? activeDevice.name : "BloodDesk", body);
     }
 
     private void syncInputModeUi() {
@@ -1150,50 +1300,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         if (barModeIcon != null) {
             barModeIcon.setImageResource(prefs.touchMode ? R.drawable.ic_touch : R.drawable.ic_mouse);
         }
-    }
-
-    private void showMoreActionsSheet() {
-        String[] items = new String[] {
-                I18n.t("Enviar portapapeles del móvil → PC", "Send phone clipboard → PC"),
-                I18n.t("Traer portapapeles del PC → móvil", "Pull PC clipboard → phone"),
-                surfaceView.isDragLocked()
-                        ? I18n.t("Soltar botón izquierdo (Arrastrar OFF)", "Release left button (Drag OFF)")
-                        : I18n.t("Mantener clic izquierdo (Arrastrar ON)", "Hold left click (Drag ON)"),
-                controlEnabled
-                        ? I18n.t("Cambiar a modo solo lectura", "Switch to View-Only")
-                        : I18n.t("Reactivar control total", "Enable Full Control"),
-                I18n.t("Mostrar barra fija de teclas (Ctrl / Alt / F1-F12)", "Toggle pinned key bar (Ctrl / Alt / F1-F12)"),
-                "Ctrl + Alt + Del",
-                I18n.t("Administrador de tareas (Ctrl+Shift+Esc)", "Task Manager (Ctrl+Shift+Esc)"),
-                I18n.t("Bloquear ordenador (Win+L)", "Lock PC (Win+L)"),
-                I18n.t("Desconectar", "Disconnect")
-        };
-        showDarkActionSheet(activeDevice != null ? activeDevice.name : "BloodDesk", items, idx -> {
-            if (idx == 0) pushClipboardToPc();
-            else if (idx == 1) {
-                client.requestClipboard();
-                announce(I18n.t("Solicitando portapapeles del PC...", "Requesting PC clipboard..."));
-            } else if (idx == 2) {
-                surfaceView.setDragLocked(!surfaceView.isDragLocked());
-            } else if (idx == 3) {
-                controlEnabled = !controlEnabled;
-                announce(controlEnabled ? I18n.t("Control activado", "Control enabled")
-                        : I18n.t("Solo lectura", "View-only"));
-            } else if (idx == 4) {
-                keyBarPinned = !keyBarPinned;
-                styleKeyChip(pinToggleBtn, keyBarPinned);
-                syncKeyHelpBarVisibility();
-            } else if (idx == 5) {
-                sendCombo(new int[] { VK_CTRL, VK_ALT, VK_DEL });
-            } else if (idx == 6) {
-                sendCombo(new int[] { VK_CTRL, VK_SHIFT, VK_ESC });
-            } else if (idx == 7) {
-                sendCombo(new int[] { VK_LWIN, 'L' });
-            } else if (idx == 8) {
-                cancelReconnect();
-                disconnectToHome(I18n.t("Sesión finalizada", "Session closed"));
-            }
-        });
+        if (barModeLabel != null) {
+            barModeLabel.setText(prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"));
+        }
     }
 
     // ==================== DEVICE LIST & CONNECTION LOGIC ====================
@@ -1232,7 +1341,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             empty.setTextColor(COL_SECONDARY);
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
             empty.setPadding(dp(18), dp(20), dp(18), dp(20));
-            empty.setBackground(box(COL_SURFACE, COL_HAIRLINE, dp(14)));
+            empty.setBackground(box(COL_SURFACE, COL_HAIRLINE, dp(16)));
             savedListContainer.addView(empty);
             return;
         }
@@ -1241,8 +1350,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setPadding(dp(14), dp(14), dp(8), dp(14));
-            card.setBackground(box(COL_SURFACE, COL_HAIRLINE, dp(14)));
+            card.setPadding(dp(16), dp(14), dp(8), dp(14));
+            card.setBackground(box(COL_SURFACE, COL_HAIRLINE, dp(16)));
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             clp.bottomMargin = dp(10);
@@ -1269,7 +1378,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             String netLabel = d.tls ? I18n.t("4G / Internet seguro", "4G / Secure Internet") : I18n.t("Wi-Fi local", "Local Wi-Fi");
             idTv.setText(netLabel + " · " + formatTimeAgo(d.lastUsedMs));
             idTv.setTextColor(COL_SECONDARY);
-            idTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            idTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
             idTv.setSingleLine(true);
             info.addView(idTv);
 
@@ -1294,43 +1403,49 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     }
 
     private void showDeviceMenu(final DeviceStore.SavedDevice d) {
-        showDarkActionSheet(
-                d.name.isEmpty() ? I18n.t("Ordenador guardado", "Saved computer") : d.name,
-                new String[] {
-                        I18n.t("Cambiar nombre", "Rename computer"),
-                        I18n.t("Eliminar de guardados", "Remove from saved")
-                },
-                idx -> {
-                    if (idx == 0) showRenameDialog(d);
-                    else { deviceStore.remove(d.host, d.port); refreshSavedDevices(); }
-                });
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        final Dialog[] dlgRef = new Dialog[1];
+
+        body.addView(makeActionRow(I18n.t("Cambiar nombre", "Rename computer"), false, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showRenameDialog(d);
+        }));
+        body.addView(makeActionRow(I18n.t("Eliminar de guardados", "Remove from saved"), true, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            deviceStore.remove(d.host, d.port);
+            refreshSavedDevices();
+        }));
+
+        dlgRef[0] = presentBottomSheet(
+                d.name.isEmpty() ? I18n.t("Ordenador guardado", "Saved computer") : d.name, body);
     }
 
     private void showRenameDialog(final DeviceStore.SavedDevice d) {
-        final Dialog dlg = createDarkSheetDialog();
-        LinearLayout sheet = buildSheetContainer(I18n.t("Nombre del ordenador", "Computer name"));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
         final EditText input = makeInput(I18n.t("Ej: PC Casa, Oficina...", "e.g. Home PC..."),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
         input.setText(d.name);
-        sheet.addView(input, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)));
+        body.addView(input, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)));
 
+        final Dialog[] dlgRef = new Dialog[1];
         Button saveBtn = new Button(this);
-        saveBtn.setText(I18n.t("Guardar", "Save"));
+        saveBtn.setText(I18n.t("Guardar nombre", "Save name"));
         saveBtn.setAllCaps(false);
         saveBtn.setTextColor(Color.WHITE);
         saveBtn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
         saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        saveBtn.setBackground(rippleBox(COL_CRIMSON, COL_CRIMSON, dp(10)));
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50));
+        saveBtn.setBackground(rippleBox(COL_CRIMSON, COL_CRIMSON, dp(12)));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
         slp.topMargin = dp(14);
         saveBtn.setOnClickListener(v -> {
             deviceStore.rename(d.host, d.port, input.getText().toString());
             refreshSavedDevices();
-            dlg.dismiss();
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
         });
-        sheet.addView(saveBtn, slp);
-        dlg.setContentView(sheet);
-        dlg.show();
+        body.addView(saveBtn, slp);
+        dlgRef[0] = presentBottomSheet(I18n.t("Nombre del ordenador", "Computer name"), body);
     }
 
     private void launchQrScanner() {
@@ -1419,6 +1534,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         pendingDevice = dev;
         qualityPreset = dev.tls ? BdkClient.QUALITY_4G : BdkClient.QUALITY_HD;
         showHomeError(I18n.t("Conectando con ", "Connecting to ") + dev.name + "...");
+        surfaceView.resetDecoder();
         client.disconnect();
         client = new BdkClient(this);
         client.connect(dev.host, dev.port, dev.pin, dev.tls);
@@ -1514,6 +1630,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             syncInputModeUi();
             setBottomBarVisible(true);
             setImmersiveMode(true);
+            applySessionSafeInsets();
             surfaceView.requestFocus();
         });
     }
@@ -1540,20 +1657,39 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     @Override public void onResize(int w, int h) { surfaceView.resizeBitmap(w, h); }
     @Override public void onTile(int x0, int y0, int tw, int th, int[] argb) { surfaceView.blitTile(x0, y0, tw, th, argb); }
     @Override public void onJpegRect(int x, int y, int w, int h, byte[] d, int o, int l) { surfaceView.blitJpegRect(x, y, d, o, l); }
+    @Override public void onH264Frame(int w, int h, boolean isKey, byte[] d, int o, int l) { surfaceView.submitH264Frame(w, h, isKey, d, o, l); }
     @Override public void onFrameComplete(int w, int h, int d, int us, int b) { surfaceView.present(); }
 
     @Override
-    public void onStats(final int fps, final int kbps, final int rttMs, final int lastDirty, final int lastDecodeUs) {
-        final String qTag = qualityPreset == BdkClient.QUALITY_4G ? "4G"
-                : (qualityPreset == BdkClient.QUALITY_HD ? "HD" : "RAW");
-        runOnUiThread(() -> telemetryText.setText(
-                fps + " fps · " + (rttMs > 0 ? rttMs + "ms" : "--") + " · " + kbps + "K · " + qTag));
+    public void onH264FallbackRequested() {
+        runOnUiThread(() -> {
+            if (qualityPreset == BdkClient.QUALITY_HD) {
+                qualityPreset = BdkClient.QUALITY_4G;
+                client.setQuality(BdkClient.QUALITY_4G);
+            } else {
+                qualityPreset = BdkClient.QUALITY_RAW;
+                client.setQuality(BdkClient.QUALITY_RAW);
+            }
+        });
     }
 
     @Override
-    public void onZoomChanged(final float z) {
-        // Subtle readout update without stealing screen space
+    public void onRequestKeyframe() {
+        if (client != null && client.isConnected()) {
+            client.setQuality(qualityPreset);
+        }
     }
+
+    @Override
+    public void onStats(final int fps, final int kbps, final int rttMs, final int lastDirty, final int lastDecodeUs) {
+        final String modeTag = surfaceView.isH264Active()
+                ? (qualityPreset == BdkClient.QUALITY_HD ? "HD" : "H264")
+                : (qualityPreset == BdkClient.QUALITY_RAW ? "RAW" : "JPG");
+        runOnUiThread(() -> telemetryText.setText(
+                fps + " fps · " + (rttMs > 0 ? rttMs + "ms" : "--") + " · " + kbps + "K · " + modeTag));
+    }
+
+    @Override public void onZoomChanged(final float z) {}
 
     @Override
     public void onDisconnected(final String reason) {
@@ -1565,6 +1701,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                 telemetryText.setText(I18n.t("Reconectando ", "Reconnecting ") + reconnectAttempt + "/" + MAX_RECONNECT);
                 final DeviceStore.SavedDevice target = activeDevice;
                 pendingReconnectTask = () -> {
+                    surfaceView.resetDecoder();
                     client = new BdkClient(MainActivity.this);
                     client.connect(target.host, target.port, target.pin, target.tls);
                 };
@@ -1579,6 +1716,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         activeDevice = null;
         closeSoftKeyboard();
         surfaceView.setDragLocked(false);
+        surfaceView.resetDecoder();
         client.disconnect();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
@@ -1613,58 +1751,200 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     @Override public void onFloatingButton(int btn, boolean down) { if (isControlEnabled()) client.sendMouseButton(btn, down); }
     @Override public void onFloatingWheel(int dy) { if (isControlEnabled()) client.sendMouseWheel(dy); }
 
-    // ==================== DARKROOM SHEET & COMPONENT HELPERS ====================
+    // ==================== FULL-WIDTH 9:16 BOTTOM SHEET SYSTEM ====================
 
-    private interface SheetCallback { void onSelect(int index); }
+    private interface BoolGetter { boolean get(); }
+    private interface StrGetter { String get(); }
 
-    private void showDarkActionSheet(String title, String[] items, final SheetCallback cb) {
-        final Dialog dlg = createDarkSheetDialog();
-        ScrollView sv = new ScrollView(this);
-        LinearLayout sheet = buildSheetContainer(title);
+    /**
+     * Presents a true full-width 9:16 darkroom bottom sheet:
+     * - Theme_Translucent_NoTitleBar + MATCH_PARENT window set AFTER setContentView (fixes squished Android dialogs!)
+     * - Full-screen dimmed scrim backdrop (tap outside to dismiss)
+     * - Bounded MaxHeightScrollView (72% screen height) + bottom gesture-bar safe padding
+     * - Crisp header with drag handle + bold title + 48dp circular close button + smooth slide-up entrance
+     */
+    private Dialog presentBottomSheet(String title, View bodyContent) {
+        final Dialog dlg = new Dialog(this, android.R.style.Theme_Translucent_NoTitleBar);
+        dlg.setCanceledOnTouchOutside(true);
 
-        for (int i = 0; i < items.length; i++) {
-            final int idx = i;
-            boolean danger = (i == items.length - 1 && (items[i].contains("Desconectar") || items[i].contains("Disconnect")
-                    || items[i].contains("Eliminar") || items[i].contains("Remove")));
-            Button b = new Button(this);
-            b.setText(items[i]);
-            b.setAllCaps(false);
-            b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            b.setTextColor(danger ? Color.rgb(255, 112, 136) : COL_TEXT);
-            b.setTypeface(Typeface.SANS_SERIF, danger ? Typeface.BOLD : Typeface.NORMAL);
-            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            b.setPadding(dp(16), 0, dp(16), 0);
-            b.setBackground(rippleBox(COL_SURFACE_2, COL_HAIRLINE, dp(12)));
-            b.setOnClickListener(v -> { haptic(v); dlg.dismiss(); cb.onSelect(idx); });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(50));
-            lp.bottomMargin = dp(8);
-            sheet.addView(b, lp);
+        FrameLayout backdrop = new FrameLayout(this);
+        backdrop.setBackgroundColor(Color.argb(172, 0, 0, 0));
+        backdrop.setOnClickListener(v -> dlg.dismiss());
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setClickable(true); // Consume clicks inside sheet so backdrop doesn't dismiss
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(COL_SHEET);
+        bg.setStroke(1, COL_HAIRLINE_HI);
+        float r = dp(24);
+        bg.setCornerRadii(new float[] { r, r, r, r, 0, 0, 0, 0 });
+        sheet.setBackground(bg);
+
+        // Top drag handle pill
+        View handle = new View(this);
+        handle.setBackground(box(Color.argb(95, 255, 255, 255), Color.TRANSPARENT, dp(3)));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(40), dp(4));
+        hlp.gravity = Gravity.CENTER_HORIZONTAL;
+        hlp.topMargin = dp(10);
+        hlp.bottomMargin = dp(8);
+        sheet.addView(handle, hlp);
+
+        // Header row: Bold Title + 48dp Circular Close Button
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(20), dp(4), dp(12), dp(12));
+
+        TextView hdrTitle = new TextView(this);
+        hdrTitle.setText(title);
+        hdrTitle.setTextColor(COL_TEXT);
+        hdrTitle.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        hdrTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        hdrTitle.setSingleLine(true);
+        header.addView(hdrTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        ImageButton closeBtn = new ImageButton(this);
+        closeBtn.setImageResource(R.drawable.ic_close);
+        closeBtn.setContentDescription(I18n.t("Cerrar", "Close"));
+        closeBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        closeBtn.setPadding(dp(11), dp(11), dp(11), dp(11));
+        closeBtn.setBackground(rippleBox(COL_SURFACE_2, COL_HAIRLINE, dp(22)));
+        closeBtn.setOnClickListener(v -> { haptic(v); dlg.dismiss(); });
+        header.addView(closeBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        sheet.addView(header);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(COL_HAIRLINE);
+        sheet.addView(divider, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1));
+
+        // Bounded scrollable content area with safe bottom padding for Android gesture pill
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        MaxHeightScrollView sv = new MaxHeightScrollView(this, (int) (screenH * 0.72f));
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        int botPad = Math.max(dp(24), insetBottomPx + dp(20));
+        inner.setPadding(dp(20), dp(16), dp(20), botPad);
+        inner.addView(bodyContent, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        sv.addView(inner);
+        sheet.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        backdrop.addView(sheet, slp);
+
+        dlg.setContentView(backdrop);
+
+        // CRITICAL: Set MATCH_PARENT AFTER setContentView so Android never squishes sheet width in 9:16!
+        Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            if (Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams lp = w.getAttributes();
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                w.setAttributes(lp);
+            }
         }
-        sv.addView(sheet);
-        dlg.setContentView(sv);
+
+        // Smooth hardware-accelerated slide-up entrance
+        sheet.setTranslationY(dp(56));
+        sheet.setAlpha(0f);
         dlg.show();
+        sheet.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(190L)
+                .setInterpolator(new DecelerateInterpolator(2.0f))
+                .start();
+        return dlg;
     }
 
-    private View buildSettingRow(String title, String sub, String val, boolean active, View.OnClickListener click) {
+    private TextView makeSectionHeader(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(COL_SECONDARY);
+        tv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tv.setPadding(dp(2), 0, dp(2), dp(10));
+        return tv;
+    }
+
+    private Button makeSegmentPill(String label, View.OnClickListener click) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        b.setSingleLine(true);
+        b.setPadding(dp(8), 0, dp(8), 0);
+        b.setOnClickListener(v -> { haptic(v); click.onClick(v); });
+        return b;
+    }
+
+    private void styleSegmentPill(Button b, boolean active) {
+        b.setTextColor(active ? Color.WHITE : COL_SECONDARY);
+        b.setBackground(rippleBox(active ? COL_CRIMSON : COL_SURFACE_2,
+                active ? COL_CRIMSON : COL_HAIRLINE_HI, dp(12)));
+    }
+
+    private Button makeGridAction(String label, View.OnClickListener click) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(COL_TEXT);
+        b.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        b.setSingleLine(true);
+        b.setPadding(dp(12), 0, dp(12), 0);
+        b.setBackground(rippleBox(COL_SURFACE_2, COL_HAIRLINE_HI, dp(14)));
+        b.setOnClickListener(v -> { haptic(v); click.onClick(v); });
+        return b;
+    }
+
+    private Button makeActionRow(String label, boolean danger, View.OnClickListener click) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setGravity(danger ? Gravity.CENTER : (Gravity.START | Gravity.CENTER_VERTICAL));
+        b.setTextColor(danger ? Color.rgb(255, 118, 140) : COL_TEXT);
+        b.setTypeface(Typeface.SANS_SERIF, danger ? Typeface.BOLD : Typeface.NORMAL);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        b.setPadding(dp(16), 0, dp(16), 0);
+        b.setBackground(rippleBox(
+                danger ? COL_CRIMSON_TINT : COL_SURFACE_2,
+                danger ? COL_CRIMSON : COL_HAIRLINE,
+                dp(14)));
+        b.setOnClickListener(v -> { haptic(v); click.onClick(v); });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
+        lp.bottomMargin = dp(8);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private View buildLiveToggleRow(String title, String sub, final BoolGetter state, final Runnable onToggle) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(14), dp(12), dp(12), dp(12));
-        row.setBackground(rippleBox(COL_SURFACE_2, COL_HAIRLINE, dp(12)));
-        row.setOnClickListener(v -> { haptic(v); click.onClick(v); });
+        row.setPadding(dp(16), dp(13), dp(14), dp(13));
+        row.setBackground(rippleBox(COL_SURFACE_2, COL_HAIRLINE, dp(14)));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rlp.bottomMargin = dp(8);
+        rlp.bottomMargin = dp(10);
         row.setLayoutParams(rlp);
 
         LinearLayout txt = new LinearLayout(this);
         txt.setOrientation(LinearLayout.VERTICAL);
+        txt.setPadding(0, 0, dp(12), 0);
         TextView t1 = new TextView(this);
         t1.setText(title);
         t1.setTextColor(COL_TEXT);
         t1.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         txt.addView(t1);
 
         TextView t2 = new TextView(this);
@@ -1674,83 +1954,73 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         txt.addView(t2);
         row.addView(txt, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView pill = new TextView(this);
-        pill.setText(val);
-        pill.setTextColor(active ? Color.WHITE : COL_SECONDARY);
+        final TextView pill = new TextView(this);
         pill.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        pill.setPadding(dp(12), dp(6), dp(12), dp(6));
-        pill.setBackground(box(active ? COL_CRIMSON : COL_BG, active ? COL_CRIMSON : COL_HAIRLINE_HI, dp(8)));
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        pill.setGravity(Gravity.CENTER);
+        pill.setMinWidth(dp(56));
+        pill.setPadding(dp(12), dp(7), dp(12), dp(7));
         row.addView(pill);
+
+        final Runnable sync = () -> {
+            boolean on = state.get();
+            pill.setText(on ? I18n.t("Sí", "On") : I18n.t("No", "Off"));
+            pill.setTextColor(on ? Color.WHITE : COL_SECONDARY);
+            pill.setBackground(box(on ? COL_CRIMSON : COL_BG, on ? COL_CRIMSON : COL_HAIRLINE_HI, dp(10)));
+        };
+        sync.run();
+
+        row.setOnClickListener(v -> {
+            haptic(v);
+            onToggle.run();
+            sync.run();
+        });
         return row;
     }
 
-    private Dialog createDarkSheetDialog() {
-        Dialog dlg = new Dialog(this);
-        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        Window w = dlg.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            w.setGravity(Gravity.BOTTOM);
-            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-        return dlg;
-    }
+    private View buildLiveCycleRow(String title, String sub, final StrGetter label, final Runnable onCycle) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(13), dp(14), dp(13));
+        row.setBackground(rippleBox(COL_SURFACE_2, COL_HAIRLINE, dp(14)));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = dp(10);
+        row.setLayoutParams(rlp);
 
-    private LinearLayout buildSheetContainer(String title) {
-        LinearLayout sheet = new LinearLayout(this);
-        sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setPadding(dp(18), dp(14), dp(18), dp(22));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(COL_SHEET);
-        bg.setStroke(1, COL_HAIRLINE_HI);
-        float r = dp(20);
-        bg.setCornerRadii(new float[] { r, r, r, r, 0, 0, 0, 0 });
-        sheet.setBackground(bg);
+        LinearLayout txt = new LinearLayout(this);
+        txt.setOrientation(LinearLayout.VERTICAL);
+        txt.setPadding(0, 0, dp(12), 0);
+        TextView t1 = new TextView(this);
+        t1.setText(title);
+        t1.setTextColor(COL_TEXT);
+        t1.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        txt.addView(t1);
 
-        View handle = new View(this);
-        handle.setBackground(box(COL_HAIRLINE_HI, COL_HAIRLINE_HI, dp(3)));
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(40), dp(4));
-        hlp.gravity = Gravity.CENTER_HORIZONTAL;
-        hlp.bottomMargin = dp(14);
-        sheet.addView(handle, hlp);
+        TextView t2 = new TextView(this);
+        t2.setText(sub);
+        t2.setTextColor(COL_SECONDARY);
+        t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        txt.addView(t2);
+        row.addView(txt, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView hdr = new TextView(this);
-        hdr.setText(title);
-        hdr.setTextColor(COL_TEXT);
-        hdr.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        hdr.setPadding(dp(2), 0, dp(2), dp(14));
-        sheet.addView(hdr);
-        return sheet;
-    }
+        final TextView pill = new TextView(this);
+        pill.setText(label.get());
+        pill.setTextColor(Color.WHITE);
+        pill.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        pill.setPadding(dp(14), dp(7), dp(14), dp(7));
+        pill.setBackground(box(COL_CRIMSON, COL_CRIMSON, dp(10)));
+        row.addView(pill);
 
-    private Button makeSheetPill(String label, boolean active, View.OnClickListener click) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setAllCaps(false);
-        b.setTextColor(active ? Color.WHITE : COL_SECONDARY);
-        b.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        b.setBackground(rippleBox(active ? COL_CRIMSON : COL_SURFACE_2,
-                active ? COL_CRIMSON : COL_HAIRLINE_HI, dp(10)));
-        b.setOnClickListener(v -> { haptic(v); click.onClick(v); });
-        return b;
-    }
-
-    private ImageButton makeBarIcon(int resId, String desc, View.OnClickListener click) {
-        ImageButton b = new ImageButton(this);
-        b.setImageResource(resId);
-        b.setContentDescription(desc);
-        b.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        b.setPadding(dp(10), dp(10), dp(10), dp(10));
-        b.setBackground(rippleBox(Color.TRANSPARENT, Color.TRANSPARENT, dp(10)));
-        b.setOnClickListener(v -> { haptic(v); click.onClick(v); });
-        return b;
-    }
-
-    private LinearLayout.LayoutParams barIconLp() {
-        return new LinearLayout.LayoutParams(0, dp(44), 1f);
+        row.setOnClickListener(v -> {
+            haptic(v);
+            onCycle.run();
+            pill.setText(label.get());
+        });
+        return row;
     }
 
     private ImageButton makeVectorIconBtn(int resId, int bgCol, String desc, View.OnClickListener click) {
@@ -1758,10 +2028,10 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         b.setImageResource(resId);
         b.setContentDescription(desc);
         b.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        b.setPadding(dp(10), dp(10), dp(10), dp(10));
+        b.setPadding(dp(11), dp(11), dp(11), dp(11));
         b.setBackground(rippleBox(bgCol, bgCol == Color.TRANSPARENT ? Color.TRANSPARENT : COL_HAIRLINE, dp(12)));
         b.setOnClickListener(v -> { haptic(v); click.onClick(v); });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
         lp.setMarginStart(dp(6));
         b.setLayoutParams(lp);
         return b;
@@ -1775,19 +2045,19 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         b.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         b.setMinHeight(0); b.setMinimumHeight(0); b.setMinWidth(0); b.setMinimumWidth(0);
-        b.setPadding(dp(11), dp(6), dp(11), dp(6));
+        b.setPadding(dp(12), dp(7), dp(12), dp(7));
         styleKeyChip(b, active);
         b.setOnClickListener(v -> { haptic(v); click.onClick(v); });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(36));
-        lp.setMarginEnd(dp(5));
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(38));
+        lp.setMarginEnd(dp(6));
         b.setLayoutParams(lp);
         return b;
     }
 
     private void styleKeyChip(Button b, boolean active) {
-        b.setBackground(rippleBox(active ? COL_CRIMSON : Color.argb(140, 38, 41, 54),
-                active ? COL_CRIMSON : COL_HAIRLINE, dp(7)));
+        b.setBackground(rippleBox(active ? COL_CRIMSON : Color.argb(150, 38, 41, 56),
+                active ? COL_CRIMSON : COL_HAIRLINE, dp(8)));
     }
 
     private EditText makeInput(String hint, int inputType) {
@@ -1795,7 +2065,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         et.setHint(hint);
         et.setHintTextColor(COL_MUTED);
         et.setTextColor(COL_TEXT);
-        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         et.setInputType(inputType);
         et.setSingleLine(true);
         et.setPadding(dp(14), dp(10), dp(14), dp(10));

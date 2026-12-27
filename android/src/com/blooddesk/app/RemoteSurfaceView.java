@@ -5,83 +5,105 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.SurfaceTexture;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Choreographer;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.widget.FrameLayout;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * RustDesk-grade hardware-blitted mobile remote viewport:
- * - Direct simultaneous 2-finger pinch-to-zoom + 2-finger pan (no ScaleGestureDetector lockup!)
- * - 3-finger vertical drag smooth scroll (exact RustDesk gesture) + optional right-edge 1-thumb scroll rail
- * - Mouse Mode (1:1 isotropic trackpad, auto-snap cursor into view if off-screen, auto-follow camera,
- *   1-tap left click, 2-finger tap right click, double-tap & hold drag)
- * - Touch Mode (1-tap direct click, double-tap, 1-finger direct drag, animated long-press right click)
- * - VSYNC Choreographer coalesced rendering + native NEON libjpeg-turbo dirty-rect blit
+ * Hardware GPU Zero-Copy Remote Viewport:
+ * - Primary path: Hardware `MediaCodec("video/avc")` decoding directly to a GPU `TextureView` `Surface`
+ *   with `KEY_LOW_LATENCY = 1` (API 30+), dedicated output drain thread, and 120 FPS GPU `Matrix` zoom/pan.
+ * - Fallback path: Lossless `DeflateRaw` tiles or merged Baseline JPEG drawn on the transparent overlay layer.
+ * - Zero artificial giant painted cursor — displays ONLY the crisp native Windows pointer in the video stream.
+ * - Direct simultaneous 2-finger pinch-zoom (1.0x-8.0x) + 2-finger pan + 3-finger smooth scroll + edge rail.
  */
-public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolder.Callback {
+public final class RemoteSurfaceView extends FrameLayout implements TextureView.SurfaceTextureListener {
     public interface InputSink {
         boolean isControlEnabled();
         void onMouseMove(int x, int y, int screenW, int screenH);
         void onMouseButton(int button, boolean down);
         void onMouseWheel(int deltaY);
         void onZoomChanged(float zoom);
+        void onH264FallbackRequested();
+        void onRequestKeyframe();
     }
 
     private static final float MIN_ZOOM = 1.0f;
     private static final float MAX_ZOOM = 8.0f;
 
     private final InputSink sink;
+    private final TextureView videoView;
+    private final OverlayView overlayView;
+    private final Matrix videoMatrix = new Matrix();
+
     private final Paint blitPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private final Paint cursorFill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint cursorOuter = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint cursorInner = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ripplePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint railTrackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint railThumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint lpRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Path cursorPath = new Path();
     private final Rect srcRect = new Rect();
     private final RectF dstRect = new RectF();
     private final RectF railRect = new RectF();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object frameLock = new Object();
-    private final Object surfaceLock = new Object();
+    private final Object codecLock = new Object();
     private final BitmapFactory.Options jpegOpts = new BitmapFactory.Options();
     private final AtomicBoolean vsyncQueued = new AtomicBoolean(false);
     private final Runnable longPressTask;
     private final Choreographer.FrameCallback vsyncCallback;
 
-    private volatile boolean surfaceReady;
+    // Hardware H.264 MediaCodec state
+    private volatile Surface videoSurface;
+    private MediaCodec h264Codec;
+    private Thread drainThread;
+    private volatile boolean drainRunning = false;
+    private volatile boolean h264Mode = false;
+    private int decW = 0;
+    private int decH = 0;
+    private boolean decWaitingKey = true;
+    private long decPtsUs = 0L;
+    private byte[] pendingKeyData;
+    private int pendingKeyW = 0;
+    private int pendingKeyH = 0;
+
+    // Fallback bitmap state (used only in RAW lossless / JPEG fallback mode)
     private Bitmap bitmap;
     private Canvas backCanvas;
-    private int remoteW;
-    private int remoteH;
+    private volatile int remoteW;
+    private volatile int remoteH;
 
     // Mode & preferences
-    private volatile boolean touchMode = false; // false = Mouse/Trackpad, true = Touch
+    private volatile boolean touchMode = false;
     private volatile boolean canvasLocked = false;
     private volatile boolean dragLocked = false;
     private volatile boolean autoFollow = true;
     private volatile boolean scrollRailEnabled = true;
     private volatile boolean hapticsEnabled = true;
     private volatile float pointerGain = 1.0f;
-    private volatile float cursorScale = 1.35f;
 
-    // Cursor in remote pixels
+    // Logical cursor coordinates in remote pixels (never painted as an artificial overlay!)
     private float curPxX = 0f;
     private float curPxY = 0f;
     private boolean cursorInitialized = false;
 
-    // Camera zoom & pan (smoothly interpolated on button clicks, instant 1:1 on pinch/pan)
+    // Camera zoom & pan
     private float zoom = 1.0f;
     private float targetZoom = 1.0f;
     private float panX = 0f;
@@ -90,7 +112,7 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private float targetPanY = 0f;
     private boolean animatingCamera = false;
 
-    // Visual effects
+    // Subtle touch feedback effects
     private float rippleX = -1f;
     private float rippleY = -1f;
     private long rippleTimeMs = 0L;
@@ -102,7 +124,7 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private float railLastY = 0f;
     private float railThumbPos = 0.5f;
 
-    // Multi-touch gesture state (no ScaleGestureDetector lockup!)
+    // Multi-touch gesture state
     private float downX, downY;
     private float lastX, lastY;
     private float prevMidX, prevMidY;
@@ -121,40 +143,93 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private boolean touchDirectDragging;
     private long lastMoveSentMs;
 
+    private final class OverlayView extends View {
+        OverlayView(Context ctx) {
+            super(ctx);
+            setWillNotDraw(false);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int vw = getWidth();
+            int vh = getHeight();
+            if (vw <= 0 || vh <= 0) return;
+
+            if (!h264Mode) {
+                canvas.drawColor(Color.rgb(6, 6, 8));
+                synchronized (frameLock) {
+                    if (bitmap != null && !bitmap.isRecycled() && remoteW > 0 && remoteH > 0) {
+                        computeDstRect(vw, vh, remoteW, remoteH, dstRect);
+                        canvas.drawBitmap(bitmap, srcRect, dstRect, blitPaint);
+                    }
+                }
+            }
+
+            float dens = getResources().getDisplayMetrics().density;
+
+            if (lpProgressActive) {
+                float elapsed = Math.min(1f, (System.currentTimeMillis() - lpStartMs) / 420f);
+                float r = 20f * dens;
+                RectF oval = new RectF(lpX - r, lpY - r, lpX + r, lpY + r);
+                canvas.drawArc(oval, -90f, 360f * elapsed, false, lpRingPaint);
+            }
+
+            long age = System.currentTimeMillis() - rippleTimeMs;
+            if (rippleX >= 0f && age >= 0 && age < 220L) {
+                float t = age / 220f;
+                int alpha = (int) ((1f - t) * 185f);
+                ripplePaint.setColor(Color.argb(alpha, 239, 35, 74));
+                float r = (5f + t * 18f) * dens;
+                canvas.drawCircle(rippleX, rippleY, r, ripplePaint);
+            }
+
+            if (scrollRailEnabled && remoteW > 0 && remoteH > 0) {
+                float rw = 4.5f * dens;
+                float pad = 6f * dens;
+                float rh = Math.min(vh * 0.36f, 180f * dens);
+                float top = (vh - rh) * 0.5f;
+                railRect.set(vw - pad - rw, top, vw - pad, top + rh);
+                canvas.drawRoundRect(railRect, rw, rw, railTrackPaint);
+                float th = Math.max(24f * dens, rh * 0.24f);
+                float ty = top + (rh - th) * railThumbPos;
+                railThumbPaint.setAlpha(scrollingOnRail ? 235 : 105);
+                canvas.drawRoundRect(railRect.left, ty, railRect.right, ty + th, rw, rw, railThumbPaint);
+            }
+        }
+    }
+
     public RemoteSurfaceView(Context ctx, InputSink sink) {
         super(ctx);
         this.sink = sink;
         this.jpegOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-
-        cursorFill.setStyle(Paint.Style.FILL);
-        cursorFill.setColor(Color.WHITE);
-        cursorOuter.setStyle(Paint.Style.STROKE);
-        cursorOuter.setStrokeWidth(3.6f);
-        cursorOuter.setColor(Color.rgb(10, 10, 14));
-        cursorOuter.setStrokeJoin(Paint.Join.ROUND);
-        cursorInner.setStyle(Paint.Style.STROKE);
-        cursorInner.setStrokeWidth(1.8f);
-        cursorInner.setColor(Color.rgb(217, 20, 58));
-        cursorInner.setStrokeJoin(Paint.Join.ROUND);
+        setBackgroundColor(Color.rgb(6, 6, 8));
 
         ripplePaint.setStyle(Paint.Style.STROKE);
-        ripplePaint.setStrokeWidth(3.2f);
+        ripplePaint.setStrokeWidth(2.8f);
         lpRingPaint.setStyle(Paint.Style.STROKE);
-        lpRingPaint.setStrokeWidth(4.5f);
+        lpRingPaint.setStrokeWidth(4.0f);
         lpRingPaint.setColor(Color.rgb(239, 35, 74));
 
         railTrackPaint.setStyle(Paint.Style.FILL);
-        railTrackPaint.setColor(Color.argb(72, 25, 27, 36));
+        railTrackPaint.setColor(Color.argb(64, 25, 27, 36));
         railThumbPaint.setStyle(Paint.Style.FILL);
-        railThumbPaint.setColor(Color.argb(155, 217, 20, 58));
+        railThumbPaint.setColor(Color.argb(145, 217, 20, 58));
+
+        videoView = new TextureView(ctx);
+        videoView.setSurfaceTextureListener(this);
+        videoView.setOpaque(false);
+        addView(videoView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        overlayView = new OverlayView(ctx);
+        addView(overlayView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
         this.vsyncCallback = frameTimeNanos -> {
             vsyncQueued.set(false);
             boolean keep = false;
             if (animatingCamera) {
-                zoom += (targetZoom - zoom) * 0.36f;
-                panX += (targetPanX - panX) * 0.36f;
-                panY += (targetPanY - panY) * 0.36f;
+                zoom += (targetZoom - zoom) * 0.38f;
+                panX += (targetPanX - panX) * 0.38f;
+                panY += (targetPanY - panY) * 0.38f;
                 if (Math.abs(targetZoom - zoom) < 0.01f
                         && Math.abs(targetPanX - panX) < 1f
                         && Math.abs(targetPanY - panY) < 1f) {
@@ -167,13 +242,12 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
                 }
                 sink.onZoomChanged(zoom);
             }
-            if (lpProgressActive || (rippleX >= 0f && System.currentTimeMillis() - rippleTimeMs < 240L)) {
+            if (lpProgressActive || (rippleX >= 0f && System.currentTimeMillis() - rippleTimeMs < 220L)) {
                 keep = true;
             }
-            drawFrameLocked();
-            if (keep && surfaceReady) {
-                requestRender();
-            }
+            applyVideoTransformOnUi();
+            overlayView.invalidate();
+            if (keep) requestRender();
         };
 
         this.longPressTask = () -> {
@@ -187,7 +261,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
             }
         };
 
-        getHolder().addCallback(this);
         setFocusable(true);
         setFocusableInTouchMode(true);
     }
@@ -199,12 +272,12 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         this.scrollRailEnabled = p.scrollRail;
         this.hapticsEnabled = p.haptics;
         this.pointerGain = p.pointerGainMultiplier();
-        this.cursorScale = p.cursorScaleFactor();
         requestRender();
     }
 
     public boolean isTouchMode() { return touchMode; }
     public float getZoom() { return zoom; }
+    public boolean isH264Active() { return h264Mode; }
 
     public void setDragLocked(boolean locked) {
         if (this.dragLocked != locked) {
@@ -216,7 +289,208 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
 
     public boolean isDragLocked() { return dragLocked; }
 
-    /** Moves cursor directly from the Floating Virtual Mouse widget (screen-view coordinates). */
+    /** Releases hardware MediaCodec cleanly on disconnect or activity destroy. */
+    public void resetDecoder() {
+        synchronized (codecLock) {
+            releaseCodecLocked();
+            pendingKeyData = null;
+            pendingKeyW = 0;
+            pendingKeyH = 0;
+            h264Mode = false;
+        }
+        requestRender();
+    }
+
+    /** Zero-copy GPU decode entry point called directly from BdkClient RX thread. */
+    public void submitH264Frame(int w, int h, boolean isKey, byte[] data, int off, int len) {
+        if (remoteW != w || remoteH != h) {
+            float nx = (remoteW > 0 && cursorInitialized) ? (curPxX / remoteW) : 0.5f;
+            float ny = (remoteH > 0 && cursorInitialized) ? (curPxY / remoteH) : 0.5f;
+            remoteW = w;
+            remoteH = h;
+            curPxX = nx * w;
+            curPxY = ny * h;
+            cursorInitialized = true;
+        }
+
+        boolean switchedToH264 = !h264Mode;
+        h264Mode = true;
+
+        synchronized (codecLock) {
+            if (videoSurface == null) {
+                if (isKey) {
+                    pendingKeyData = Arrays.copyOfRange(data, off, off + len);
+                    pendingKeyW = w;
+                    pendingKeyH = h;
+                }
+                return;
+            }
+            if (h264Codec == null || decW != w || decH != h) {
+                if (!isKey) return; // Wait for clean SPS+PPS+IDR on resolution switch
+                if (!startCodecLocked(w, h, data, off, len)) {
+                    h264Mode = false;
+                    sink.onH264FallbackRequested();
+                    return;
+                }
+                switchedToH264 = true;
+            }
+            if (decWaitingKey) {
+                if (!isKey) return;
+                decWaitingKey = false;
+            }
+            feedCodecLocked(data, off, len, isKey);
+        }
+
+        if (switchedToH264) {
+            requestRender();
+        }
+    }
+
+    private static void extractAndSetCsd(MediaFormat fmt, byte[] data, int off, int len) {
+        int end = off + len;
+        int i = off;
+        while (i + 4 < end) {
+            int sc = 0;
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) sc = 4;
+            else if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) sc = 3;
+            if (sc == 0) { i++; continue; }
+            int ntype = data[i + sc] & 0x1F;
+            int next = i + sc + 1;
+            while (next + 3 < end) {
+                if (data[next] == 0 && data[next + 1] == 0 &&
+                        (data[next + 2] == 1 || (data[next + 2] == 0 && data[next + 3] == 1))) {
+                    break;
+                }
+                next++;
+            }
+            if (next + 3 >= end) next = end;
+            if (ntype == 7) {
+                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(Arrays.copyOfRange(data, i, next)));
+            } else if (ntype == 8) {
+                fmt.setByteBuffer("csd-1", ByteBuffer.wrap(Arrays.copyOfRange(data, i, next)));
+            }
+            i = next;
+        }
+    }
+
+    private boolean startCodecLocked(int w, int h, byte[] keyData, int keyOff, int keyLen) {
+        releaseCodecLocked();
+        if (videoSurface == null) return false;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            MediaCodec codec = null;
+            try {
+                codec = MediaCodec.createDecoderByType("video/avc");
+                MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", w, h);
+                if (keyData != null && keyLen > 8) {
+                    extractAndSetCsd(fmt, keyData, keyOff, keyLen);
+                }
+                if (attempt == 0) {
+                    fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(512 * 1024, w * h / 2));
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                    }
+                }
+                codec.configure(fmt, videoSurface, null, 0);
+                codec.start();
+                h264Codec = codec;
+                decW = w;
+                decH = h;
+                decWaitingKey = true;
+                decPtsUs = 0L;
+                startDrainThreadLocked(codec);
+                return true;
+            } catch (Throwable t) {
+                if (codec != null) {
+                    try { codec.release(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        releaseCodecLocked();
+        return false;
+    }
+
+    private void feedCodecLocked(byte[] data, int off, int len, boolean isKey) {
+        MediaCodec codec = h264Codec;
+        if (codec == null) return;
+        try {
+            int inIdx = codec.dequeueInputBuffer(12_000L);
+            if (inIdx >= 0) {
+                ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                if (inBuf != null && inBuf.capacity() >= len) {
+                    inBuf.clear();
+                    inBuf.put(data, off, len);
+                    decPtsUs += 16_667L;
+                    int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                    codec.queueInputBuffer(inIdx, 0, len, decPtsUs, flags);
+                } else {
+                    codec.queueInputBuffer(inIdx, 0, 0, 0L, 0);
+                }
+            }
+        } catch (Throwable t) {
+            releaseCodecLocked();
+            decWaitingKey = true;
+        }
+    }
+
+    private void startDrainThreadLocked(final MediaCodec codec) {
+        drainRunning = true;
+        drainThread = new Thread(() -> {
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            while (drainRunning) {
+                try {
+                    int outIdx = codec.dequeueOutputBuffer(info, 8_000L);
+                    if (outIdx >= 0) {
+                        // Render immediately to GPU TextureView Surface (zero-copy!)
+                        codec.releaseOutputBuffer(outIdx, true);
+                    }
+                } catch (Throwable ignored) {
+                    break;
+                }
+            }
+        }, "blooddesk-vdec-out");
+        drainThread.setPriority(Thread.MAX_PRIORITY);
+        drainThread.start();
+    }
+
+    private void releaseCodecLocked() {
+        drainRunning = false;
+        Thread dt = drainThread;
+        drainThread = null;
+        if (dt != null) {
+            dt.interrupt();
+            try { dt.join(30L); } catch (InterruptedException ignored) {}
+        }
+        MediaCodec c = h264Codec;
+        h264Codec = null;
+        decW = 0;
+        decH = 0;
+        decWaitingKey = true;
+        if (c != null) {
+            try { c.stop(); } catch (Throwable ignored) {}
+            try { c.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void applyVideoTransformOnUi() {
+        int vw = getWidth();
+        int vh = getHeight();
+        if (vw <= 0 || vh <= 0 || remoteW <= 0 || remoteH <= 0) return;
+        computeDstRect(vw, vh, remoteW, remoteH, dstRect);
+        if (h264Mode && videoView.isAvailable()) {
+            videoView.setVisibility(View.VISIBLE);
+            float sx = dstRect.width() / (float) vw;
+            float sy = dstRect.height() / (float) vh;
+            videoMatrix.reset();
+            videoMatrix.setScale(sx, sy);
+            videoMatrix.postTranslate(dstRect.left, dstRect.top);
+            videoView.setTransform(videoMatrix);
+        } else if (!h264Mode) {
+            videoView.setVisibility(View.INVISIBLE);
+        }
+    }
+
     public void moveCursorFromOverlay(float viewX, float viewY) {
         if (remoteW <= 0 || remoteH <= 0 || dstRect.width() <= 0f || dstRect.height() <= 0f) return;
         mapDirectPoint(viewX, viewY);
@@ -234,7 +508,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         zoomToCursor(next);
     }
 
-    /** Toggles Fit (1.0x) <-> Fill Screen (readable ultrawide height!). */
     public void toggleFitOrFill() {
         if (zoom > 1.15f) resetZoom();
         else zoomToCursor(computeFillZoom());
@@ -296,24 +569,34 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     }
 
     public void resizeBitmap(int w, int h) {
+        float nx = (remoteW > 0 && cursorInitialized) ? (curPxX / remoteW) : 0.5f;
+        float ny = (remoteH > 0 && cursorInitialized) ? (curPxY / remoteH) : 0.5f;
+        remoteW = w;
+        remoteH = h;
+        curPxX = nx * w;
+        curPxY = ny * h;
+        cursorInitialized = true;
+        if (!h264Mode) {
+            ensureFallbackBitmap(w, h);
+        }
+        requestRender();
+    }
+
+    private void ensureFallbackBitmap(int w, int h) {
         synchronized (frameLock) {
-            if (bitmap == null || remoteW != w || remoteH != h) {
-                float nx = (remoteW > 0 && cursorInitialized) ? (curPxX / remoteW) : 0.5f;
-                float ny = (remoteH > 0 && cursorInitialized) ? (curPxY / remoteH) : 0.5f;
+            if (bitmap == null || bitmap.isRecycled() || bitmap.getWidth() != w || bitmap.getHeight() != h) {
                 if (bitmap != null) bitmap.recycle();
                 bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
                 backCanvas = new Canvas(bitmap);
-                remoteW = w;
-                remoteH = h;
                 srcRect.set(0, 0, w, h);
-                curPxX = nx * w;
-                curPxY = ny * h;
-                cursorInitialized = true;
             }
         }
     }
 
     public void blitTile(int x0, int y0, int tw, int th, int[] argb) {
+        h264Mode = false;
+        if (remoteW <= 0 || remoteH <= 0) return;
+        ensureFallbackBitmap(remoteW, remoteH);
         synchronized (frameLock) {
             if (bitmap != null && !bitmap.isRecycled() && x0 + tw <= remoteW && y0 + th <= remoteH) {
                 bitmap.setPixels(argb, 0, tw, x0, y0, tw, th);
@@ -322,6 +605,9 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     }
 
     public void blitJpegRect(int x, int y, byte[] data, int off, int len) {
+        h264Mode = false;
+        if (remoteW <= 0 || remoteH <= 0) return;
+        ensureFallbackBitmap(remoteW, remoteH);
         Bitmap decoded = BitmapFactory.decodeByteArray(data, off, len, jpegOpts);
         if (decoded == null) return;
         try {
@@ -336,11 +622,10 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     }
 
     public void present() {
-        requestRender();
+        if (!h264Mode) requestRender();
     }
 
     private void requestRender() {
-        if (!surfaceReady) return;
         if (vsyncQueued.compareAndSet(false, true)) {
             mainHandler.post(() -> Choreographer.getInstance().postFrameCallback(vsyncCallback));
         }
@@ -359,85 +644,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         }
     }
 
-    private void drawFrameLocked() {
-        if (!surfaceReady) return;
-        synchronized (surfaceLock) {
-            if (!surfaceReady) return;
-            SurfaceHolder holder = getHolder();
-            Canvas canvas = null;
-            try {
-                canvas = holder.lockHardwareCanvas();
-                if (canvas == null) return;
-                int vw = canvas.getWidth();
-                int vh = canvas.getHeight();
-                canvas.drawColor(Color.rgb(6, 6, 8));
-
-                synchronized (frameLock) {
-                    if (bitmap != null && !bitmap.isRecycled() && remoteW > 0 && remoteH > 0) {
-                        computeDstRect(vw, vh, remoteW, remoteH, dstRect);
-                        canvas.drawBitmap(bitmap, srcRect, dstRect, blitPaint);
-
-                        float dens = getResources().getDisplayMetrics().density;
-
-                        if (!touchMode || dragLocked) {
-                            float cx = dstRect.left + (curPxX / remoteW) * dstRect.width();
-                            float cy = dstRect.top + (curPxY / remoteH) * dstRect.height();
-                            float s = dens * cursorScale;
-                            cursorPath.reset();
-                            cursorPath.moveTo(cx, cy);
-                            cursorPath.lineTo(cx, cy + 16f * s);
-                            cursorPath.lineTo(cx + 4.8f * s, cy + 12.2f * s);
-                            cursorPath.lineTo(cx + 9.2f * s, cy + 17.5f * s);
-                            cursorPath.lineTo(cx + 11.6f * s, cy + 15.8f * s);
-                            cursorPath.lineTo(cx + 7.4f * s, cy + 10.6f * s);
-                            cursorPath.lineTo(cx + 12.6f * s, cy + 10.6f * s);
-                            cursorPath.close();
-
-                            cursorInner.setColor(dragLocked ? Color.rgb(16, 185, 129) : Color.rgb(217, 20, 58));
-                            canvas.drawPath(cursorPath, cursorOuter);
-                            canvas.drawPath(cursorPath, cursorFill);
-                            canvas.drawPath(cursorPath, cursorInner);
-                        }
-
-                        if (lpProgressActive) {
-                            float elapsed = Math.min(1f, (System.currentTimeMillis() - lpStartMs) / 420f);
-                            float r = 22f * dens;
-                            RectF oval = new RectF(lpX - r, lpY - r, lpX + r, lpY + r);
-                            canvas.drawArc(oval, -90f, 360f * elapsed, false, lpRingPaint);
-                        }
-
-                        long age = System.currentTimeMillis() - rippleTimeMs;
-                        if (rippleX >= 0f && age >= 0 && age < 240L) {
-                            float t = age / 240f;
-                            int alpha = (int) ((1f - t) * 210f);
-                            ripplePaint.setColor(Color.argb(alpha, 239, 35, 74));
-                            float r = (6f + t * 22f) * dens;
-                            canvas.drawCircle(rippleX, rippleY, r, ripplePaint);
-                        }
-
-                        if (scrollRailEnabled && vw > 0 && vh > 0) {
-                            float rw = 5f * dens;
-                            float pad = 6f * dens;
-                            float rh = Math.min(vh * 0.40f, 200f * dens);
-                            float top = (vh - rh) * 0.5f;
-                            railRect.set(vw - pad - rw, top, vw - pad, top + rh);
-                            canvas.drawRoundRect(railRect, rw, rw, railTrackPaint);
-                            float th = Math.max(26f * dens, rh * 0.24f);
-                            float ty = top + (rh - th) * railThumbPos;
-                            railThumbPaint.setAlpha(scrollingOnRail ? 235 : 115);
-                            canvas.drawRoundRect(railRect.left, ty, railRect.right, ty + th, rw, rw, railThumbPaint);
-                        }
-                    }
-                }
-            } catch (IllegalStateException ignored) {
-            } finally {
-                if (canvas != null) {
-                    try { holder.unlockCanvasAndPost(canvas); } catch (IllegalStateException ignored) {}
-                }
-            }
-        }
-    }
-
     private void computeDstRect(int vw, int vh, int rw, int rh, RectF out) {
         float baseScale = Math.min((float) vw / rw, (float) vh / rh);
         float dw = rw * baseScale * zoom;
@@ -451,7 +657,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         out.set(left, top, left + dw, top + dh);
     }
 
-    /** RustDesk remote_input.dart:404 — if cursor is off-screen when starting a Mouse drag, bring it to visible center! */
     private void snapCursorIntoViewIfOffscreen() {
         if (dstRect.width() <= 0f || remoteW <= 0 || remoteH <= 0) return;
         float cx = dstRect.left + (curPxX / remoteW) * dstRect.width();
@@ -535,7 +740,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
             lpProgressActive = false;
 
             if (!touchMode && sink.isControlEnabled() && (downTimeMs - lastTapUpMs) < 260L) {
-                // RustDesk Mouse Mode: double-tap & hold -> left click-and-drag!
                 doubleTapDragging = true;
                 sink.onMouseButton(0, true);
                 haptic(HapticFeedbackConstants.KEYBOARD_TAP);
@@ -584,7 +788,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
                     if (!touchMode) {
                         snapCursorIntoViewIfOffscreen();
                     } else if (sink.isControlEnabled()) {
-                        // RustDesk Touch Mode: 1-finger drag = Left button down & drag!
                         touchDirectDragging = true;
                         sink.onMouseButton(0, true);
                     }
@@ -603,15 +806,13 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
                         curPxY = Math.max(0f, Math.min(remoteH - 1f, curPxY + dy * scale));
                         autoFollowIfZoomed();
                         throttledCursorSend();
-                        requestRender();
+                        if (zoom > 1.05f && autoFollow) requestRender();
                     } else {
                         mapDirectPoint(x, y);
                         throttledCursorSend();
-                        requestRender();
                     }
                 }
             } else if (count == 2 && !threeFingerUsed) {
-                // EXACT RustDesk onTwoFingerScaleUpdate: simultaneous focal Pinch-Zoom + 2-Finger Pan!
                 float midX = (ev.getX(0) + ev.getX(1)) * 0.5f;
                 float midY = (ev.getY(0) + ev.getY(1)) * 0.5f;
                 float span = (float) Math.hypot(ev.getX(1) - ev.getX(0), ev.getY(1) - ev.getY(0));
@@ -622,7 +823,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
 
                 if (!canvasLocked && twoFingerTravel > 6f * dens) {
                     float factor = (prevSpan > 20f * dens && span > 20f * dens) ? (span / prevSpan) : 1.0f;
-                    // Dampen tiny accidental zoom jitter while panning cleanly
                     if (Math.abs(factor - 1.0f) < 0.008f) factor = 1.0f;
                     float nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom * factor));
                     if (nextZoom <= 1.02f && factor < 1.0f) {
@@ -649,7 +849,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
                 }
                 prevMidX = midX; prevMidY = midY; prevSpan = span;
             } else if (count >= 3 && sink.isControlEnabled()) {
-                // EXACT RustDesk onThreeFingerVerticalDragUpdate: smooth Mouse Wheel Scroll!
                 float y3 = (ev.getY(0) + ev.getY(1) + ev.getY(2)) / 3f;
                 float dy = y3 - threeFingerY;
                 threeFingerY = y3;
@@ -667,13 +866,11 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
             if (count == 2 && !threeFingerUsed && twoFingerTravel < 18f * dens
                     && sink.isControlEnabled()
                     && (System.currentTimeMillis() - twoFingerDownMs) < 280L) {
-                // RustDesk 2-finger tap -> Right Click!
                 haptic(HapticFeedbackConstants.KEYBOARD_TAP);
                 sink.onMouseButton(1, true);
                 sink.onMouseButton(1, false);
                 triggerRipple();
             } else if (count == 3) {
-                // Re-anchor 2-finger midpoint when lifting 3rd finger so viewport never jumps!
                 int lifted = ev.getActionIndex();
                 int i0 = lifted == 0 ? 1 : 0;
                 int i1 = lifted == 2 ? 1 : 2;
@@ -728,15 +925,57 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         sink.onMouseMove(rx, ry, remoteW, remoteH);
     }
 
-    @Override public void surfaceCreated(SurfaceHolder holder) { surfaceReady = true; requestRender(); }
-    @Override public void surfaceChanged(SurfaceHolder holder, int f, int w, int h) {
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
         if (w > h && zoom > 1.05f) {
             zoom = 1.0f; targetZoom = 1.0f; panX = 0f; panY = 0f; targetPanX = 0f; targetPanY = 0f;
             sink.onZoomChanged(1.0f);
         }
         requestRender();
     }
-    @Override public void surfaceDestroyed(SurfaceHolder holder) {
-        synchronized (surfaceLock) { surfaceReady = false; }
+
+    @Override
+    public void onSurfaceTextureAvailable(SurfaceTexture st, int width, int height) {
+        boolean needKeyRequest = false;
+        synchronized (codecLock) {
+            videoSurface = new Surface(st);
+            if (pendingKeyData != null && pendingKeyW > 0 && pendingKeyH > 0) {
+                byte[] k = pendingKeyData;
+                int kw = pendingKeyW, kh = pendingKeyH;
+                pendingKeyData = null;
+                if (startCodecLocked(kw, kh, k, 0, k.length)) {
+                    decWaitingKey = false;
+                    feedCodecLocked(k, 0, k.length, true);
+                } else {
+                    h264Mode = false;
+                    sink.onH264FallbackRequested();
+                }
+            } else if (h264Mode && h264Codec == null) {
+                needKeyRequest = true;
+            }
+        }
+        if (needKeyRequest) sink.onRequestKeyframe();
+        requestRender();
     }
+
+    @Override
+    public void onSurfaceTextureSizeChanged(SurfaceTexture st, int width, int height) {
+        requestRender();
+    }
+
+    @Override
+    public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+        synchronized (codecLock) {
+            releaseCodecLocked();
+            if (videoSurface != null) {
+                videoSurface.release();
+                videoSurface = null;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public void onSurfaceTextureUpdated(SurfaceTexture st) {}
 }

@@ -34,6 +34,7 @@ public final class BdkClient {
     public static final int KIND_TILE_DELTA = 11;
     public static final int KIND_JPEG_FRAME = 12;
     public static final int KIND_FRAME_ACK = 13;
+    public static final int KIND_H264_FRAME = 14;
     public static final int KIND_MOUSE_MOVE = 20;
     public static final int KIND_MOUSE_BUTTON = 21;
     public static final int KIND_MOUSE_WHEEL = 22;
@@ -66,6 +67,7 @@ public final class BdkClient {
         void onResize(int width, int height);
         void onTile(int x0, int y0, int tw, int th, int[] argbBuf);
         void onJpegRect(int x, int y, int w, int h, byte[] data, int off, int len);
+        void onH264Frame(int w, int h, boolean isKey, byte[] data, int off, int len);
         void onFrameComplete(int width, int height, int dirtyTiles, int decodeUs, int wireBytes);
     }
 
@@ -380,11 +382,22 @@ public final class BdkClient {
                     for (int i = 0; i < 8; i++) sentNs |= ((long) (data[16 + i] & 0xFF)) << (i * 8);
                     long rttNs = Math.max(0L, System.nanoTime() - sentNs);
                     lastRttMs = (int) Math.max(1L, Math.round(rttNs / 1_000_000.0));
+                } else if (kind == KIND_H264_FRAME) {
+                    sendFrameAck(pktSeq);
+                    long t0 = System.nanoTime();
+                    boolean ok = decodeH264Frame(data, 16, plen, listener);
+                    int decodeUs = (int) ((System.nanoTime() - t0) / 1000L);
+                    if (ok) {
+                        frames++;
+                        lastDirty = 1;
+                        lastDecodeUs = decodeUs;
+                        if (listener != null) listener.onFrameComplete(fbW, fbH, 1, decodeUs, data.length);
+                    }
                 } else if (kind == KIND_JPEG_FRAME) {
+                    sendFrameAck(pktSeq);
                     long t0 = System.nanoTime();
                     int rects = decodeJpegFrame(data, 16, plen, listener);
                     int decodeUs = (int) ((System.nanoTime() - t0) / 1000L);
-                    sendFrameAck(pktSeq);
                     if (rects >= 0) {
                         frames++;
                         lastDirty = rects;
@@ -392,10 +405,10 @@ public final class BdkClient {
                         if (listener != null) listener.onFrameComplete(fbW, fbH, rects, decodeUs, data.length);
                     }
                 } else if (kind == KIND_KEYFRAME || kind == KIND_TILE_DELTA) {
+                    sendFrameAck(pktSeq);
                     long t0 = System.nanoTime();
                     int dirty = decodeTileFrame(data, 16, plen, listener);
                     int decodeUs = (int) ((System.nanoTime() - t0) / 1000L);
-                    sendFrameAck(pktSeq);
                     if (dirty >= 0) {
                         frames++;
                         lastDirty = dirty;
@@ -462,6 +475,23 @@ public final class BdkClient {
         if (gotAccept == null || !gotAccept.equals(expectedAccept)) {
             throw new IOException("Invalid Sec-WebSocket-Accept header");
         }
+    }
+
+    /** Dispatches a hardware Annex-B H.264 access unit (`PacketKind.H264Frame = 14`). */
+    public boolean decodeH264Frame(byte[] buf, int off, int len, TileSink sink) {
+        if (len < 10) return false;
+        int w = getU16LE(buf, off);
+        int h = getU16LE(buf, off + 2);
+        boolean isKey = (buf[off + 4] & 1) != 0;
+        int nlen = getU32LE(buf, off + 6);
+        if (w <= 0 || h <= 0 || nlen <= 0 || 10 + nlen > len) return false;
+        if (fbW != w || fbH != h) {
+            fbW = w;
+            fbH = h;
+            if (sink != null) sink.onResize(w, h);
+        }
+        if (sink != null) sink.onH264Frame(w, h, isKey, buf, off + 10, nlen);
+        return true;
     }
 
     /** Decodes a merged dirty-rect Baseline JPEG frame (`PacketKind.JpegFrame = 12`). */

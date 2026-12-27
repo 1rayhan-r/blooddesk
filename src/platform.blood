@@ -49,6 +49,18 @@ extern service NativeHost {
         @ptr mut dst: [u8],
         dst_cap: u64,
     ) -> i32 = "bd_rgba_downscale_2x"
+    fn h264_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> i32 = "bd_h264_init"
+    fn h264_encode_rgba(
+        @ptr rgba: [u8],
+        src_w: u32,
+        src_h: u32,
+        force_key: i32,
+        bitrate_bps: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u64,
+        @ptr mut out_flags: [u32],
+    ) -> i32 = "bd_h264_encode_rgba"
+    fn h264_close() = "bd_h264_close"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -75,6 +87,16 @@ pub service DeskPlatform {
         mut out_buf: Vec<u8>,
     ) -> u64
     fn downscale_2x(src: [u8], src_w: u32, src_h: u32, mut dst: Vec<u8>) -> (u32, u32)
+    fn h264_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool
+    fn h264_encode_rgba(
+        rgba: [u8],
+        src_w: u32,
+        src_h: u32,
+        force_key: bool,
+        bitrate_bps: u32,
+        mut out_buf: Vec<u8>,
+    ) -> (i32, u8)
+    fn h264_close()
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -174,6 +196,40 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         }
         let _ = NativeHost.downscale_2x(src, src_w, src_h, mut dst.items.slice_mut(0, need), need)
         (dw, dh)
+    }
+
+    fn h264_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool {
+        NativeHost.h264_init(w, h, fps, bitrate_bps) == 0
+    }
+
+    fn h264_encode_rgba(
+        rgba: [u8],
+        src_w: u32,
+        src_h: u32,
+        force_key: bool,
+        bitrate_bps: u32,
+        mut out_buf: Vec<u8>,
+    ) -> (i32, u8) {
+        let cap: u64 = 1_048_576
+        if out_buf.len() < cap {
+            out_buf.resize_u8(cap, 0)
+        }
+        let flags: [u32; 1] = [0]
+        let n = NativeHost.h264_encode_rgba(
+            rgba,
+            src_w,
+            src_h,
+            if force_key { 1 } else { 0 },
+            bitrate_bps,
+            mut out_buf.items.slice_mut(0, cap),
+            cap,
+            mut flags,
+        )
+        (n, (flags[0] & 0xff).to_u8())
+    }
+
+    fn h264_close() {
+        NativeHost.h264_close()
     }
 }
 

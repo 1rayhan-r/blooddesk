@@ -30,6 +30,7 @@ pub enum PacketKind {
     TileDelta
     JpegFrame
     FrameAck
+    H264Frame
     MouseMove
     MouseButton
     MouseWheel
@@ -134,6 +135,7 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .TileDelta => 11
         .JpegFrame => 12
         .FrameAck => 13
+        .H264Frame => 14
         .MouseMove => 20
         .MouseButton => 21
         .MouseWheel => 22
@@ -169,6 +171,7 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         11 => .TileDelta
         12 => .JpegFrame
         13 => .FrameAck
+        14 => .H264Frame
         20 => .MouseMove
         21 => .MouseButton
         22 => .MouseWheel
