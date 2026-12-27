@@ -136,7 +136,47 @@ priv fn decode_b32_char(c: u8) -> i32 {
     -1
 }
 
-/// QR matrix rendered by BloodDesk (Version 3 = 29x29 or Version 4 = 33x33, ECC Level L).
+/// Strips URL scheme (`https://`, `wss://`, `http://`, `ws://`) and any path suffix from a public host.
+pub fn clean_public_host(raw: str) -> str {
+    let s = raw.trim()
+    let start: u64 = if s.starts_with("https://") {
+        8
+    } else if s.starts_with("http://") {
+        7
+    } else if s.starts_with("wss://") {
+        6
+    } else if s.starts_with("ws://") {
+        5
+    } else {
+        0
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '?' || c == '#' { break }
+        out.push_byte(c)
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats a compact WAN 4G/5G pairing code (`BDK@<slug-or-host>#<pin>`) for TLS `wss://` access.
+pub fn format_wan_pair_code(public_host: str, pin: str) -> str {
+    let h = clean_public_host(public_host)
+    let suffix = ".trycloudflare.com"
+    let target = if h.ends_with(suffix) && h.len() > suffix.len() {
+        let cut = h.len() - suffix.len()
+        let sub = std.bytes.Bytes.with_capacity(cut)
+        for i in 0..cut {
+            sub.push_byte(h.byte(i))
+        }
+        sub.to_str() ?? h
+    } else {
+        h
+    }
+    "BDK@$target#$pin"
+}
+
+/// QR matrix rendered by BloodDesk (Version 3 = 29x29, Version 4 = 33x33, or Version 5 = 37x37, ECC Level L).
 pub struct QrCode {
     pub size: u64
     pub modules: Vec<u8> // 1 = dark, 0 = light
@@ -146,17 +186,17 @@ pub fn QrCode.get(q: QrCode, x: u64, y: u64) -> bool {
     q.modules[y * q.size + x] != 0
 }
 
-/// Encodes UTF-8 `text` (up to 78 bytes) into a standard ISO/IEC 18004 QR Code (ECC Level L).
+/// Encodes UTF-8 `text` (up to 106 bytes) into a standard ISO/IEC 18004 QR Code (ECC Level L).
 pub fn encode_qr(text: str) -> Option<QrCode> {
     let bytes = std.bytes.of_str(text)
     let n = bytes.len()
-    if n > 78 { return .None }
+    if n > 106 { return .None }
 
-    // Choose Version 3 (29x29, 55 data cw, 15 ec cw) or Version 4 (33x33, 80 data cw, 20 ec cw).
-    let ver: u64 = if n <= 53 { 3 } else { 4 }
+    // Choose Version 3 (55/15), Version 4 (80/20), or Version 5 (108/26) — all single RS block ECC-L.
+    let ver: u64 = if n <= 53 { 3 } else if n <= 78 { 4 } else { 5 }
     let size: u64 = ver * 4 + 17
-    let data_cw: u64 = if ver == 3 { 55 } else { 80 }
-    let ec_cw: u64 = if ver == 3 { 15 } else { 20 }
+    let data_cw: u64 = if ver == 3 { 55 } else if ver == 4 { 80 } else { 108 }
+    let ec_cw: u64 = if ver == 3 { 15 } else if ver == 4 { 20 } else { 26 }
 
     // 1. Build bit stream: Byte mode (0100) + 8-bit length + payload + terminator + padding.
     let bits: Vec<u8> = Vec.with_capacity<u8>(data_cw * 8 + 16)
@@ -198,8 +238,8 @@ pub fn encode_qr(text: str) -> Option<QrCode> {
     draw_finder(mut mods, mut is_func, size, size - 7, 0)
     draw_finder(mut mods, mut is_func, size, 0, size - 7)
 
-    // Alignment pattern center: (22,22) for V3, (26,26) for V4.
-    let align_c: u64 = if ver == 3 { 22 } else { 26 }
+    // Alignment pattern center: (22,22) for V3, (26,26) for V4, (30,30) for V5.
+    let align_c: u64 = ver * 4 + 10
     draw_alignment(mut mods, mut is_func, size, align_c, align_c)
 
     // Timing patterns
@@ -247,7 +287,7 @@ pub fn encode_qr(text: str) -> Option<QrCode> {
 
 /// Renders a QR code using compact UTF-8 half-block characters (`█ ▀ ▄ `) for Windows & Linux terminals.
 pub fn render_qr_terminal(q: QrCode, indent: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(2048)
+    let out = std.bytes.Bytes.with_capacity(4096)
     let quiet: i64 = 2
     let total: i64 = q.size.to_i64() + quiet * 2
     let y: i64 = 0

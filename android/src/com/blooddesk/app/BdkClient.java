@@ -10,8 +10,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Ultra-lightweight native BDK1 + RFC 6455 WebSocket client for BloodDesk.
@@ -81,12 +86,16 @@ public final class BdkClient {
     }
 
     public void connect(final String host, final int port, final String pin) {
+        connect(host, port, pin, port == 443);
+    }
+
+    public void connect(final String host, final int port, final String pin, final boolean tls) {
         if (running && out != null) {
             submitPin(pin);
             return;
         }
         running = true;
-        rxThread = new Thread(() -> runLoop(host, port, pin), "blooddesk-rx");
+        rxThread = new Thread(() -> runLoop(host, port, pin, tls), "blooddesk-rx");
         rxThread.setPriority(Thread.MAX_PRIORITY);
         rxThread.start();
     }
@@ -160,18 +169,31 @@ public final class BdkClient {
         }
     }
 
-    private void runLoop(String host, int port, String pin) {
+    private void runLoop(String host, int port, String pin, boolean tls) {
         String reason = "Disconnected";
         try {
-            Socket s = new Socket();
-            s.setTcpNoDelay(true);
-            s.setReceiveBufferSize(512 * 1024);
-            s.connect(new InetSocketAddress(host, port), 5000);
+            Socket raw = new Socket();
+            raw.setTcpNoDelay(true);
+            raw.setReceiveBufferSize(512 * 1024);
+            raw.connect(new InetSocketAddress(host, port), tls ? 8000 : 5000);
+            Socket s = raw;
+            if (tls) {
+                SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                SSLSocket ssl = (SSLSocket) sf.createSocket(raw, host, port, true);
+                ssl.setTcpNoDelay(true);
+                if (!isIpv4Literal(host)) {
+                    SSLParameters params = ssl.getSSLParameters();
+                    params.setServerNames(Collections.singletonList(new SNIHostName(host)));
+                    ssl.setSSLParameters(params);
+                }
+                ssl.startHandshake();
+                s = ssl;
+            }
             socket = s;
             out = s.getOutputStream();
             DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
 
-            performWsHandshake(host, port, in, out);
+            performWsHandshake(host, port, tls, in, out);
 
             byte[] pinBytes = pin.trim().getBytes(StandardCharsets.UTF_8);
             synchronized (sendLock) {
@@ -277,12 +299,16 @@ public final class BdkClient {
         }
     }
 
-    private void performWsHandshake(String host, int port, DataInputStream in, OutputStream out) throws Exception {
+    private void performWsHandshake(String host, int port, boolean tls, DataInputStream in, OutputStream out) throws Exception {
         byte[] nonce = new byte[16];
         rng.nextBytes(nonce);
         String key = base64Encode(nonce);
+        String hostHdr = ((tls && port == 443) || (!tls && port == 80)) ? host : (host + ":" + port);
+        String origin = (tls ? "https://" : "http://") + hostHdr;
         String req = "GET /ws HTTP/1.1\r\n"
-                + "Host: " + host + ":" + port + "\r\n"
+                + "Host: " + hostHdr + "\r\n"
+                + "Origin: " + origin + "\r\n"
+                + "User-Agent: BloodDesk-Android/0.3\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + key + "\r\n"
@@ -481,6 +507,14 @@ public final class BdkClient {
     private static void putU16LE(byte[] b, int o, int v) {
         b[o] = (byte) (v & 0xFF);
         b[o + 1] = (byte) ((v >>> 8) & 0xFF);
+    }
+
+    private static boolean isIpv4Literal(String h) {
+        for (int i = 0; i < h.length(); i++) {
+            char c = h.charAt(i);
+            if ((c < '0' || c > '9') && c != '.') return false;
+        }
+        return !h.isEmpty();
     }
 
     private static void putU32LE(byte[] b, int o, int v) {

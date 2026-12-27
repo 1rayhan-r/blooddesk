@@ -15,7 +15,7 @@ test "pairing code encodes decodes and detects typos via crc16" {
     assert decode_pairing_code(bad) is .None
 }
 
-test "iso 18004 qr code generates valid v3 and v4 matrices with svg and terminal output" {
+test "iso 18004 qr code generates valid v3 v4 and v5 matrices with wan pair codes" {
     let uri = "blooddesk://p/BDK-12345-67890-ABCDE-FGHIJ?id=839624473"
     let q = encode_qr(uri)
     assert q is .Some(qr) && qr.size == 33
@@ -27,4 +27,12 @@ test "iso 18004 qr code generates valid v3 and v4 matrices with svg and terminal
         let svg = render_qr_svg(qr)
         assert svg.contains("<svg") && svg.contains("</svg>")
     }
+
+    assert clean_public_host("https://rapid-crimson-tile.trycloudflare.com/") == "rapid-crimson-tile.trycloudflare.com"
+    assert format_wan_pair_code("https://rapid-crimson-tile.trycloudflare.com", "534242") == "BDK@rapid-crimson-tile#534242"
+    assert format_wan_pair_code("desk.example.com", "534242") == "BDK@desk.example.com#534242"
+
+    let wan_uri = "blooddesk://w/rapid-crimson-falcon-delta-zero.trycloudflare.com/534242?id=618286199"
+    let q5 = encode_qr(wan_uri)
+    assert q5 is .Some(qr5) && qr5.size == 37
 }

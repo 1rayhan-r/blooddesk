@@ -181,7 +181,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener, 
         titleStack.addView(appTitle);
 
         TextView appSub = new TextView(this);
-        appSub.setText("BDK1 · ML-KEM-768 PQC · 28 KB native");
+        appSub.setText("BDK1 · ML-KEM-768 PQC · WAN + LAN");
         appSub.setTextColor(COL_MUTED);
         appSub.setTypeface(Typeface.MONOSPACE);
         appSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
@@ -241,8 +241,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener, 
         LinearLayout codeRow = new LinearLayout(this);
         codeRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        codeInput = makeInput("BDK-XXXXX-XXXXX-XXXXX-XXXXX",
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
+        codeInput = makeInput("BDK@code#PIN or BDK-XXXXX-...",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         LinearLayout.LayoutParams cilp = new LinearLayout.LayoutParams(0, dp(48), 1f);
         cilp.setMarginEnd(dp(8));
         codeRow.addView(codeInput, cilp);
@@ -391,7 +391,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener, 
             info.addView(nameTv);
 
             TextView idTv = new TextView(this);
-            idTv.setText("ID " + (d.id.isEmpty() ? d.host : d.id) + " · BDK1");
+            idTv.setText("ID " + (d.id.isEmpty() ? d.host : d.id) + (d.tls ? " · WSS TLS" : " · LAN BDK1"));
             idTv.setTextColor(COL_SECONDARY);
             idTv.setTypeface(Typeface.MONOSPACE);
             idTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
@@ -616,11 +616,12 @@ public final class MainActivity extends Activity implements BdkClient.Listener, 
     private void connectWithCodeOrUri(String raw) {
         PairingCodec.Parsed p = PairingCodec.parseAny(raw);
         if (p == null) {
-            showHomeError("Invalid pairing code (CRC-16 check failed). Check the code shown on `blooddesk host`.");
+            showHomeError("Invalid pairing code. Use BDK@code#PIN (4G/WAN) or BDK-XXXXX-... (LAN).");
             return;
         }
+        String label = p.deviceId.contains(".") ? "Remote PC" : ("Desktop " + p.deviceId);
         DeviceStore.SavedDevice dev = new DeviceStore.SavedDevice(
-                p.deviceId, "Desktop " + p.deviceId, p.host, p.port, p.pin, System.currentTimeMillis());
+                p.deviceId, label, p.host, p.port, p.pin, System.currentTimeMillis(), p.tls);
         connectSavedDevice(dev);
     }
 
@@ -631,23 +632,33 @@ public final class MainActivity extends Activity implements BdkClient.Listener, 
             showHomeError("Enter host and session PIN.");
             return;
         }
-        String host = raw;
-        int port = 21118;
-        int colon = raw.lastIndexOf(':');
-        if (colon > 0 && colon < raw.length() - 1) {
-            host = raw.substring(0, colon).trim();
-            try { port = Integer.parseInt(raw.substring(colon + 1).trim()); }
+        boolean tls = false;
+        String clean = raw;
+        if (clean.startsWith("https://")) { tls = true; clean = clean.substring(8); }
+        else if (clean.startsWith("wss://")) { tls = true; clean = clean.substring(6); }
+        else if (clean.startsWith("http://")) { clean = clean.substring(7); }
+        else if (clean.startsWith("ws://")) { clean = clean.substring(5); }
+        int slash = clean.indexOf('/');
+        if (slash >= 0) clean = clean.substring(0, slash);
+
+        String host = clean;
+        int port = tls ? 443 : 21118;
+        int colon = clean.lastIndexOf(':');
+        if (colon > 0 && colon < clean.length() - 1) {
+            host = clean.substring(0, colon).trim();
+            try { port = Integer.parseInt(clean.substring(colon + 1).trim()); }
             catch (NumberFormatException e) { showHomeError("Invalid port."); return; }
         }
-        connectSavedDevice(new DeviceStore.SavedDevice(host, host, host, port, pin, System.currentTimeMillis()));
+        if (port == 443) tls = true;
+        connectSavedDevice(new DeviceStore.SavedDevice(host, host, host, port, pin, System.currentTimeMillis(), tls));
     }
 
     private void connectSavedDevice(DeviceStore.SavedDevice dev) {
         pendingDevice = dev;
-        showHomeError("Connecting to " + dev.name + "...");
+        showHomeError("Connecting to " + dev.name + (dev.tls ? " (TLS)..." : "..."));
         client.disconnect();
         client = new BdkClient(this);
-        client.connect(dev.host, dev.port, dev.pin);
+        client.connect(dev.host, dev.port, dev.pin, dev.tls);
     }
 
     private void sendCombo(int[] vks) {

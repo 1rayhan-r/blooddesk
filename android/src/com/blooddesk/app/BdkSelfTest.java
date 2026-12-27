@@ -56,15 +56,25 @@ public final class BdkSelfTest {
         });
         assertTrue(dirty == 2 && tilesSeen.get() == 2 && crimsonPx.get() == 0xFFD9143A, "tile decode");
 
-        // 3. Reject corrupted Pairing Code via CRC-16
+        // 3. Reject corrupted Pairing Code via CRC-16 + verify WAN short/QR/HTTPS codes
         assertTrue(PairingCodec.parseAny("BDK-00000-00000-00000-00000") == null, "corrupt pairing code rejected");
+        PairingCodec.Parsed wan1 = PairingCodec.parseAny("BDK@swift-crimson-tile#534242");
+        assertTrue(wan1 != null && wan1.tls && wan1.port == 443
+                && "swift-crimson-tile.trycloudflare.com".equals(wan1.host) && "534242".equals(wan1.pin), "WAN short code");
+        PairingCodec.Parsed wan2 = PairingCodec.parseAny("blooddesk://w/desk.example.com:8443/987654?id=618286199");
+        assertTrue(wan2 != null && wan2.tls && wan2.port == 8443
+                && "desk.example.com".equals(wan2.host) && "987654".equals(wan2.pin)
+                && "618 286 199".equals(wan2.deviceId), "WAN QR URI");
+        PairingCodec.Parsed wan3 = PairingCodec.parseAny("https://abc-xyz.trycloudflare.com#112233");
+        assertTrue(wan3 != null && wan3.tls && wan3.port == 443
+                && "abc-xyz.trycloudflare.com".equals(wan3.host) && "112233".equals(wan3.pin), "HTTPS URL code");
 
         // 4. Optional live test via Pairing Code / QR URI from running blooddesk.exe host
         if (args.length >= 2 && "--pair".equals(args[0])) {
             PairingCodec.Parsed parsed = PairingCodec.parseAny(args[1]);
             assertTrue(parsed != null, "Blood host pairing code decoded cleanly in Android PairingCodec");
             System.out.println("PASS: PairingCodec decoded " + parsed.host + ":" + parsed.port
-                    + " pin=" + parsed.pin + " id=" + parsed.deviceId);
+                    + " tls=" + parsed.tls + " pin=" + parsed.pin + " id=" + parsed.deviceId);
 
             CountDownLatch gotFrames = new CountDownLatch(3);
             AtomicBoolean authOk = new AtomicBoolean(false);
@@ -83,8 +93,8 @@ public final class BdkSelfTest {
                 @Override public void onStats(int fps, int kbps, int rttMs, int d, int us) {}
                 @Override public void onDisconnected(String r) {}
             });
-            live.connect(parsed.host, parsed.port, parsed.pin);
-            boolean ok = gotFrames.await(8, TimeUnit.SECONDS);
+            live.connect(parsed.host, parsed.port, parsed.pin, parsed.tls);
+            boolean ok = gotFrames.await(15, TimeUnit.SECONDS);
             live.disconnect();
             assertTrue(authOk.get() && ok && lastW.get() > 0 && tilesBlitted.get() > 0, "live pair-code stream");
             System.out.println("PASS: live Android pair-code stream " + lastW.get() + "x" + lastH.get()

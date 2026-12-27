@@ -20,14 +20,20 @@ public final class DeviceStore {
         public int port;
         public String pin;
         public long lastUsedMs;
+        public boolean tls;
 
         public SavedDevice(String id, String name, String host, int port, String pin, long lastUsedMs) {
+            this(id, name, host, port, pin, lastUsedMs, port == 443);
+        }
+
+        public SavedDevice(String id, String name, String host, int port, String pin, long lastUsedMs, boolean tls) {
             this.id = id;
             this.name = name;
             this.host = host;
             this.port = port;
             this.pin = pin;
             this.lastUsedMs = lastUsedMs;
+            this.tls = tls;
         }
     }
 
@@ -45,7 +51,9 @@ public final class DeviceStore {
             String[] p = line.split("\t", -1);
             if (p.length >= 6) {
                 try {
-                    out.add(new SavedDevice(p[0], p[1], p[2], Integer.parseInt(p[3]), p[4], Long.parseLong(p[5])));
+                    int port = Integer.parseInt(p[3]);
+                    boolean tls = p.length >= 7 ? "1".equals(p[6]) : (port == 443);
+                    out.add(new SavedDevice(p[0], p[1], p[2], port, p[4], Long.parseLong(p[5]), tls));
                 } catch (NumberFormatException ignored) {}
             }
         }
@@ -101,7 +109,8 @@ public final class DeviceStore {
               .append(sanitize(d.host)).append('\t')
               .append(d.port).append('\t')
               .append(sanitize(d.pin)).append('\t')
-              .append(d.lastUsedMs);
+              .append(d.lastUsedMs).append('\t')
+              .append(d.tls ? "1" : "0");
         }
         prefs.edit().putString(KEY_LIST, sb.toString()).apply();
     }

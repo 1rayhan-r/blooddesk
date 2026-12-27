@@ -102,9 +102,10 @@ priv fn run_cli() needs {
         let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_HOST_PORT)?
         let fps = parse_u32_flag(args, "--fps", 60)?
         let pin = parse_str_flag(args, "--pin", "")
+        let public_host = parse_str_flag(args, "--public", "")
         let final_pin = if pin.is_empty() { generate_session_pin()? } else { pin }
         let id_label = generate_device_id_label()?
-        blooddesk.net.run_host(port, final_pin, fps, id_label)?
+        blooddesk.net.run_host(port, final_pin, fps, id_label, public_host)?
     } else {
         std.sys.Stdio.eprintln("Unknown subcommand: $cmd")
         print_usage()?
@@ -162,8 +163,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
 BloodDesk v0.3.0 — Post-Quantum, ultra-fast portable remote desktop written in Blood
 
 USAGE:
-  blooddesk host [--port 21118] [--pin 482917] [--fps 60]
-      Start the live desktop host + embedded zero-install browser viewer.
+  blooddesk host [--port 21118] [--pin 482917] [--fps 60] [--public https://your-tunnel.example]
+      Start the live desktop host + embedded zero-install browser viewer + LAN/WAN QR.
 
   blooddesk server [--port 21116]
       Start the unified Rendezvous + Relay server (replaces hbbs + hbbr).
