@@ -1,0 +1,404 @@
+namespace blooddesk.qr
+
+// Zero-dependency ISO/IEC 18004 QR Code (Version 3 & 4, ECC Level L) and
+// CRC-16 protected BloodDesk Pairing Code encoder/decoder in pure Blood (0 unsafe).
+
+priv const B32_ALPHABET: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ" // Crockford Base32 (no I/L/O/U ambiguity)
+
+/// Decoded pairing payload from a BloodDesk short code (`BDK-XXXXX-XXXXX-XXXXX-XXXX`).
+@derive(Copy, Eq, Show)
+pub struct PairingInfo {
+    pub ip0: u8
+    pub ip1: u8
+    pub ip2: u8
+    pub ip3: u8
+    pub port: u16
+    pub pin_num: u32
+}
+
+/// Computes CRC-16/CCITT-FALSE over `data` for instant typo detection on Pairing Codes.
+pub fn crc16_ccitt(data: [u8]) -> u16 {
+    let crc: u16 = 0xffff
+    for i in 0..data.len {
+        crc = crc ^ (data[i].to_u16() << 8)
+        for _b in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+/// Encodes `(ip4, port, numeric_pin)` into a compact, typo-checked Pairing Code (`BDK-XXXXX-XXXXX-XXXXX-XXXX`).
+pub fn encode_pairing_code(ip0: u8, ip1: u8, ip2: u8, ip3: u8, port: u16, pin_num: u32) -> str {
+    let raw: [u8; 12] = [
+        ip0,
+        ip1,
+        ip2,
+        ip3,
+        ((port >> 8) & 0xff).to_u8(),
+        (port & 0xff).to_u8(),
+        ((pin_num >> 24) & 0xff).to_u8(),
+        ((pin_num >> 16) & 0xff).to_u8(),
+        ((pin_num >> 8) & 0xff).to_u8(),
+        (pin_num & 0xff).to_u8(),
+        0,
+        0,
+    ]
+    let crc = crc16_ccitt(raw[0..10])
+    raw[10] = ((crc >> 8) & 0xff).to_u8()
+    raw[11] = (crc & 0xff).to_u8()
+
+    // 12 bytes = 96 bits -> 20 Base32 chars (4 groups of 5).
+    let out = std.bytes.Bytes.with_capacity(28)
+    out.push_str("BDK-")
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let emitted: u32 = 0
+    for i in 0..12 {
+        acc = (acc << 8) | raw[i].to_u32()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let idx = ((acc >> bits) & 0x1f).to_u64()
+            if emitted > 0 && (emitted % 5) == 0 {
+                out.push_byte('-')
+            }
+            out.push_byte(B32_ALPHABET.byte(idx))
+            emitted += 1
+        }
+    }
+    if bits > 0 {
+        let idx = ((acc << (5 - bits)) & 0x1f).to_u64()
+        if emitted > 0 && (emitted % 5) == 0 {
+            out.push_byte('-')
+        }
+        out.push_byte(B32_ALPHABET.byte(idx))
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes and CRC-16 validates a BloodDesk Pairing Code (`BDK-XXXXX-XXXXX-XXXXX-XXXX`).
+pub fn decode_pairing_code(code: str) -> Option<PairingInfo> {
+    let cleaned = std.bytes.Bytes.with_capacity(24)
+    let start: u64 = if code.starts_with("BDK-") || code.starts_with("bdk-") { 4 } else { 0 }
+    for i in start..code.len() {
+        let c = code.byte(i)
+        if c == '-' || c == ' ' { continue }
+        let v = decode_b32_char(c)
+        if v < 0 { return .None }
+        cleaned.push_byte(v.to_u8())
+    }
+    if cleaned.len() != 20 { return .None }
+
+    let raw: [u8; 12] = [0; 12]
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let out_i: u64 = 0
+    for i in 0..20 {
+        acc = (acc << 5) | cleaned.byte(i).to_u32()
+        bits += 5
+        if bits >= 8 && out_i < 12 {
+            bits -= 8
+            raw[out_i] = ((acc >> bits) & 0xff).to_u8()
+            out_i += 1
+        }
+    }
+    let want_crc = ((raw[10].to_u16() << 8) | raw[11].to_u16())
+    if crc16_ccitt(raw[0..10]) != want_crc {
+        return .None
+    }
+    let port = (raw[4].to_u16() << 8) | raw[5].to_u16()
+    let pin = (raw[6].to_u32() << 24)
+        | (raw[7].to_u32() << 16)
+        | (raw[8].to_u32() << 8)
+        | raw[9].to_u32()
+    .Some(PairingInfo {
+        ip0: raw[0]
+        ip1: raw[1]
+        ip2: raw[2]
+        ip3: raw[3]
+        port
+        pin_num: pin
+    })
+}
+
+priv fn decode_b32_char(c: u8) -> i32 {
+    let up = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    if up == 'O' { return 0 }
+    if up == 'I' || up == 'L' { return 1 }
+    for i in 0..32 {
+        if B32_ALPHABET.byte(i) == up { return i.to_i32() }
+    }
+    -1
+}
+
+/// QR matrix rendered by BloodDesk (Version 3 = 29x29 or Version 4 = 33x33, ECC Level L).
+pub struct QrCode {
+    pub size: u64
+    pub modules: Vec<u8> // 1 = dark, 0 = light
+}
+
+pub fn QrCode.get(q: QrCode, x: u64, y: u64) -> bool {
+    q.modules[y * q.size + x] != 0
+}
+
+/// Encodes UTF-8 `text` (up to 78 bytes) into a standard ISO/IEC 18004 QR Code (ECC Level L).
+pub fn encode_qr(text: str) -> Option<QrCode> {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    if n > 78 { return .None }
+
+    // Choose Version 3 (29x29, 55 data cw, 15 ec cw) or Version 4 (33x33, 80 data cw, 20 ec cw).
+    let ver: u64 = if n <= 53 { 3 } else { 4 }
+    let size: u64 = ver * 4 + 17
+    let data_cw: u64 = if ver == 3 { 55 } else { 80 }
+    let ec_cw: u64 = if ver == 3 { 15 } else { 20 }
+
+    // 1. Build bit stream: Byte mode (0100) + 8-bit length + payload + terminator + padding.
+    let bits: Vec<u8> = Vec.with_capacity<u8>(data_cw * 8 + 16)
+    push_bits(mut bits, 0x4, 4)
+    push_bits(mut bits, n.to_u32(), 8)
+    for i in 0..n {
+        push_bits(mut bits, bytes.byte(i).to_u32(), 8)
+    }
+    let cap_bits = data_cw * 8
+    let term = if cap_bits - bits.len() >= 4 { 4 } else { cap_bits - bits.len() }
+    push_bits(mut bits, 0, term)
+    while (bits.len() & 7) != 0 {
+        bits.push(0)
+    }
+    let pad_toggle: u32 = 0
+    while bits.len() < cap_bits {
+        push_bits(mut bits, if pad_toggle == 0 { 0xEC } else { 0x11 }, 8)
+        pad_toggle = 1 - pad_toggle
+    }
+
+    let cw: Vec<u8> = Vec.with_capacity<u8>(data_cw + ec_cw)
+    for i in 0..data_cw {
+        let b: u8 = 0
+        for bit in 0..8 {
+            b = (b << 1) | bits[i * 8 + bit]
+        }
+        cw.push(b)
+    }
+
+    // 2. Append Reed-Solomon ECC codewords over GF(256) with poly 0x11D.
+    let ec = rs_compute_ec(cw.view_of(), ec_cw)
+    cw.push_bytes(ec.view_of())
+
+    // 3. Place function patterns (finders, timing, alignment, dark module, format reserve).
+    let mods: Vec<u8> = Vec.filled<u8>(size * size, 0)
+    let is_func: Vec<u8> = Vec.filled<u8>(size * size, 0)
+
+    draw_finder(mut mods, mut is_func, size, 0, 0)
+    draw_finder(mut mods, mut is_func, size, size - 7, 0)
+    draw_finder(mut mods, mut is_func, size, 0, size - 7)
+
+    // Alignment pattern center: (22,22) for V3, (26,26) for V4.
+    let align_c: u64 = if ver == 3 { 22 } else { 26 }
+    draw_alignment(mut mods, mut is_func, size, align_c, align_c)
+
+    // Timing patterns
+    for i in 8..(size - 8) {
+        let dark: u8 = if (i & 1) == 0 { 1 } else { 0 }
+        set_func(mut mods, mut is_func, size, i, 6, dark)
+        set_func(mut mods, mut is_func, size, 6, i, dark)
+    }
+    // Dark module at (8, 4*ver + 9)
+    set_func(mut mods, mut is_func, size, 8, ver * 4 + 9, 1)
+
+    // Reserve format info strips (ECC Level L = 01, Mask 0 = 000 -> format bits = 0x77C4).
+    draw_format_bits(mut mods, mut is_func, size, 0x77C4)
+
+    // 4. Zigzag place codewords & apply Mask 0: ((row + col) & 1) == 0.
+    let bit_idx: u64 = 0
+    let total_bits = cw.len() * 8
+    let right: i64 = (size - 1).to_i64()
+    let upward = true
+    while right >= 1 {
+        if right == 6 { right -= 1 }
+        for step in 0..size {
+            let y: u64 = if upward { size - 1 - step } else { step }
+            for dx in 0..2 {
+                let x: u64 = (right - dx.to_i64()).to_u64()
+                let cell = y * size + x
+                if is_func[cell] == 0 {
+                    let bit: u8 = if bit_idx < total_bits {
+                        (cw[bit_idx >> 3] >> (7 - (bit_idx & 7)).to_u8()) & 1
+                    } else {
+                        0
+                    }
+                    bit_idx += 1
+                    let masked: u8 = if ((x + y) & 1) == 0 { bit ^ 1 } else { bit }
+                    mods[cell] = masked
+                }
+            }
+        }
+        upward = !upward
+        right -= 2
+    }
+
+    .Some(QrCode { size, modules: mods })
+}
+
+/// Renders a QR code using compact UTF-8 half-block characters (`█ ▀ ▄ `) for Windows & Linux terminals.
+pub fn render_qr_terminal(q: QrCode, indent: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let quiet: i64 = 2
+    let total: i64 = q.size.to_i64() + quiet * 2
+    let y: i64 = 0
+    while y < total {
+        out.push_str(indent)
+        for x in 0..total {
+            // Invert dark/light for dark terminals: white quiet zone (`█`) + dark modules (` `).
+            let top_dark = qr_at_padded(q, x - quiet, y - quiet)
+            let bot_dark = if y + 1 < total { qr_at_padded(q, x - quiet, y + 1 - quiet) } else { false }
+            let top_light = !top_dark
+            let bot_light = !bot_dark
+            if top_light && bot_light {
+                out.push_str("\u{2588}")
+            } else if top_light && !bot_light {
+                out.push_str("\u{2580}")
+            } else if !top_light && bot_light {
+                out.push_str("\u{2584}")
+            } else {
+                out.push_byte(' ')
+            }
+        }
+        out.push_byte('\n')
+        y += 2
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders a crisp vector SVG QR code (for embedding straight inside the BloodDesk web viewer).
+pub fn render_qr_svg(q: QrCode) -> str {
+    let quiet: u64 = 2
+    let vb = q.size + quiet * 2
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+    out.push_u64(vb)
+    out.push_byte(' ')
+    out.push_u64(vb)
+    out.push_str("\" shape-rendering=\"crispEdges\"><rect width=\"100%\" height=\"100%\" fill=\"#F4F4F6\"/><path fill=\"#09090C\" d=\"")
+    for y in 0..q.size {
+        for x in 0..q.size {
+            if q.get(x, y) {
+                out.push_byte('M')
+                out.push_u64(x + quiet)
+                out.push_byte(' ')
+                out.push_u64(y + quiet)
+                out.push_str("h1v1h-1z")
+            }
+        }
+    }
+    out.push_str("\"/></svg>")
+    out.to_str() ?? ""
+}
+
+priv fn qr_at_padded(q: QrCode, x: i64, y: i64) -> bool {
+    if x < 0 || y < 0 || x >= q.size.to_i64() || y >= q.size.to_i64() {
+        return false
+    }
+    q.get(x.to_u64(), y.to_u64())
+}
+
+priv fn push_bits(mut dst: Vec<u8>, val: u32, count: u64) {
+    for i in 0..count {
+        let shift = (count - 1 - i).to_u32()
+        dst.push(((val >> shift) & 1).to_u8())
+    }
+}
+
+priv fn set_func(mut mods: Vec<u8>, mut is_func: Vec<u8>, size: u64, x: u64, y: u64, dark: u8) {
+    let idx = y * size + x
+    mods[idx] = dark
+    is_func[idx] = 1
+}
+
+priv fn draw_finder(mut mods: Vec<u8>, mut is_func: Vec<u8>, size: u64, ox: u64, oy: u64) {
+    for dy in 0..9 {
+        let py: i64 = oy.to_i64() + dy.to_i64() - 1
+        if py < 0 || py >= size.to_i64() { continue }
+        for dx in 0..9 {
+            let px: i64 = ox.to_i64() + dx.to_i64() - 1
+            if px < 0 || px >= size.to_i64() { continue }
+            let rx: i64 = dx.to_i64() - 1
+            let ry: i64 = dy.to_i64() - 1
+            let dark: u8 = if rx >= 0 && rx < 7 && ry >= 0 && ry < 7 {
+                let outer = rx == 0 || rx == 6 || ry == 0 || ry == 6
+                let inner = rx >= 2 && rx <= 4 && ry >= 2 && ry <= 4
+                if outer || inner { 1 } else { 0 }
+            } else {
+                0
+            }
+            set_func(mut mods, mut is_func, size, px.to_u64(), py.to_u64(), dark)
+        }
+    }
+}
+
+priv fn draw_alignment(mut mods: Vec<u8>, mut is_func: Vec<u8>, size: u64, cx: u64, cy: u64) {
+    for dy in 0..5 {
+        for dx in 0..5 {
+            let x = cx + dx - 2
+            let y = cy + dy - 2
+            let dark: u8 = if dx == 0 || dx == 4 || dy == 0 || dy == 4 || (dx == 2 && dy == 2) { 1 } else { 0 }
+            set_func(mut mods, mut is_func, size, x, y, dark)
+        }
+    }
+}
+
+priv fn draw_format_bits(mut mods: Vec<u8>, mut is_func: Vec<u8>, size: u64, fmt: u32) {
+    // Copy 1: around top-left finder
+    for i in 0..6 { set_func(mut mods, mut is_func, size, 8, i, ((fmt >> i.to_u32()) & 1).to_u8()) }
+    set_func(mut mods, mut is_func, size, 8, 7, ((fmt >> 6) & 1).to_u8())
+    set_func(mut mods, mut is_func, size, 8, 8, ((fmt >> 7) & 1).to_u8())
+    set_func(mut mods, mut is_func, size, 7, 8, ((fmt >> 8) & 1).to_u8())
+    for i in 9..15 { set_func(mut mods, mut is_func, size, 14 - i, 8, ((fmt >> i.to_u32()) & 1).to_u8()) }
+
+    // Copy 2: top-right & bottom-left
+    for i in 0..8 { set_func(mut mods, mut is_func, size, size - 1 - i, 8, ((fmt >> i.to_u32()) & 1).to_u8()) }
+    for i in 8..15 { set_func(mut mods, mut is_func, size, 8, size - 15 + i, ((fmt >> i.to_u32()) & 1).to_u8()) }
+}
+
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let x = a.to_u32()
+    let y = b.to_u32()
+    let r: u32 = 0
+    for _i in 0..8 {
+        if (y & 1) != 0 { r = r ^ x }
+        let hi = (x & 0x80) != 0
+        x = (x << 1) & 0xff
+        if hi { x = x ^ 0x1d }
+        y = y >> 1
+    }
+    r.to_u8()
+}
+
+priv fn rs_compute_ec(data: [u8], degree: u64) -> Vec<u8> {
+    // Generator polynomial (x - alpha^0)(x - alpha^1)...(x - alpha^(degree-1))
+    let gen: Vec<u8> = Vec.filled<u8>(degree, 0)
+    gen[degree - 1] = 1
+    let root: u8 = 1
+    for _i in 0..degree {
+        for j in 0..degree {
+            let term = gf_mul(gen[j], root)
+            gen[j] = if j + 1 < degree { term ^ gen[j + 1] } else { term }
+        }
+        root = gf_mul(root, 2)
+    }
+
+    let rem: Vec<u8> = Vec.filled<u8>(degree, 0)
+    for i in 0..data.len {
+        let factor = data[i] ^ rem[0]
+        for j in 0..(degree - 1) {
+            rem[j] = rem[j + 1] ^ gf_mul(gen[j], factor)
+        }
+        rem[degree - 1] = gf_mul(gen[degree - 1], factor)
+    }
+    rem
+}

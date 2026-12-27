@@ -3,17 +3,20 @@ namespace blooddesk.bench
 /// Runs BloodDesk's reproducible native benchmark suite and prints Markdown-ready metrics.
 pub fn run_all() needs {
     std.sys.Stdio,
+    std.sys.Random,
     blooddesk.platform.DeskPlatform,
 } fails {
     std.sys.IoError,
+    std.os.Errno,
     blooddesk.codec.CodecError,
     blooddesk.crypto.CryptoError,
+    blooddesk.pqc.PqcError,
     blooddesk.proto.ProtoError,
 } {
     let start_rss = std.perf.rss_bytes()
     println("====================================================================")?
-    println("  BloodDesk v0.1.0 — Reproducible Performance Benchmark Suite")?
-    println("  Zero-GC · Zero-Unsafe Core · 64x64 Dirty-Tile Engine in Blood")?
+    println("  BloodDesk v0.3.0 — Reproducible Performance Benchmark Suite")?
+    println("  Zero-GC · Zero-Unsafe · Post-Quantum ML-KEM-768 · 64x64 Engine")?
     println("====================================================================")?
     if start_rss is .Some(r0) {
         println("  Startup RSS (idle)    : ${r0 / 1_048_576}.${((r0 % 1_048_576) / 1024) / 100} MiB (${r0} bytes)")?
@@ -32,13 +35,16 @@ pub fn run_all() needs {
     // 3. 1440p High-Resolution Desktop Editing
     bench_codec_resolution("1440p Zstd · Desktop Editing", 2560, 1440, .Zstd, 40, false)?
 
-    // 4. ChaCha20-Poly1305 AEAD Session Encryption
+    // 4. Post-Quantum Hybrid Key Exchange (X25519 + NIST FIPS 203 ML-KEM-768)
+    bench_post_quantum_kex()?
+
+    // 5. ChaCha20-Poly1305 & Hardware AES-256-GCM Session Encryption
     bench_aead_throughput()?
 
-    // 5. BDK1 Wire Header & Input Codec Throughput (Zero-Alloc)
+    // 6. BDK1 Wire Header & Input Codec Throughput (Zero-Alloc)
     bench_wire_framing()?
 
-    // 6. Live OS Screen Capture (when running on Windows with active display)
+    // 7. Live OS Screen Capture (DXGI GPU Desktop Duplication / Win32 DIB / Linux X11)
     bench_live_capture()?
 
     // 7. Peak Resident Set Size across all multi-resolution buffers
@@ -155,6 +161,47 @@ priv fn bench_codec_resolution(
     println("")?
 }
 
+priv fn bench_post_quantum_kex() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno, blooddesk.pqc.PqcError } {
+    let d: [u8; 32] = [0x42; 32]
+    let z: [u8; 32] = [0x99; 32]
+    let m: [u8; 32] = [0x77; 32]
+    let iters: u64 = 50
+
+    let t0 = std.perf.now_ns()
+    let kp = blooddesk.pqc.mlkem768_keygen_internal(d, z)
+    for _i in 1..iters {
+        kp = blooddesk.pqc.mlkem768_keygen_internal(d, z)
+    }
+    let t1 = std.perf.now_ns()
+    let (ct, _ss) = blooddesk.pqc.mlkem768_encaps_internal(kp.ek.view_of(), m)?
+    for _i in 1..iters {
+        let (c2, _s2) = blooddesk.pqc.mlkem768_encaps_internal(kp.ek.view_of(), m)?
+        ct = move c2
+    }
+    let t2 = std.perf.now_ns()
+    for _i in 0..iters {
+        let _ = blooddesk.pqc.mlkem768_decaps(kp.dk.view_of(), ct.view_of())?
+    }
+    let t3 = std.perf.now_ns()
+
+    // Full hybrid X25519 + ML-KEM-768 end-to-end handshake verification & timing.
+    let th0 = std.perf.now_ns()
+    let hkp = blooddesk.pqc.hybrid_keygen()?
+    let henc = blooddesk.pqc.hybrid_encaps(hkp.x25519_pk, hkp.mlkem.ek.view_of())?
+    let hss = blooddesk.pqc.hybrid_decaps(hkp, henc.x25519_ephemeral_pk, henc.mlkem_ct.view_of())?
+    let th1 = std.perf.now_ns()
+    let hybrid_ok = std.crypto.ct_eq(henc.shared_secret, hss)
+    let hybrid_us = (th1 - th0) / 1000
+
+    let kg_us = (t1 - t0) / iters / 1000
+    let enc_us = (t2 - t1) / iters / 1000
+    let dec_us = (t3 - t2) / iters / 1000
+    println("  [Post-Quantum NIST FIPS 203 ML-KEM-768 + X25519 Hybrid KEX]")?
+    println("    ML-KEM-768 : ${kg_us} us keygen | ${enc_us} us encaps | ${dec_us} us decaps (ek=1184B ct=1088B)")?
+    println("    Hybrid KEX : ${hybrid_us} us full X25519+ML-KEM-768 round-trip (verified=${hybrid_ok})")?
+    println("")?
+}
+
 priv fn bench_aead_throughput() needs { std.sys.Stdio } fails { std.sys.IoError, blooddesk.crypto.CryptoError } {
     let secret = std.bytes.of_str("blooddesk-benchmark-shared-secret-32b")
     let host_nonce = std.bytes.of_str("host-nonce-01234")
@@ -184,6 +231,30 @@ priv fn bench_aead_throughput() needs { std.sys.Stdio } fails { std.sys.IoError,
 
     println("  [ChaCha20-Poly1305 E2EE Transport (Seal + Open 64 KiB)]")?
     println("    Throughput : ~${mb_per_sec} MB/s combined | ${us_per_64k} us round-trip per 64 KiB frame")?
+
+    // Also benchmark hardware-accelerated AES-256-GCM when supported by CPU AES-NI.
+    let aes_res = try std.crypto.AesGcmKey.new(keys.h2c_key)
+    if aes_res is .Ok(aes_key) {
+        let nonce: [u8; 12] = [0; 12]
+        let t_a0 = std.perf.now_ns()
+        let aes_ok = for _i in 0..iters {
+            sealed.clear()
+            opened.clear()
+            let sr = try aes_key.seal(nonce, aad.view_of(), plain.view_of(), mut sealed)
+            if sr is .Err(_) { break false }
+            let or = try aes_key.open(nonce, aad.view_of(), sealed.view_of(), mut opened)
+            if or is .Err(_) { break false }
+        } else {
+            true
+        }
+        let a_ns = std.perf.now_ns() - t_a0
+        let a_mbps = if a_ns > 0 { (total_bytes * 1000) / a_ns } else { 0 }
+        let a_us = a_ns / iters / 1000
+        if aes_ok {
+            println("  [AES-256-GCM Hardware-Accelerated AEAD (Seal + Open 64 KiB)]")?
+            println("    Throughput : ~${a_mbps} MB/s combined | ${a_us} us round-trip (AES-NI=${aes_key.has_hw()})")?
+        }
+    }
     println("")?
 }
 

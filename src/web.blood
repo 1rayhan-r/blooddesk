@@ -163,7 +163,13 @@ pub fn viewer_manifest() -> str {
 /// Returns the embedded, zero-dependency, zero-install BloodDesk HTML5 Canvas Web Viewer.
 /// Uses parallel `DecompressionStream('deflate-raw')` tile decoding, live RTT ping telemetry,
 /// desktop + Android touch gestures, clipboard push, and tactile darkroom instrument chrome.
-pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
+pub fn viewer_html(
+    device_id_label: str,
+    screen_w: u32,
+    screen_h: u32,
+    pair_code: str,
+    qr_svg: str,
+) -> str {
     let head = """
 <!doctype html>
 <html lang="en">
@@ -297,6 +303,27 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
     display: flex; justify-content: space-between; font-size: 11px; color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
+  #qrModal {
+    position: fixed; inset: 0; background: rgba(9, 9, 12, 0.88);
+    display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 30;
+    opacity: 0; pointer-events: none; transition: opacity 180ms var(--ease-out);
+  }
+  #qrModal.open { opacity: 1; pointer-events: auto; }
+  .qr-box {
+    width: 100%; max-width: 340px; background: var(--surface);
+    border: 1px solid var(--hairline-hi); border-radius: 16px; padding: 24px; text-align: center;
+  }
+  .qr-frame {
+    width: 220px; height: 220px; margin: 16px auto; padding: 10px;
+    border-radius: 12px; background: #f4f4f6;
+  }
+  .qr-frame svg { width: 100%; height: 100%; display: block; }
+  .pair-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px; letter-spacing: 0.08em; color: var(--text);
+    background: var(--bg); border: 1px solid var(--hairline-hi);
+    border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; user-select: all;
+  }
   .toast {
     position: fixed; bottom: 16px; right: 16px; z-index: 20;
     padding: 8px 14px; border-radius: 8px; background: var(--surface-2);
@@ -310,6 +337,13 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
     .telemetry .hide-sm, .divider.hide-sm, .btn.hide-sm { display: none; }
     .telemetry { padding: 0 8px; gap: 8px; font-size: 11px; }
     .btn { padding: 0 9px; font-size: 11px; }
+  }
+  @media (max-width: 560px) {
+    .wordmark, #hostId { display: none; }
+    .brand { gap: 6px; }
+    .hud { gap: 5px; }
+    .actions { gap: 4px; }
+    .btn { padding: 0 7px; height: 30px; font-size: 11px; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { transition-duration: 0.01ms !important; }
@@ -345,6 +379,7 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
     </div>
     <div class="actions">
       <button class="btn active-ctrl" id="ctrlBtn" type="button">Control</button>
+      <button class="btn hide-sm" id="qrBtn" type="button" title="Pair Android via QR">QR</button>
       <button class="btn hide-sm" id="clipBtn" type="button" title="Send clipboard to host">Clip</button>
       <button class="btn hide-sm" id="scaleBtn" type="button" title="Toggle Fit / 1:1">Fit</button>
       <button class="btn" id="kbBtn" type="button" title="Toggle keyboard">Keys</button>
@@ -384,6 +419,18 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
     </div>
   </div>
 </main>
+<div id="qrModal" role="dialog" aria-label="Pair Android device">
+  <div class="qr-box">
+    <h2 style="font-size:15px;font-weight:600;color:var(--text)">Pair Android app</h2>
+    <p style="font-size:12px;color:var(--secondary);margin-top:4px">Scan with BloodDesk Android or enter the code</p>
+    <div class="qr-frame">$qr_svg</div>
+    <div class="pair-code" id="pairCodeText">$pair_code</div>
+    <div style="display:flex;gap:8px">
+      <button class="btn primary" id="copyPairBtn" type="button" style="flex:1;height:36px">Copy code</button>
+      <button class="btn" id="closeQrBtn" type="button" style="height:36px">Close</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast" role="status"></div>
 <script>
 (() => {
@@ -399,6 +446,10 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
   const bwEl = document.getElementById('bw');
   const tilesEl = document.getElementById('tiles');
   const ctrlBtn = document.getElementById('ctrlBtn');
+  const qrBtn = document.getElementById('qrBtn');
+  const qrModal = document.getElementById('qrModal');
+  const copyPairBtn = document.getElementById('copyPairBtn');
+  const closeQrBtn = document.getElementById('closeQrBtn');
   const clipBtn = document.getElementById('clipBtn');
   const scaleBtn = document.getElementById('scaleBtn');
   const kbBtn = document.getElementById('kbBtn');
@@ -428,6 +479,14 @@ pub fn viewer_html(device_id_label: str, screen_w: u32, screen_h: u32) -> str {
     allowControl = !allowControl;
     ctrlBtn.textContent = allowControl ? 'Control' : 'View only';
     ctrlBtn.classList.toggle('active-ctrl', allowControl);
+  };
+  qrBtn.onclick = () => { qrModal.classList.add('open'); };
+  closeQrBtn.onclick = () => { qrModal.classList.remove('open'); };
+  qrModal.onclick = (e) => { if (e.target === qrModal) qrModal.classList.remove('open'); };
+  copyPairBtn.onclick = () => {
+    const code = document.getElementById('pairCodeText').textContent.trim();
+    navigator.clipboard?.writeText(code).catch(() => {});
+    showToast('Pairing code copied');
   };
   scaleBtn.onclick = () => {
     actualScale = !actualScale;

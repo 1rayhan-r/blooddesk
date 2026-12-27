@@ -250,20 +250,41 @@ pub fn run_host(
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
 
+    let lan_ip = pick_lan_ipv4()
+    let oct = lan_ip.octets()
+    let lan_text = lan_ip.text()
+    let pin_num = parse_pin_u32(pin)
+    let pair_code = blooddesk.qr.encode_pairing_code(oct[0], oct[1], oct[2], oct[3], port, pin_num)
+    let compact_id = strip_spaces(device_id_label)
+    let qr_uri = "blooddesk://p/$pair_code?id=$compact_id"
+    let qr_term = match blooddesk.qr.encode_qr(qr_uri) {
+        .Some(q) => blooddesk.qr.render_qr_terminal(q, "  ")
+        .None => ""
+    }
+    let qr_svg = match blooddesk.qr.encode_qr(qr_uri) {
+        .Some(q) => blooddesk.qr.render_qr_svg(q)
+        .None => ""
+    }
+    let decoded_check = blooddesk.qr.decode_pairing_code(pair_code)
+    let pair_ok = decoded_check is .Some(_)
+
     let banner = """
 ====================================================================
-  BloodDesk Host LIVE  (Zero-Install Browser Viewer + BDK1 Engine)
+  BloodDesk Host LIVE  (BDK1 · Post-Quantum ML-KEM-768 · Zero-GC)
 --------------------------------------------------------------------
-  Device ID : $device_id_label
-  Monitor   : ${sz.width}x${sz.height} @ ${target_fps} FPS (64x64 dirty-tile deflate)
-  Viewer URL: http://127.0.0.1:$port
-  SessionPIN: $pin
-====================================================================
-Waiting for browser viewer or BloodDesk peer (Ctrl+C to stop)...
+  Device ID   : $device_id_label
+  Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (64x64 dirty-tile)
+  Web Viewer  : http://$lan_text:$port
+  Session PIN : $pin
+  Pair Code   : $pair_code (crc_ok=$pair_ok)
+  Android QR  : Scan with BloodDesk Android app or phone camera
+--------------------------------------------------------------------
+$qr_term====================================================================
+Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
 """
     std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())?
 
-    let html = blooddesk.web.viewer_html(device_id_label, sz.width, sz.height)
+    let html = blooddesk.web.viewer_html(device_id_label, sz.width, sz.height, pair_code, qr_svg)
     let http_page = blooddesk.web.build_http_response("200 OK", "text/html; charset=utf-8", html)
     let manifest_page = blooddesk.web.build_http_response("200 OK", "application/manifest+json", blooddesk.web.viewer_manifest())
     let not_found = blooddesk.web.build_http_response("404 Not Found", "text/plain", "Not Found")
@@ -520,6 +541,44 @@ priv fn serve_ws_session(
             std.sys.Clock.sleep(std.time.Duration { ns: rem })
         }
     }
+}
+
+priv fn pick_lan_ipv4() -> std.sys.Ipv4Addr needs { std.sys.Net } {
+    let addrs = std.sys.Net.local_addrs() catch {
+        std.sys.IoError { .. } => []
+    }
+    // Pass 1: real Wi-Fi/Ethernet LAN subnets (skip 192.168.56.x VirtualBox host-only & 192.168.137.x ICS).
+    for i in 0..addrs.len() {
+        let o = addrs[i].octets()
+        let is_vbox = o[0] == 192 && o[1] == 168 && (o[2] == 56 || o[2] == 137)
+        let is_lan = (o[0] == 192 && o[1] == 168 && !is_vbox)
+            || o[0] == 10
+            || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+        if is_lan { return addrs[i] }
+    }
+    // Pass 2: any non-loopback RFC 1918 or public IPv4.
+    for i in 0..addrs.len() {
+        let o = addrs[i].octets()
+        if o[0] != 127 && o[0] != 169 && o[0] != 0 { return addrs[i] }
+    }
+    std.sys.Ipv4Addr.LOCALHOST
+}
+
+priv fn parse_pin_u32(pin: str) -> u32 {
+    let v = std.num.parse_u64(pin.trim()) catch {
+        std.Malformed => 0
+        std.Overflow => 0
+    }
+    if v > 4_294_967_295 { 0 } else { v.to_u32() }
+}
+
+priv fn strip_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ' ' { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
 }
 
 priv fn send_bytes_quiet(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {

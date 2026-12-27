@@ -68,7 +68,7 @@ const ArchitectureVerifiedInner = () => {
       />
 
       <DraftingFrame
-        code="05 // END-TO-END SECURITY & FORMAL PROOF"
+        code="06 // SYSTEM ARCHITECTURE & FORMAL PROOF"
         label="PKG/VERIFY EXHAUSTIVE MODEL CHECK"
       />
 
@@ -100,10 +100,10 @@ const ArchitectureVerifiedInner = () => {
       >
         <div>
           <div style={{ fontSize: 17, color: "#9499A6", letterSpacing: "0.14em" }}>
-            CHACHA20-POLY1305 AEAD
+            AES-256-GCM (HW AES-NI)
           </div>
           <div style={{ fontSize: 34, fontWeight: 700, color: "#FFFFFF" }}>
-            3,787 <span style={{ color: "#FF3358", fontSize: 24 }}>MB/s</span>
+            5.4 <span style={{ color: "#FF3358", fontSize: 24 }}>GB/s</span>
           </div>
         </div>
         <div style={{ width: 1, height: 50, backgroundColor: "rgba(255,255,255,0.14)" }} />
@@ -112,7 +112,7 @@ const ArchitectureVerifiedInner = () => {
             BDK1 16B WIRE HEADER
           </div>
           <div style={{ fontSize: 34, fontWeight: 700, color: "#FFFFFF" }}>
-            747M <span style={{ color: "#FF3358", fontSize: 24 }}>hdr/s · 0 allocs</span>
+            816M <span style={{ color: "#FF3358", fontSize: 24 }}>hdr/s · 0 allocs</span>
           </div>
         </div>
         <div style={{ width: 1, height: 50, backgroundColor: "rgba(255,255,255,0.14)" }} />
@@ -130,7 +130,7 @@ const ArchitectureVerifiedInner = () => {
             FORMAL VERIFICATION
           </div>
           <div style={{ fontSize: 34, fontWeight: 700, color: "#10B981" }}>
-            20/20 PROVED
+            26/26 PROVED
           </div>
         </div>
       </Interactive.Div>

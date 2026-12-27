@@ -6,16 +6,18 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
 /**
- * Hardware-blitted SurfaceView with tile-granular dirty-rect Bitmap updates (zero full-frame copies).
- * Gestures: 1-finger drag = move, tap = left-click, long-press (450ms) = right-click, 2-finger drag = scroll.
+ * Hardware-blitted SurfaceView with tile-granular dirty-rect Bitmap updates,
+ * vertical-portrait pinch-to-zoom (1x-4x) + 2-finger pan/scroll, and direct touch mouse control.
  */
 public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolder.Callback {
     public interface InputSink {
@@ -28,39 +30,67 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private final InputSink sink;
     private final Paint blitPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Rect srcRect = new Rect();
-    private final Rect dstRect = new Rect();
+    private final RectF dstRect = new RectF();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object frameLock = new Object();
+    private final ScaleGestureDetector scaleDetector;
+    private final Runnable longPressTask;
 
     private volatile boolean surfaceReady;
     private Bitmap bitmap;
     private int remoteW;
     private int remoteH;
 
+    // Viewport zoom/pan for comfortable vertical portrait viewing
+    private float zoom = 1.0f;
+    private float panX = 0f;
+    private float panY = 0f;
+
+    // Touch state
     private float downX;
     private float downY;
-    private float lastTwoFingerY;
+    private float lastMidX;
+    private float lastMidY;
     private long downTimeMs;
     private boolean moved;
     private boolean longPressed;
+    private boolean multiTouchUsed;
     private long lastMoveSentMs;
-
-    private final Runnable longPressTask;
 
     public RemoteSurfaceView(Context ctx, InputSink sink) {
         super(ctx);
         this.sink = sink;
         this.longPressTask = () -> {
-            if (!moved && this.sink.isControlEnabled()) {
+            if (!moved && !multiTouchUsed && this.sink.isControlEnabled()) {
                 longPressed = true;
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 this.sink.onMouseButton(1, true);
                 this.sink.onMouseButton(1, false);
             }
         };
+        this.scaleDetector = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScale(ScaleGestureDetector d) {
+                zoom = Math.max(1.0f, Math.min(4.0f, zoom * d.getScaleFactor()));
+                if (zoom <= 1.02f) {
+                    zoom = 1.0f;
+                    panX = 0f;
+                    panY = 0f;
+                }
+                drawNow();
+                return true;
+            }
+        });
         getHolder().addCallback(this);
         setFocusable(true);
         setFocusableInTouchMode(true);
+    }
+
+    public void resetZoom() {
+        zoom = 1.0f;
+        panX = 0f;
+        panY = 0f;
+        drawNow();
     }
 
     public void resizeBitmap(int w, int h) {
@@ -75,7 +105,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         }
     }
 
-    /** Writes ONLY a single changed 64x64 tile directly into the persistent Bitmap. */
     public void blitTile(int x0, int y0, int tw, int th, int[] argb) {
         synchronized (frameLock) {
             if (bitmap != null && x0 + tw <= remoteW && y0 + th <= remoteH) {
@@ -110,18 +139,24 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         }
     }
 
-    private static void computeDstRect(int vw, int vh, int rw, int rh, Rect out) {
-        float scale = Math.min((float) vw / rw, (float) vh / rh);
-        int dw = Math.round(rw * scale);
-        int dh = Math.round(rh * scale);
-        int left = (vw - dw) / 2;
-        int top = (vh - dh) / 2;
+    private void computeDstRect(int vw, int vh, int rw, int rh, RectF out) {
+        float baseScale = Math.min((float) vw / rw, (float) vh / rh);
+        float dw = rw * baseScale * zoom;
+        float dh = rh * baseScale * zoom;
+        float maxPanX = Math.max(0f, (dw - vw) * 0.5f);
+        float maxPanY = Math.max(0f, (dh - vh) * 0.5f);
+        panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
+        panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
+        float left = (vw - dw) * 0.5f + panX;
+        float top = (vh - dh) * 0.5f + panY;
         out.set(left, top, left + dw, top + dh);
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
-        if (!sink.isControlEnabled() || remoteW <= 0 || remoteH <= 0) return true;
+        scaleDetector.onTouchEvent(ev);
+        if (remoteW <= 0 || remoteH <= 0) return true;
+
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             downX = ev.getX();
@@ -129,37 +164,53 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
             downTimeMs = System.currentTimeMillis();
             moved = false;
             longPressed = false;
-            sendMappedMove(downX, downY);
-            mainHandler.removeCallbacks(longPressTask);
-            mainHandler.postDelayed(longPressTask, 450L);
-        } else if (action == MotionEvent.ACTION_POINTER_DOWN && ev.getPointerCount() == 2) {
+            multiTouchUsed = false;
+            if (sink.isControlEnabled()) {
+                sendMappedMove(downX, downY);
+                mainHandler.removeCallbacks(longPressTask);
+                mainHandler.postDelayed(longPressTask, 450L);
+            }
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN && ev.getPointerCount() >= 2) {
             moved = true;
+            multiTouchUsed = true;
             mainHandler.removeCallbacks(longPressTask);
-            lastTwoFingerY = (ev.getY(0) + ev.getY(1)) * 0.5f;
+            lastMidX = (ev.getX(0) + ev.getX(1)) * 0.5f;
+            lastMidY = (ev.getY(0) + ev.getY(1)) * 0.5f;
         } else if (action == MotionEvent.ACTION_MOVE) {
-            if (ev.getPointerCount() == 1) {
+            if (ev.getPointerCount() == 1 && !multiTouchUsed) {
                 float x = ev.getX();
                 float y = ev.getY();
                 if (Math.hypot(x - downX, y - downY) > 18f) {
                     moved = true;
                     mainHandler.removeCallbacks(longPressTask);
                 }
-                long now = System.currentTimeMillis();
-                if (now - lastMoveSentMs >= 12L) {
-                    lastMoveSentMs = now;
-                    sendMappedMove(x, y);
+                if (sink.isControlEnabled()) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastMoveSentMs >= 12L) {
+                        lastMoveSentMs = now;
+                        sendMappedMove(x, y);
+                    }
                 }
-            } else if (ev.getPointerCount() >= 2) {
+            } else if (ev.getPointerCount() >= 2 && !scaleDetector.isInProgress()) {
+                float midX = (ev.getX(0) + ev.getX(1)) * 0.5f;
                 float midY = (ev.getY(0) + ev.getY(1)) * 0.5f;
-                float dy = midY - lastTwoFingerY;
-                if (Math.abs(dy) >= 16f) {
-                    lastTwoFingerY = midY;
+                float dx = midX - lastMidX;
+                float dy = midY - lastMidY;
+                if (zoom > 1.05f) {
+                    panX += dx;
+                    panY += dy;
+                    lastMidX = midX;
+                    lastMidY = midY;
+                    drawNow();
+                } else if (sink.isControlEnabled() && Math.abs(dy) >= 16f) {
+                    lastMidY = midY;
                     sink.onMouseWheel(dy > 0 ? 120 : -120);
                 }
             }
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             mainHandler.removeCallbacks(longPressTask);
-            if (action == MotionEvent.ACTION_UP && !moved && !longPressed
+            if (action == MotionEvent.ACTION_UP && !moved && !longPressed && !multiTouchUsed
+                    && sink.isControlEnabled()
                     && System.currentTimeMillis() - downTimeMs < 400L) {
                 sendMappedMove(ev.getX(), ev.getY());
                 sink.onMouseButton(0, true);
@@ -170,9 +221,9 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     }
 
     private void sendMappedMove(float vx, float vy) {
-        if (dstRect.width() <= 0 || dstRect.height() <= 0) return;
-        float nx = (vx - dstRect.left) / (float) dstRect.width();
-        float ny = (vy - dstRect.top) / (float) dstRect.height();
+        if (dstRect.width() <= 0f || dstRect.height() <= 0f) return;
+        float nx = (vx - dstRect.left) / dstRect.width();
+        float ny = (vy - dstRect.top) / dstRect.height();
         int rx = Math.max(0, Math.min(remoteW - 1, Math.round(nx * remoteW)));
         int ry = Math.max(0, Math.min(remoteH - 1, Math.round(ny * remoteH)));
         sink.onMouseMove(rx, ry, remoteW, remoteH);

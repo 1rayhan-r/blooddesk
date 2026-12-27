@@ -1,4 +1,6 @@
+import { chromaticAberration } from "@remotion/effects/chromatic-aberration";
 import { vignette } from "@remotion/effects/vignette";
+import { zoomBlur } from "@remotion/effects/zoom-blur";
 import {
   CanvasImage,
   Easing,
@@ -20,18 +22,31 @@ const DirtyTileCodecInner = ({
   const { durationInFrames } = useVideoConfig();
 
   const fpsVal = Math.round(
-    interpolate(frame, [10, 42], [60, 587], {
+    interpolate(frame, [6, 36], [587, 4651], {
       extrapolateLeft: "clamp",
       extrapolateRight: "clamp",
       easing: Easing.bezier(0.16, 1, 0.3, 1),
     }),
   );
 
-  const reticleOpacity = interpolate(frame, [24, 38], [0, 1], {
+  const blurAmt = interpolate(frame, [0, 14], [18, 0], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+    easing: Easing.bezier(0.16, 1, 0.3, 1),
+  });
+  const chromaAmt = interpolate(frame, [0, 10, 22, 28, 36], [14, 0, 0, 10, 0], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });
-  const reticleScale = interpolate(frame, [24, 48], [1.28, 1], {
+  const scanY = interpolate(frame, [10, 95], [260, 740], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const reticleOpacity = interpolate(frame, [20, 32], [0, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const reticleScale = interpolate(frame, [20, 42], [1.24, 1], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
     easing: Easing.spring({ damping: 200 }),
@@ -48,19 +63,16 @@ const DirtyTileCodecInner = ({
           width: "100%",
           height: "100%",
           objectFit: "cover",
-          scale: interpolate(frame, [0, durationInFrames], [1.0, 1.09], {
+          scale: interpolate(frame, [0, durationInFrames], [1.02, 1.1], {
             extrapolateLeft: "clamp",
             extrapolateRight: "clamp",
             output: "perceptual-scale",
           }),
         }}
         effects={[
-          vignette({
-            amount: 0.6,
-            radius: 0.55,
-            feather: 0.45,
-            color: "#060609",
-          }),
+          zoomBlur({ amount: blurAmt, center: [0.68, 0.5], samples: 16 }),
+          chromaticAberration({ amount: chromaAmt, angle: 0 }),
+          vignette({ amount: 0.62, radius: 0.55, feather: 0.45, color: "#050508" }),
         ]}
       />
 
@@ -69,16 +81,16 @@ const DirtyTileCodecInner = ({
           position: "absolute",
           inset: 0,
           background:
-            "linear-gradient(90deg, rgba(7,7,11,0.95) 0%, rgba(7,7,11,0.82) 44%, rgba(7,7,11,0.14) 76%, rgba(7,7,11,0.35) 100%)",
+            "linear-gradient(90deg, rgba(7,7,11,0.96) 0%, rgba(7,7,11,0.82) 44%, rgba(7,7,11,0.12) 76%, rgba(7,7,11,0.34) 100%)",
         }}
       />
 
       <DraftingFrame
-        code="03 // 64×64 DIRTY-TILE DIFFERENTIAL CODEC"
-        label="ULTRA-LOW LATENCY PIPELINE"
+        code="03 // 64×64 SIMD DIRTY-TILE ENGINE"
+        label="DXGI GPU CAPTURE · BIT-EXACT MEMCMP"
       />
 
-      {/* Precision targeting reticle framing the 4 crimson ruby tiles */}
+      {/* Precision targeting reticle + crimson laser scan line */}
       <div
         style={{
           position: "absolute",
@@ -91,37 +103,41 @@ const DirtyTileCodecInner = ({
           pointerEvents: "none",
         }}
       >
+        <div style={{ position: "absolute", inset: 0, border: "1px dashed rgba(255, 34, 71, 0.72)" }} />
         <div
           style={{
             position: "absolute",
-            inset: 0,
-            border: "1px dashed rgba(255, 51, 88, 0.55)",
+            left: 0,
+            right: 0,
+            top: Math.max(0, Math.min(490, scanY - 256)),
+            height: 2,
+            backgroundColor: "#FF2247",
+            boxShadow: "0 0 18px rgba(255, 34, 71, 0.95)",
           }}
         />
         <div
           style={{
             position: "absolute",
-            top: -34,
+            top: -36,
             right: 0,
             fontFamily: monoFont,
             fontSize: 20,
             letterSpacing: "0.14em",
             color: "#FF3358",
-            backgroundColor: "rgba(9, 9, 12, 0.85)",
-            padding: "4px 12px",
-            border: "1px solid rgba(217, 20, 58, 0.7)",
+            backgroundColor: "rgba(9, 9, 12, 0.9)",
+            padding: "4px 14px",
+            border: "1px solid rgba(255, 34, 71, 0.8)",
           }}
         >
-          4 DIRTY TILES · 575 B WIRE
+          4 DIRTY TILES · 215 µs ENCODE
         </div>
       </div>
 
-      {/* Left Kinetic Speed Showcase */}
       <div
         style={{
           position: "absolute",
-          left: 120,
-          top: 168,
+          left: 118,
+          top: 162,
           width: 900,
           display: "flex",
           flexDirection: "column",
@@ -133,35 +149,31 @@ const DirtyTileCodecInner = ({
             fontFamily: monoFont,
             fontSize: 24,
             letterSpacing: "0.2em",
-            color: "#FF3358",
-            marginBottom: 18,
-            opacity: interpolate(frame, [4, 18], [0, 1], {
-              extrapolateLeft: "clamp",
-              extrapolateRight: "clamp",
-            }),
+            color: "#FF2247",
+            marginBottom: 16,
           }}
         >
           {headline}
         </Interactive.Div>
 
         <Interactive.Div
-          name="587 FPS Counter"
+          name="4651 FPS Counter"
           style={{
             fontFamily: displayFont,
-            fontSize: 160,
+            fontSize: 156,
             fontWeight: 700,
             lineHeight: 0.92,
             letterSpacing: "-0.04em",
             color: "#FFFFFF",
-            translate: interpolate(frame, [8, 30], ["0px 60px", "0px 0px"], {
+            translate: interpolate(frame, [6, 26], ["0px 60px", "0px 0px"], {
               extrapolateLeft: "clamp",
               extrapolateRight: "clamp",
               easing: Easing.bezier(0.16, 1, 0.3, 1),
             }),
           }}
         >
-          {fpsVal}
-          <span style={{ color: "#D9143A", fontSize: 82, marginLeft: 16 }}>
+          {fpsVal.toLocaleString("en-US")}
+          <span style={{ color: "#FF1E42", fontSize: 78, marginLeft: 16 }}>
             FPS
           </span>
         </Interactive.Div>
@@ -170,96 +182,25 @@ const DirtyTileCodecInner = ({
           name="Latency Subhead"
           style={{
             fontFamily: displayFont,
-            fontSize: 44,
+            fontSize: 42,
             fontWeight: 500,
             color: "#E5E7EB",
             marginTop: 22,
-            opacity: interpolate(frame, [18, 34], [0, 1], {
-              extrapolateLeft: "clamp",
-              extrapolateRight: "clamp",
-            }),
           }}
         >
-          1.70 ms encode · 15 µs decode on 1080p.
+          0.21 ms encode · 0.015 ms decode · 79 FPS real 5MP DXGI.
         </Interactive.Div>
 
-        {/* Staggered 3 engineering specs */}
-        <div
-          style={{
-            marginTop: 46,
-            display: "flex",
-            flexDirection: "column",
-            gap: 20,
-          }}
-        >
-          <Interactive.Div
-            name="Metric Row 1"
-            style={{
-              borderLeft: "4px solid #D9143A",
-              paddingLeft: 24,
-              fontFamily: monoFont,
-              fontSize: 27,
-              color: "#F4F4F6",
-              opacity: interpolate(frame, [28, 42], [0, 1], {
-                extrapolateLeft: "clamp",
-                extrapolateRight: "clamp",
-              }),
-              translate: interpolate(frame, [28, 44], ["-28px 0px", "0px 0px"], {
-                extrapolateLeft: "clamp",
-                extrapolateRight: "clamp",
-                easing: Easing.bezier(0.16, 1, 0.3, 1),
-              }),
-            }}
-          >
-            <strong style={{ color: "#FF3358" }}>4B SOLID-RLE</strong> — 4,096×
-            flat-UI compression
-          </Interactive.Div>
-
-          <Interactive.Div
-            name="Metric Row 2"
-            style={{
-              borderLeft: "4px solid #D9143A",
-              paddingLeft: 24,
-              fontFamily: monoFont,
-              fontSize: 27,
-              color: "#F4F4F6",
-              opacity: interpolate(frame, [36, 50], [0, 1], {
-                extrapolateLeft: "clamp",
-                extrapolateRight: "clamp",
-              }),
-              translate: interpolate(frame, [36, 52], ["-28px 0px", "0px 0px"], {
-                extrapolateLeft: "clamp",
-                extrapolateRight: "clamp",
-                easing: Easing.bezier(0.16, 1, 0.3, 1),
-              }),
-            }}
-          >
-            <strong style={{ color: "#FF3358" }}>10 KB/s LIVE</strong> — 448 B
-            real 3440×1440 deltas
-          </Interactive.Div>
-
-          <Interactive.Div
-            name="Metric Row 3"
-            style={{
-              borderLeft: "4px solid #D9143A",
-              paddingLeft: 24,
-              fontFamily: monoFont,
-              fontSize: 27,
-              color: "#F4F4F6",
-              opacity: interpolate(frame, [44, 58], [0, 1], {
-                extrapolateLeft: "clamp",
-                extrapolateRight: "clamp",
-              }),
-              translate: interpolate(frame, [44, 60], ["-28px 0px", "0px 0px"], {
-                extrapolateLeft: "clamp",
-                extrapolateRight: "clamp",
-                easing: Easing.bezier(0.16, 1, 0.3, 1),
-              }),
-            }}
-          >
-            <strong style={{ color: "#FF3358" }}>ZSTD + DEFLATERAW</strong> —
-            native browser decode
-          </Interactive.Div>
+        <div style={{ marginTop: 42, display: "flex", flexDirection: "column", gap: 18 }}>
+          <div style={{ borderLeft: "4px solid #FF1E42", paddingLeft: 24, fontFamily: monoFont, fontSize: 26, color: "#F4F4F6" }}>
+            <strong style={{ color: "#FF3358" }}>AVX2 MEMCMP BAND-SKIP</strong> — 0 hash collisions
+          </div>
+          <div style={{ borderLeft: "4px solid #FF1E42", paddingLeft: 24, fontFamily: monoFont, fontSize: 26, color: "#F4F4F6" }}>
+            <strong style={{ color: "#FF3358" }}>DXGI GPU DUPLICATION</strong> — 0-copy idle desktop
+          </div>
+          <div style={{ borderLeft: "4px solid #FF1E42", paddingLeft: 24, fontFamily: monoFont, fontSize: 26, color: "#F4F4F6" }}>
+            <strong style={{ color: "#FF3358" }}>4B SOLID-RLE + ZSTD + DEFLATERAW</strong> — 26,144× ratio
+          </div>
         </div>
       </div>
     </>

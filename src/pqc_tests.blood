@@ -1,0 +1,75 @@
+namespace blooddesk.pqc
+
+test "ml-kem-768 ntt matches schoolbook negacyclic multiplication" {
+    let a: [u32; 256] = [0; 256]
+    let b: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        a[i] = ((i * 37 + 11) % 3329).to_u32()
+        b[i] = ((i * 53 + 7) % 3329).to_u32()
+    }
+    // Check inv_ntt(ntt(a)) == a
+    let rt = inv_ntt(ntt(a))
+    for i in 0..256 {
+        assert rt[i] == a[i]
+    }
+    // Check NTT multiplication == schoolbook multiplication mod (X^256 + 1, 3329)
+    let fast = inv_ntt(multiply_ntts(ntt(a), ntt(b)))
+    let slow: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        for j in 0..256 {
+            let prod = (a[i] * b[j]) % 3329
+            if i + j < 256 {
+                slow[i + j] = (slow[i + j] + prod) % 3329
+            } else {
+                let k = i + j - 256
+                slow[k] = (slow[k] + 3329 - prod) % 3329
+            }
+        }
+    }
+    for i in 0..256 {
+        assert fast[i] == slow[i]
+    }
+}
+
+test "nist fips 203 ml-kem-768 keygen encaps decaps and implicit rejection" {
+    let d: [u8; 32] = [0x11; 32]
+    let z: [u8; 32] = [0x22; 32]
+    let m: [u8; 32] = [0x33; 32]
+    let kp = mlkem768_keygen_internal(d, z)
+    assert kp.ek.len() == EK_LEN
+    assert kp.dk.len() == DK_LEN
+
+    let (ct, ss_enc) = mlkem768_encaps_internal(kp.ek.view_of(), m)?
+    assert ct.len() == CT_LEN
+
+    let ss_dec = mlkem768_decaps(kp.dk.view_of(), ct.view_of())?
+    assert std.crypto.ct_eq(ss_enc, ss_dec)
+
+    // Fujisaki-Okamoto implicit rejection: flipping 1 bit in ct must yield a different secret.
+    let bad_ct = ct.clone()
+    bad_ct[512] = bad_ct[512] ^ 0x01
+    let ss_bad = mlkem768_decaps(kp.dk.view_of(), bad_ct.view_of())?
+    assert !std.crypto.ct_eq(ss_enc, ss_bad)
+}
+
+test "hybrid x25519 plus ml-kem-768 post-quantum session handshake" {
+    provide { std.sys.Random.Live } {
+        let host_kp = hybrid_keygen()?
+        let encap = hybrid_encaps(host_kp.x25519_pk, host_kp.mlkem.ek.view_of())?
+        let host_ss = hybrid_decaps(host_kp, encap.x25519_ephemeral_pk, encap.mlkem_ct.view_of())?
+        assert std.crypto.ct_eq(encap.shared_secret, host_ss)
+
+        // Plug the hybrid post-quantum secret straight into BloodDesk's ChaCha20-Poly1305 AEAD channel.
+        let hn = std.bytes.of_str("host-pq-nonce-01")
+        let cn = std.bytes.of_str("clnt-pq-nonce-02")
+        let keys = blooddesk.crypto.derive_session_keys(host_ss, "482917", hn.view_of(), cn.view_of())?
+        let host_ch = blooddesk.crypto.AeadChannel.for_host(keys)
+        let cli_ch = blooddesk.crypto.AeadChannel.for_client(keys)
+
+        let sealed = std.bytes.Bytes.with_capacity(128)
+        let opened = std.bytes.Bytes.with_capacity(128)
+        let seq = host_ch.seal(1, std.bytes.of_str("BDK1-PQ").view_of(), std.bytes.of_str("post-quantum-frame").view_of(), mut sealed)?
+        cli_ch.open(1, seq, std.bytes.of_str("BDK1-PQ").view_of(), sealed.view_of(), mut opened)?
+        assert opened.to_str()? == "post-quantum-frame"
+    }
+}

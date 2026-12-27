@@ -36,11 +36,12 @@ test "http header lookup and embedded viewer html" {
     let key = find_http_header(req, "sec-websocket-key")
     assert key is .Some(v) && v == "dGhlIHNhbXBsZSBub25jZQ=="
 
-    let html = viewer_html("482 917 304", 1920, 1080)
+    let html = viewer_html("482 917 304", 1920, 1080, "BDK-TEST-CODE", "<svg></svg>")
     assert html.contains("BloodDesk")
     assert html.contains("482 917 304")
     assert html.contains("DecompressionStream('deflate-raw')")
     assert html.contains("manifest.webmanifest")
     assert html.contains("touchstart")
+    assert html.contains("BDK-TEST-CODE")
     assert viewer_manifest().contains("\"name\":\"BloodDesk\"")
 }

@@ -43,6 +43,10 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("blooddesk error: session crypto failure")
                 1
             }
+            blooddesk.pqc.PqcError.InvalidKeyLength | blooddesk.pqc.PqcError.InvalidCiphertextLength | blooddesk.pqc.PqcError.InvalidPublicKey | blooddesk.pqc.PqcError.KeyExchangeFailed => {
+                std.sys.Stdio.eprintln("blooddesk error: post-quantum ML-KEM-768 handshake failure")
+                1
+            }
             blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => {
                 std.sys.Stdio.eprintln("blooddesk error: wire protocol failure")
                 1
@@ -66,6 +70,7 @@ priv fn run_cli() needs {
     blooddesk.platform.PlatformError,
     blooddesk.codec.CodecError,
     blooddesk.crypto.CryptoError,
+    blooddesk.pqc.PqcError,
     blooddesk.proto.ProtoError,
 } {
     let args = std.os.args()
@@ -140,19 +145,21 @@ priv fn print_info() needs {
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v0.1.0 (written in Blood)
+BloodDesk v0.3.0 (written in Blood · Windows & Linux CLI + Android APK)
   Device ID      : $id_str
   Ed25519 PubKey : $pk_hex
+  Post-Quantum   : Hybrid X25519 + ML-KEM-768 (NIST FIPS 203, 0 unsafe)
+  Transport AEAD : ChaCha20-Poly1305 & AES-256-GCM (HW AES-NI)
   Display        : $mon
-  Wire Protocol  : BDK1 (16B header, ChaCha20-Poly1305 AEAD, 64x64 dirty tiles)
-  Codecs         : Solid-RLE (4B) + Zstd (native) + DeflateRaw (zero-install browser)
+  Wire Protocol  : BDK1 (16B zero-alloc header, 64x64 dirty tiles)
+  Codecs         : Solid-RLE (4B) + Zstd (native) + DeflateRaw (zero-install browser/Android)
 """
     std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v0.1.0 — Ultra-fast, memory-safe remote desktop engine written in Blood
+BloodDesk v0.3.0 — Post-Quantum, ultra-fast portable remote desktop written in Blood
 
 USAGE:
   blooddesk host [--port 21118] [--pin 482917] [--fps 60]

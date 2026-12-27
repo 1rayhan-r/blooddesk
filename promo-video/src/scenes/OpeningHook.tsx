@@ -1,4 +1,6 @@
+import { chromaticAberration } from "@remotion/effects/chromatic-aberration";
 import { vignette } from "@remotion/effects/vignette";
+import { zoomBlur } from "@remotion/effects/zoom-blur";
 import {
   CanvasImage,
   Easing,
@@ -8,7 +10,11 @@ import {
   useCurrentFrame,
   useVideoConfig,
 } from "remotion";
-import { ArterialPulseLine, DraftingFrame } from "../components/BloodOverlays";
+import {
+  ArterialPulseLine,
+  ArterialShockwave,
+  DraftingFrame,
+} from "../components/BloodOverlays";
 import { displayFont, monoFont } from "../fonts";
 
 const OpeningHookInner = ({
@@ -19,15 +25,29 @@ const OpeningHookInner = ({
   const frame = useCurrentFrame();
   const { durationInFrames } = useVideoConfig();
 
-  const ruleScaleY = interpolate(frame, [4, 28], [0, 1], {
+  const ruleScaleY = interpolate(frame, [4, 24], [0, 1], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
     easing: Easing.bezier(0.16, 1, 0.3, 1),
   });
 
+  // High-impact optical slam on entry + beat-synced crimson aberration hit
+  const introBlur = interpolate(frame, [0, 18], [26, 0], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+    easing: Easing.bezier(0.16, 1, 0.3, 1),
+  });
+  const chroma = interpolate(frame, [0, 12, 24, 56, 62, 72], [18, 4, 0, 0, 11, 0], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const crimsonFlash = interpolate(frame, [0, 8, 18], [0.42, 0.14, 0], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+
   return (
     <>
-      {/* Suspended faceted ruby Blood-drop prism in titanium ring */}
       <CanvasImage
         src={staticFile("blood-drop-backdrop.jpg")}
         style={{
@@ -36,76 +56,83 @@ const OpeningHookInner = ({
           width: "100%",
           height: "100%",
           objectFit: "cover",
-          scale: interpolate(frame, [0, durationInFrames], [1.03, 1.12], {
+          scale: interpolate(frame, [0, durationInFrames], [1.14, 1.03], {
             extrapolateLeft: "clamp",
             extrapolateRight: "clamp",
+            easing: Easing.bezier(0.16, 1, 0.3, 1),
             output: "perceptual-scale",
           }),
         }}
         effects={[
-          vignette({
-            amount: 0.62,
-            radius: 0.58,
-            feather: 0.42,
-            color: "#060609",
-          }),
+          zoomBlur({ amount: introBlur, center: [0.74, 0.48], samples: 16 }),
+          chromaticAberration({ amount: chroma, angle: 12 }),
+          vignette({ amount: 0.62, radius: 0.56, feather: 0.44, color: "#050508" }),
         ]}
       />
 
-      {/* Left darkroom contrast scrim */}
+      {/* Arterial crimson flash & left contrast scrim */}
+      <div
+        style={{
+          position: "absolute",
+          inset: 0,
+          backgroundColor: "#D9143A",
+          opacity: crimsonFlash,
+          pointerEvents: "none",
+        }}
+      />
       <div
         style={{
           position: "absolute",
           inset: 0,
           background:
-            "linear-gradient(90deg, rgba(8,8,11,0.94) 0%, rgba(8,8,11,0.78) 46%, rgba(8,8,11,0.10) 100%)",
+            "linear-gradient(90deg, rgba(7,7,10,0.95) 0%, rgba(7,7,10,0.78) 46%, rgba(7,7,10,0.08) 100%)",
         }}
       />
 
+      {/* Concentric crimson shockwave pulsing from the suspended ruby blood droplet */}
+      <ArterialShockwave cx="74%" cy="48%" maxSize={680} />
+
       <DraftingFrame
-        code="01 // POWERED BY THE BLOOD LANGUAGE"
-        label="ZERO GC · ZERO UNSAFE · FORMALLY PROVED"
+        code="01 // FORGED IN THE BLOOD LANGUAGE"
+        label="ZERO GC · ZERO UNSAFE · POST-QUANTUM"
       />
 
-      {/* Left architectural arterial crimson rail */}
       <div
         style={{
           position: "absolute",
-          left: 116,
-          top: 210,
-          width: 4,
-          height: 580,
-          backgroundColor: "#D9143A",
+          left: 114,
+          top: 204,
+          width: 5,
+          height: 590,
+          backgroundColor: "#FF1E42",
+          boxShadow: "0 0 28px rgba(255, 30, 66, 0.75)",
           transformOrigin: "top center",
           scale: `1 ${ruleScaleY}`,
         }}
       />
 
-      {/* Hero Typography + Iconic Nano Banana Logo Lockup */}
       <div
         style={{
           position: "absolute",
           left: 158,
-          top: 214,
-          width: 1140,
+          top: 208,
+          width: 1120,
           display: "flex",
           flexDirection: "column",
         }}
       >
-        {/* Official Nano Banana Ruby Drop-Grid Mark + Language Callout */}
         <Interactive.Div
           name="Blood Brand Lockup"
           style={{
             display: "flex",
             alignItems: "center",
             gap: 22,
-            marginBottom: 26,
-            opacity: interpolate(frame, [4, 20], [0, 1], {
+            marginBottom: 24,
+            opacity: interpolate(frame, [4, 18], [0, 1], {
               extrapolateLeft: "clamp",
               extrapolateRight: "clamp",
-              easing: Easing.bezier(0.16, 1, 0.3, 1),
             }),
-            translate: interpolate(frame, [4, 22], ["0px 18px", "0px 0px"], {
+            translate: interpolate(frame, [4, 20], ["0px 18px", "0px 0px"], {
               extrapolateLeft: "clamp",
               extrapolateRight: "clamp",
               easing: Easing.bezier(0.16, 1, 0.3, 1),
@@ -115,10 +142,10 @@ const OpeningHookInner = ({
           <CanvasImage
             src={staticFile("logo.png")}
             style={{
-              width: 72,
-              height: 72,
-              border: "1px solid rgba(255, 51, 88, 0.45)",
-              scale: interpolate(frame, [4, 24], [0.88, 1], {
+              width: 76,
+              height: 76,
+              border: "1px solid rgba(255, 42, 78, 0.7)",
+              scale: interpolate(frame, [4, 22], [0.82, 1], {
                 extrapolateLeft: "clamp",
                 extrapolateRight: "clamp",
                 easing: Easing.spring({ damping: 200 }),
@@ -130,10 +157,10 @@ const OpeningHookInner = ({
             <div
               style={{
                 fontFamily: monoFont,
-                fontSize: 23,
+                fontSize: 24,
                 fontWeight: 700,
-                letterSpacing: "0.22em",
-                color: "#FF2A4E",
+                letterSpacing: "0.24em",
+                color: "#FF2247",
               }}
             >
               WRITTEN IN BLOOD v0.0.24
@@ -143,38 +170,34 @@ const OpeningHookInner = ({
                 fontFamily: monoFont,
                 fontSize: 18,
                 letterSpacing: "0.14em",
-                color: "rgba(244, 244, 246, 0.56)",
+                color: "rgba(244, 244, 246, 0.62)",
               }}
             >
-              MEMORY-SAFE SYSTEMS ENGINE · 0 UNSAFE · 0 GC
+              WINDOWS + LINUX CLI · 36.5 KB ANDROID APK · ML-KEM-768
             </div>
           </div>
         </Interactive.Div>
 
-        {/* Masked kinetic brand reveal */}
         <div style={{ overflow: "hidden", paddingBottom: 8 }}>
           <Interactive.Div
             name="BloodDesk Hero Wordmark"
             style={{
               fontFamily: displayFont,
-              fontSize: 158,
+              fontSize: 164,
               fontWeight: 700,
-              lineHeight: 0.94,
+              lineHeight: 0.92,
               letterSpacing: "-0.04em",
               color: "#F4F4F6",
-              translate: interpolate(
-                frame,
-                [10, 34],
-                ["0px 168px", "0px 0px"],
-                {
-                  extrapolateLeft: "clamp",
-                  extrapolateRight: "clamp",
-                  easing: Easing.bezier(0.16, 1, 0.3, 1),
-                },
-              ),
+              translate: interpolate(frame, [8, 30], ["0px 175px", "0px 0px"], {
+                extrapolateLeft: "clamp",
+                extrapolateRight: "clamp",
+                easing: Easing.bezier(0.16, 1, 0.3, 1),
+              }),
             }}
           >
-            <span style={{ color: "#D9143A" }}>BLOOD</span>
+            <span style={{ color: "#FF1E42", textShadow: "0 0 42px rgba(217,20,58,0.6)" }}>
+              BLOOD
+            </span>
             <span>DESK</span>
           </Interactive.Div>
         </div>
@@ -184,17 +207,16 @@ const OpeningHookInner = ({
           style={{
             fontFamily: displayFont,
             fontSize: 46,
-            fontWeight: 400,
+            fontWeight: 500,
             lineHeight: 1.24,
-            color: "rgba(244, 244, 246, 0.88)",
+            color: "rgba(244, 244, 246, 0.9)",
             marginTop: 22,
             maxWidth: 880,
-            opacity: interpolate(frame, [24, 42], [0, 1], {
+            opacity: interpolate(frame, [20, 36], [0, 1], {
               extrapolateLeft: "clamp",
               extrapolateRight: "clamp",
-              easing: Easing.bezier(0.16, 1, 0.3, 1),
             }),
-            translate: interpolate(frame, [24, 44], ["0px 26px", "0px 0px"], {
+            translate: interpolate(frame, [20, 38], ["0px 24px", "0px 0px"], {
               extrapolateLeft: "clamp",
               extrapolateRight: "clamp",
               easing: Easing.bezier(0.16, 1, 0.3, 1),
@@ -204,61 +226,34 @@ const OpeningHookInner = ({
           {subtitle}
         </Interactive.Div>
 
-        {/* Arterial heartbeat line */}
-        <div style={{ marginTop: 28 }}>
-          <ArterialPulseLine width={760} delayFrames={20} />
+        <div style={{ marginTop: 26 }}>
+          <ArterialPulseLine width={780} delayFrames={16} />
         </div>
 
-        {/* Technical registration strip */}
         <Interactive.Div
           name="Hero Spec Strip"
           style={{
             display: "flex",
-            gap: 20,
-            marginTop: 22,
+            gap: 18,
+            marginTop: 20,
             fontFamily: monoFont,
             fontSize: 21,
             letterSpacing: "0.08em",
-            color: "rgba(244, 244, 246, 0.84)",
-            opacity: interpolate(frame, [38, 56], [0, 1], {
+            color: "#FFFFFF",
+            opacity: interpolate(frame, [32, 48], [0, 1], {
               extrapolateLeft: "clamp",
               extrapolateRight: "clamp",
-            }),
-            translate: interpolate(frame, [38, 56], ["0px 16px", "0px 0px"], {
-              extrapolateLeft: "clamp",
-              extrapolateRight: "clamp",
-              easing: Easing.bezier(0.16, 1, 0.3, 1),
             }),
           }}
         >
-          <span
-            style={{
-              padding: "10px 18px",
-              border: "1px solid rgba(217, 20, 58, 0.75)",
-              backgroundColor: "rgba(217, 20, 58, 0.16)",
-              color: "#FFFFFF",
-            }}
-          >
-            1.2 MB PORTABLE .EXE
+          <span style={{ padding: "10px 18px", border: "1px solid #FF1E42", backgroundColor: "rgba(217,20,58,0.22)" }}>
+            4,651 FPS CODEC
           </span>
-          <span
-            style={{
-              padding: "10px 18px",
-              border: "1px solid rgba(217, 20, 58, 0.45)",
-              backgroundColor: "rgba(19, 21, 27, 0.82)",
-              color: "#FFD4DC",
-            }}
-          >
-            28.5 KB ANDROID APK
+          <span style={{ padding: "10px 18px", border: "1px solid rgba(255,42,78,0.5)", backgroundColor: "rgba(18,19,25,0.86)", color: "#FFD4DC" }}>
+            ML-KEM-768 PQC
           </span>
-          <span
-            style={{
-              padding: "10px 18px",
-              border: "1px solid rgba(255, 255, 255, 0.18)",
-              backgroundColor: "rgba(19, 21, 27, 0.82)",
-            }}
-          >
-            5.4 MiB RAM
+          <span style={{ padding: "10px 18px", border: "1px solid rgba(255,255,255,0.2)", backgroundColor: "rgba(18,19,25,0.86)" }}>
+            1.3 MB BIN · 36 KB APK
           </span>
         </Interactive.Div>
       </div>
@@ -273,7 +268,7 @@ export const OpeningHook = Interactive.create({
     ...Interactive.backgroundSchema,
     subtitle: {
       type: "string",
-      default: "Remote desktop forged in Blood. Arterial speed, zero bloat.",
+      default: "4,651 FPS dirty-tile engine. Post-quantum secured. Pure Blood.",
       description: "Opening Tagline",
     },
   },

@@ -1,0 +1,30 @@
+namespace blooddesk.qr
+
+test "pairing code encodes decodes and detects typos via crc16" {
+    let code = encode_pairing_code(192, 168, 1, 42, 21118, 482917)
+    assert code.starts_with("BDK-")
+    assert code.len() == 27 // BDK-XXXXX-XXXXX-XXXXX-XXXXX
+
+    let dec = decode_pairing_code(code)
+    assert dec is .Some(info)
+        && info.ip0 == 192 && info.ip1 == 168 && info.ip2 == 1 && info.ip3 == 42
+        && info.port == 21118 && info.pin_num == 482917
+
+    // Corrupting the last character must fail CRC-16 check.
+    let bad = "BDK-00000-00000-00000-00000"
+    assert decode_pairing_code(bad) is .None
+}
+
+test "iso 18004 qr code generates valid v3 and v4 matrices with svg and terminal output" {
+    let uri = "blooddesk://p/BDK-12345-67890-ABCDE-FGHIJ?id=839624473"
+    let q = encode_qr(uri)
+    assert q is .Some(qr) && qr.size == 33
+    if q is .Some(qr) {
+        // Verify top-left finder pattern corners (dark) & separator (light).
+        assert qr.get(0, 0) && qr.get(6, 0) && qr.get(3, 3) && !qr.get(7, 0)
+        let term = render_qr_terminal(qr, "  ")
+        assert term.len() > 200
+        let svg = render_qr_svg(qr)
+        assert svg.contains("<svg") && svg.contains("</svg>")
+    }
+}

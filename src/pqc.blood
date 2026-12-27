@@ -1,0 +1,590 @@
+namespace blooddesk.pqc
+
+// NIST FIPS 203 ML-KEM-768 + X25519 Hybrid Post-Quantum Key Encapsulation Mechanism.
+// Implemented in 100% pure memory-safe Blood (zero `unsafe`) using `std.crypto` FIPS 202
+// SHA3-256 / SHA3-512 / SHAKE128 / SHAKE256, X25519, and constant-time `std.crypto.ct_eq`.
+
+pub const Q: u32 = 3329
+pub const N: u64 = 256
+pub const K: u64 = 3
+pub const DU: u64 = 10
+pub const DV: u64 = 4
+
+/// Exact FIPS 203 ML-KEM-768 byte sizes.
+pub const EK_LEN: u64 = 1184 // 384 * 3 + 32
+pub const DK_LEN: u64 = 2400 // 384 * 3 + 1184 + 32 + 32
+pub const CT_LEN: u64 = 1088 // 32 * 10 * 3 + 32 * 4
+pub const SS_LEN: u64 = 32
+
+/// Combined X25519 (32B) + ML-KEM-768 sizes for hybrid post-quantum handshakes.
+pub const HYBRID_PK_LEN: u64 = 32 + EK_LEN // 1216 B
+pub const HYBRID_CT_LEN: u64 = 32 + CT_LEN // 1120 B
+
+@derive(Copy, Eq, Show)
+pub enum PqcError {
+    InvalidKeyLength
+    InvalidCiphertextLength
+    InvalidPublicKey
+    KeyExchangeFailed
+}
+
+/// ML-KEM-768 keypair (1,184-byte encapsulation key + 2,400-byte decapsulation key).
+pub struct MlKem768KeyPair {
+    pub ek: Vec<u8>
+    pub dk: Vec<u8>
+}
+
+/// Hybrid X25519 + ML-KEM-768 keypair (quantum-resistant + classical ECDH defense-in-depth).
+pub struct HybridKeyPair {
+    pub x25519_sk: [u8; 32]
+    pub x25519_pk: [u8; 32]
+    pub mlkem: MlKem768KeyPair
+}
+
+/// Encapsulated hybrid ciphertext + derived 32-byte post-quantum hybrid shared secret.
+pub struct HybridEncap {
+    pub x25519_ephemeral_pk: [u8; 32]
+    pub mlkem_ct: Vec<u8>
+    pub shared_secret: [u8; 32]
+}
+
+/// Exact FIPS 203 NTT twiddle factors: `zeta^BitRev7(i) mod 3329` with `zeta = 17`.
+priv const ZETAS: [u32; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848,
+    1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333,
+    1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055,
+    650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402,
+    2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100,
+    1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687,
+    939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645,
+    1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886,
+    1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+/// Fast constant-time Barrett reduction modulo q = 3329 for `0 <= x < 3329 * 3329`.
+priv fn barrett_q(x: u32) -> u32 {
+    let t = ((x.to_u64() * 5039) >> 24).to_u32()
+    let r = x - t * Q
+    if r >= Q { r - Q } else { r }
+}
+
+priv fn add_q(a: u32, b: u32) -> u32 {
+    let s = a + b
+    if s >= Q { s - Q } else { s }
+}
+
+priv fn sub_q(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { a + Q - b }
+}
+
+priv fn mul_q(a: u32, b: u32) -> u32 {
+    barrett_q(a * b)
+}
+
+/// Forward Number Theoretic Transform in Z_3329[X]/(X^256 + 1) (FIPS 203 Algorithm 9).
+pub fn ntt(src: [u32; 256]) -> [u32; 256] {
+    let f = src
+    let k: u64 = 1
+    let len: u64 = 128
+    while len >= 2 {
+        let start: u64 = 0
+        while start < 256 {
+            let zeta = ZETAS[k]
+            k += 1
+            for j in start..(start + len) {
+                let t = mul_q(zeta, f[j + len])
+                f[j + len] = sub_q(f[j], t)
+                f[j] = add_q(f[j], t)
+            }
+            start += len * 2
+        }
+        len = len >> 1
+    }
+    f
+}
+
+/// Inverse Number Theoretic Transform (FIPS 203 Algorithm 10).
+pub fn inv_ntt(src: [u32; 256]) -> [u32; 256] {
+    let f = src
+    let k: u64 = 127
+    let len: u64 = 2
+    while len <= 128 {
+        let start: u64 = 0
+        while start < 256 {
+            let zeta = ZETAS[k]
+            k -= 1
+            for j in start..(start + len) {
+                let t = f[j]
+                f[j] = add_q(t, f[j + len])
+                f[j + len] = mul_q(zeta, sub_q(f[j + len], t))
+            }
+            start += len * 2
+        }
+        len = len << 1
+    }
+    // 128^-1 mod 3329 = 3303
+    for i in 0..256 {
+        f[i] = mul_q(f[i], 3303)
+    }
+    f
+}
+
+/// Pointwise multiplication of two NTT-domain polynomials (FIPS 203 Algorithms 11 & 12).
+pub fn multiply_ntts(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let h: [u32; 256] = [0; 256]
+    for i in 0..128 {
+        let z = ZETAS[64 + (i >> 1)]
+        let gamma = if (i & 1) == 0 { z } else { Q - z }
+        let idx = i * 2
+        let a0 = a[idx]
+        let a1 = a[idx + 1]
+        let b0 = b[idx]
+        let b1 = b[idx + 1]
+        h[idx] = add_q(mul_q(a0, b0), mul_q(mul_q(a1, b1), gamma))
+        h[idx + 1] = add_q(mul_q(a0, b1), mul_q(a1, b0))
+    }
+    h
+}
+
+priv fn poly_add(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 { out[i] = add_q(a[i], b[i]) }
+    out
+}
+
+priv fn poly_sub(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 { out[i] = sub_q(a[i], b[i]) }
+    out
+}
+
+/// Rejection-samples a uniform NTT-domain polynomial from SHAKE128(rho || j || i) (FIPS 203 Alg 7).
+priv fn sample_ntt(rho: [u8], col_j: u8, row_i: u8) -> [u32; 256] {
+    let seed: [u8; 34] = [0; 34]
+    for idx in 0..32 { seed[idx] = rho[idx] }
+    seed[32] = col_j
+    seed[33] = row_i
+    // 672 bytes (4 SHAKE128 blocks) yields >256 accepted samples with overwhelming probability (>1 - 2^-128).
+    let stream = std.crypto.shake128(seed, 840)
+    let a: [u32; 256] = [0; 256]
+    let j: u64 = 0
+    let p: u64 = 0
+    while j < 256 && p + 3 <= stream.len() {
+        let b0 = stream[p].to_u32()
+        let b1 = stream[p + 1].to_u32()
+        let b2 = stream[p + 2].to_u32()
+        p += 3
+        let d1 = b0 | ((b1 & 0x0f) << 8)
+        let d2 = (b1 >> 4) | (b2 << 4)
+        if d1 < Q {
+            a[j] = d1
+            j += 1
+        }
+        if d2 < Q && j < 256 {
+            a[j] = d2
+            j += 1
+        }
+    }
+    a
+}
+
+/// Samples a centered binomial distribution polynomial with eta = 2 from SHAKE256(sigma || n) (FIPS 203 Alg 8).
+priv fn sample_cbd2(sigma: [u8], nonce: u8) -> [u32; 256] {
+    let seed: [u8; 33] = [0; 33]
+    for idx in 0..32 { seed[idx] = sigma[idx] }
+    seed[32] = nonce
+    let bytes = std.crypto.shake256(seed, 128)
+    let f: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let bit_pos = i * 4
+        let byte_idx = bit_pos >> 3
+        let shift = (bit_pos & 7).to_u32()
+        let nib = (bytes[byte_idx].to_u32() >> shift) & 0x0f
+        let x = (nib & 1) + ((nib >> 1) & 1)
+        let y = ((nib >> 2) & 1) + ((nib >> 3) & 1)
+        f[i] = sub_q(x, y)
+    }
+    f
+}
+
+priv fn compress_d(x: u32, d: u64) -> u32 {
+    let mask = (1u64 << d) - 1
+    ((((x.to_u64() << d) + 1664) / 3329) & mask).to_u32()
+}
+
+priv fn decompress_d(y: u32, d: u64) -> u32 {
+    (((y.to_u64() * 3329) + (1u64 << (d - 1))) >> d).to_u32()
+}
+
+/// Encodes 256 12-bit coefficients into 384 bytes (FIPS 203 ByteEncode_12).
+priv fn byte_encode_12(f: [u32; 256], mut out: Vec<u8>) {
+    for i in 0..128 {
+        let a = f[i * 2] % Q
+        let b = f[i * 2 + 1] % Q
+        out.push((a & 0xff).to_u8())
+        out.push((((a >> 8) & 0x0f) | ((b & 0x0f) << 4)).to_u8())
+        out.push(((b >> 4) & 0xff).to_u8())
+    }
+}
+
+/// Decodes 384 bytes into 256 12-bit coefficients and validates every coeff < Q (FIPS 203 ByteDecode_12).
+priv fn byte_decode_12_checked(src: [u8], off: u64) -> [u32; 256] fails { PqcError } {
+    let f: [u32; 256] = [0; 256]
+    for i in 0..128 {
+        let p = off + i * 3
+        let b0 = src[p].to_u32()
+        let b1 = src[p + 1].to_u32()
+        let b2 = src[p + 2].to_u32()
+        let c0 = b0 | ((b1 & 0x0f) << 8)
+        let c1 = (b1 >> 4) | (b2 << 4)
+        if c0 >= Q || c1 >= Q { fail .InvalidPublicKey }
+        f[i * 2] = c0
+        f[i * 2 + 1] = c1
+    }
+    f
+}
+
+/// Encodes 256 compressed 10-bit coefficients into 320 bytes (ML-KEM-768 u vector).
+priv fn encode_poly_d10(f: [u32; 256], mut out: Vec<u8>) {
+    for i in 0..64 {
+        let c0 = compress_d(f[i * 4], DU)
+        let c1 = compress_d(f[i * 4 + 1], DU)
+        let c2 = compress_d(f[i * 4 + 2], DU)
+        let c3 = compress_d(f[i * 4 + 3], DU)
+        out.push((c0 & 0xff).to_u8())
+        out.push((((c0 >> 8) & 0x03) | ((c1 & 0x3f) << 2)).to_u8())
+        out.push((((c1 >> 6) & 0x0f) | ((c2 & 0x0f) << 4)).to_u8())
+        out.push((((c2 >> 4) & 0x3f) | ((c3 & 0x03) << 6)).to_u8())
+        out.push(((c3 >> 2) & 0xff).to_u8())
+    }
+}
+
+/// Decodes 320 bytes into 256 decompressed 10-bit coefficients.
+priv fn decode_poly_d10(src: [u8], off: u64) -> [u32; 256] {
+    let f: [u32; 256] = [0; 256]
+    for i in 0..64 {
+        let p = off + i * 5
+        let b0 = src[p].to_u32()
+        let b1 = src[p + 1].to_u32()
+        let b2 = src[p + 2].to_u32()
+        let b3 = src[p + 3].to_u32()
+        let b4 = src[p + 4].to_u32()
+        let c0 = b0 | ((b1 & 0x03) << 8)
+        let c1 = (b1 >> 2) | ((b2 & 0x0f) << 6)
+        let c2 = (b2 >> 4) | ((b3 & 0x3f) << 4)
+        let c3 = (b3 >> 6) | (b4 << 2)
+        f[i * 4] = decompress_d(c0, DU)
+        f[i * 4 + 1] = decompress_d(c1, DU)
+        f[i * 4 + 2] = decompress_d(c2, DU)
+        f[i * 4 + 3] = decompress_d(c3, DU)
+    }
+    f
+}
+
+/// Encodes 256 compressed 4-bit coefficients into 128 bytes (ML-KEM-768 v polynomial).
+priv fn encode_poly_d4(f: [u32; 256], mut out: Vec<u8>) {
+    for i in 0..128 {
+        let c0 = compress_d(f[i * 2], DV)
+        let c1 = compress_d(f[i * 2 + 1], DV)
+        out.push((c0 | (c1 << 4)).to_u8())
+    }
+}
+
+/// Decodes 128 bytes into 256 decompressed 4-bit coefficients.
+priv fn decode_poly_d4(src: [u8], off: u64) -> [u32; 256] {
+    let f: [u32; 256] = [0; 256]
+    for i in 0..128 {
+        let b = src[off + i].to_u32()
+        f[i * 2] = decompress_d(b & 0x0f, DV)
+        f[i * 2 + 1] = decompress_d(b >> 4, DV)
+    }
+    f
+}
+
+priv fn decode_msg_poly(m: [u8]) -> [u32; 256] {
+    let f: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let bit = (m[i >> 3].to_u32() >> (i & 7).to_u32()) & 1
+        f[i] = if bit != 0 { 1665 } else { 0 }
+    }
+    f
+}
+
+priv fn encode_msg_poly(f: [u32; 256]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..256 {
+        let bit = compress_d(f[i], 1)
+        if bit != 0 {
+            out[i >> 3] = out[i >> 3] | (1u8 << (i & 7).to_u8())
+        }
+    }
+    out
+}
+
+/// K-PKE.KeyGen (FIPS 203 Algorithm 13, k=3).
+priv fn kpke_keygen(d: [u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let d_k: [u8; 33] = [0; 33]
+    for i in 0..32 { d_k[i] = d[i] }
+    d_k[32] = K.to_u8()
+    let g = std.crypto.sha3_512(d_k)
+    let rho = g[0..32]
+    let sigma = g[32..64]
+
+    let s0 = ntt(sample_cbd2(sigma, 0))
+    let s1 = ntt(sample_cbd2(sigma, 1))
+    let s2 = ntt(sample_cbd2(sigma, 2))
+    let e0 = ntt(sample_cbd2(sigma, 3))
+    let e1 = ntt(sample_cbd2(sigma, 4))
+    let e2 = ntt(sample_cbd2(sigma, 5))
+
+    let t0 = poly_add(
+        poly_add(multiply_ntts(sample_ntt(rho, 0, 0), s0), multiply_ntts(sample_ntt(rho, 1, 0), s1)),
+        poly_add(multiply_ntts(sample_ntt(rho, 2, 0), s2), e0),
+    )
+    let t1 = poly_add(
+        poly_add(multiply_ntts(sample_ntt(rho, 0, 1), s0), multiply_ntts(sample_ntt(rho, 1, 1), s1)),
+        poly_add(multiply_ntts(sample_ntt(rho, 2, 1), s2), e1),
+    )
+    let t2 = poly_add(
+        poly_add(multiply_ntts(sample_ntt(rho, 0, 2), s0), multiply_ntts(sample_ntt(rho, 1, 2), s1)),
+        poly_add(multiply_ntts(sample_ntt(rho, 2, 2), s2), e2),
+    )
+
+    let ek_pke = Vec.with_capacity<u8>(EK_LEN)
+    byte_encode_12(t0, mut ek_pke)
+    byte_encode_12(t1, mut ek_pke)
+    byte_encode_12(t2, mut ek_pke)
+    ek_pke.push_bytes(rho)
+
+    let dk_pke = Vec.with_capacity<u8>(1152)
+    byte_encode_12(s0, mut dk_pke)
+    byte_encode_12(s1, mut dk_pke)
+    byte_encode_12(s2, mut dk_pke)
+
+    (ek_pke, dk_pke)
+}
+
+/// K-PKE.Encrypt (FIPS 203 Algorithm 14, k=3).
+priv fn kpke_encrypt(ek: [u8], m: [u8], r_seed: [u8]) -> Vec<u8> fails { PqcError } {
+    if ek.len != EK_LEN { fail .InvalidKeyLength }
+    let t0 = byte_decode_12_checked(ek, 0)?
+    let t1 = byte_decode_12_checked(ek, 384)?
+    let t2 = byte_decode_12_checked(ek, 768)?
+    let rho = ek[1152..1184]
+
+    let y0 = ntt(sample_cbd2(r_seed, 0))
+    let y1 = ntt(sample_cbd2(r_seed, 1))
+    let y2 = ntt(sample_cbd2(r_seed, 2))
+    let e1_0 = sample_cbd2(r_seed, 3)
+    let e1_1 = sample_cbd2(r_seed, 4)
+    let e1_2 = sample_cbd2(r_seed, 5)
+    let e2 = sample_cbd2(r_seed, 6)
+
+    // u = A^T * y + e1
+    let u0 = poly_add(
+        inv_ntt(poly_add(
+            poly_add(multiply_ntts(sample_ntt(rho, 0, 0), y0), multiply_ntts(sample_ntt(rho, 0, 1), y1)),
+            multiply_ntts(sample_ntt(rho, 0, 2), y2),
+        )),
+        e1_0,
+    )
+    let u1 = poly_add(
+        inv_ntt(poly_add(
+            poly_add(multiply_ntts(sample_ntt(rho, 1, 0), y0), multiply_ntts(sample_ntt(rho, 1, 1), y1)),
+            multiply_ntts(sample_ntt(rho, 1, 2), y2),
+        )),
+        e1_1,
+    )
+    let u2 = poly_add(
+        inv_ntt(poly_add(
+            poly_add(multiply_ntts(sample_ntt(rho, 2, 0), y0), multiply_ntts(sample_ntt(rho, 2, 1), y1)),
+            multiply_ntts(sample_ntt(rho, 2, 2), y2),
+        )),
+        e1_2,
+    )
+
+    // v = t^T * y + e2 + mu
+    let mu = decode_msg_poly(m)
+    let ty = inv_ntt(poly_add(
+        poly_add(multiply_ntts(t0, y0), multiply_ntts(t1, y1)),
+        multiply_ntts(t2, y2),
+    ))
+    let v = poly_add(poly_add(ty, e2), mu)
+
+    let ct = Vec.with_capacity<u8>(CT_LEN)
+    encode_poly_d10(u0, mut ct)
+    encode_poly_d10(u1, mut ct)
+    encode_poly_d10(u2, mut ct)
+    encode_poly_d4(v, mut ct)
+    ct
+}
+
+/// K-PKE.Decrypt (FIPS 203 Algorithm 15, k=3).
+priv fn kpke_decrypt(dk_pke: [u8], ct: [u8]) -> [u8; 32] fails { PqcError } {
+    if ct.len != CT_LEN { fail .InvalidCiphertextLength }
+    let u0 = ntt(decode_poly_d10(ct, 0))
+    let u1 = ntt(decode_poly_d10(ct, 320))
+    let u2 = ntt(decode_poly_d10(ct, 640))
+    let v = decode_poly_d4(ct, 960)
+
+    let s0 = byte_decode_12_checked(dk_pke, 0)?
+    let s1 = byte_decode_12_checked(dk_pke, 384)?
+    let s2 = byte_decode_12_checked(dk_pke, 768)?
+
+    let su = inv_ntt(poly_add(
+        poly_add(multiply_ntts(s0, u0), multiply_ntts(s1, u1)),
+        multiply_ntts(s2, u2),
+    ))
+    let w = poly_sub(v, su)
+    encode_msg_poly(w)
+}
+
+/// Deterministic NIST FIPS 203 ML-KEM-768 KeyGen from two 32-byte seeds `(d, z)` (Algorithm 16).
+pub fn mlkem768_keygen_internal(d: [u8; 32], z: [u8; 32]) -> MlKem768KeyPair {
+    let (ek, dk_pke) = kpke_keygen(d)
+    let h_ek = std.crypto.sha3_256(ek.view_of())
+    let dk = Vec.with_capacity<u8>(DK_LEN)
+    dk.push_bytes(dk_pke.view_of())
+    dk.push_bytes(ek.view_of())
+    dk.push_bytes(h_ek)
+    dk.push_bytes(z)
+    MlKem768KeyPair { ek, dk }
+}
+
+/// Random NIST FIPS 203 ML-KEM-768 KeyGen using OS CSPRNG (`std.sys.Random`).
+pub fn mlkem768_keygen() -> MlKem768KeyPair needs { std.sys.Random } fails { std.os.Errno } {
+    let r = std.sys.Random.bytes(64)?
+    let d: [u8; 32] = [0; 32]
+    let z: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        d[i] = r[i]
+        z[i] = r[32 + i]
+    }
+    mlkem768_keygen_internal(d, z)
+}
+
+/// Deterministic NIST FIPS 203 ML-KEM-768 Encaps given 32-byte randomness `m` (Algorithm 17).
+pub fn mlkem768_encaps_internal(ek: [u8], m: [u8; 32]) -> (Vec<u8>, [u8; 32]) fails { PqcError } {
+    if ek.len != EK_LEN { fail .InvalidKeyLength }
+    let h_ek = std.crypto.sha3_256(ek)
+    let mh: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        mh[i] = m[i]
+        mh[32 + i] = h_ek[i]
+    }
+    let kr = std.crypto.sha3_512(mh)
+    let ss: [u8; 32] = [0; 32]
+    for i in 0..32 { ss[i] = kr[i] }
+    let ct = kpke_encrypt(ek, m, kr[32..64])?
+    (ct, ss)
+}
+
+/// Random NIST FIPS 203 ML-KEM-768 Encaps using OS CSPRNG.
+pub fn mlkem768_encaps(ek: [u8]) -> (Vec<u8>, [u8; 32]) needs { std.sys.Random } fails { std.os.Errno, PqcError } {
+    let rb = std.sys.Random.bytes(32)?
+    let m: [u8; 32] = [0; 32]
+    for i in 0..32 { m[i] = rb[i] }
+    mlkem768_encaps_internal(ek, m)?
+}
+
+/// NIST FIPS 203 ML-KEM-768 Decaps with Fujisaki-Okamoto implicit rejection (Algorithm 18).
+pub fn mlkem768_decaps(dk: [u8], ct: [u8]) -> [u8; 32] fails { PqcError } {
+    if dk.len != DK_LEN { fail .InvalidKeyLength }
+    if ct.len != CT_LEN { fail .InvalidCiphertextLength }
+    let dk_pke = dk[0..1152]
+    let ek_pke = dk[1152..2336]
+    let h_ek = dk[2336..2368]
+    let z = dk[2368..2400]
+
+    let m_prime = kpke_decrypt(dk_pke, ct)?
+    let mh: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        mh[i] = m_prime[i]
+        mh[32 + i] = h_ek[i]
+    }
+    let kr = std.crypto.sha3_512(mh)
+    let ct_prime = kpke_encrypt(ek_pke, m_prime, kr[32..64])?
+
+    // Implicit rejection key K_bar = SHAKE256(z || ct)
+    let zc = Vec.with_capacity<u8>(32 + CT_LEN)
+    zc.push_bytes(z)
+    zc.push_bytes(ct)
+    let k_bar = std.crypto.shake256(zc.view_of(), 32)
+
+    // Constant-time selection between K' and K_bar via std.crypto.ct_eq.
+    let valid = std.crypto.ct_eq(ct, ct_prime.view_of())
+    let mask: u8 = if valid { 0xff } else { 0x00 }
+    let inv_mask: u8 = mask ^ 0xff
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = (kr[i] & mask) | (k_bar[i] & inv_mask)
+    }
+    out
+}
+
+/// Combines classical X25519 + post-quantum ML-KEM-768 secrets via domain-separated SHA3-256.
+priv fn combine_hybrid_secrets(
+    x25519_ss: [u8; 32],
+    mlkem_ss: [u8; 32],
+    ct_x25519: [u8; 32],
+    pk_x25519: [u8; 32],
+) -> [u8; 32] {
+    let buf = Vec.with_capacity<u8>(160)
+    buf.push_bytes(std.bytes.of_str("BDK1-X25519-MLKEM768-v1").view_of())
+    buf.push_bytes(mlkem_ss)
+    buf.push_bytes(x25519_ss)
+    buf.push_bytes(ct_x25519)
+    buf.push_bytes(pk_x25519)
+    std.crypto.sha3_256(buf.view_of())
+}
+
+/// Generates a hybrid X25519 + ML-KEM-768 post-quantum host keypair.
+pub fn hybrid_keygen() -> HybridKeyPair needs { std.sys.Random } fails { std.os.Errno } {
+    let r = std.sys.Random.bytes(32)?
+    let sk: [u8; 32] = [0; 32]
+    for i in 0..32 { sk[i] = r[i] }
+    let pk = std.crypto.x25519_public(sk)
+    let mlkem = mlkem768_keygen()?
+    HybridKeyPair { x25519_sk: sk, x25519_pk: pk, mlkem }
+}
+
+/// Client-side hybrid X25519 + ML-KEM-768 encapsulation against a host's public keys.
+pub fn hybrid_encaps(
+    host_x25519_pk: [u8; 32],
+    host_mlkem_ek: [u8],
+) -> HybridEncap needs { std.sys.Random } fails { std.os.Errno, PqcError } {
+    let r = std.sys.Random.bytes(32)?
+    let eph_sk: [u8; 32] = [0; 32]
+    for i in 0..32 { eph_sk[i] = r[i] }
+    let eph_pk = std.crypto.x25519_public(eph_sk)
+    let x_ss = std.crypto.x25519_shared(eph_sk, host_x25519_pk) catch {
+        _ => fail .KeyExchangeFailed
+    }
+    let (mlkem_ct, pq_ss) = mlkem768_encaps(host_mlkem_ek)?
+    let combined = combine_hybrid_secrets(x_ss, pq_ss, eph_pk, host_x25519_pk)
+    HybridEncap {
+        x25519_ephemeral_pk: eph_pk
+        mlkem_ct
+        shared_secret: combined
+    }
+}
+
+/// Host-side hybrid X25519 + ML-KEM-768 decapsulation deriving the exact same 32-byte hybrid secret.
+pub fn hybrid_decaps(
+    host_kp: HybridKeyPair,
+    client_x25519_pk: [u8; 32],
+    mlkem_ct: [u8],
+) -> [u8; 32] fails { PqcError } {
+    let x_ss = std.crypto.x25519_shared(host_kp.x25519_sk, client_x25519_pk) catch {
+        _ => fail .KeyExchangeFailed
+    }
+    let pq_ss = mlkem768_decaps(host_kp.mlkem.dk.view_of(), mlkem_ct)?
+    combine_hybrid_secrets(x_ss, pq_ss, client_x25519_pk, host_kp.x25519_pk)
+}

@@ -40,6 +40,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 3. Compile pure-Java Android sources (excluding JVM-only BdkSelfTest.java)
 $srcFiles = @(
+    (Join-Path $root "src\com\blooddesk\app\PairingCodec.java"),
+    (Join-Path $root "src\com\blooddesk\app\DeviceStore.java"),
     (Join-Path $root "src\com\blooddesk\app\BdkClient.java"),
     (Join-Path $root "src\com\blooddesk\app\RemoteSurfaceView.java"),
     (Join-Path $root "src\com\blooddesk\app\MainActivity.java"),

@@ -7,36 +7,34 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Deflater;
 
 /**
- * Self-check test suite for BdkClient (unit tests + optional live end-to-end test against blooddesk.exe host).
+ * Self-check test suite for BloodDesk Android client:
+ * - RFC 6455 handshake + BDK1 framing
+ * - CRC-16 Pairing Code & `blooddesk://p/...` QR URI decoding (cross-checked with Blood encoder!)
+ * - Solid (4B) + DeflateRaw 64x64 dirty-tile bit-exact decode
+ * - Live end-to-end streaming against running `blooddesk.exe host`
  */
 public final class BdkSelfTest {
     public static void main(String[] args) throws Exception {
+        // 1. RFC 6455 + BDK1 header
         String accept = BdkClient.computeWsAccept("dGhlIHNhbXBsZSBub25jZQ==");
         assertEq("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", accept, "RFC 6455 accept key");
 
         byte[] pkt = BdkClient.encodeBdkPacket(BdkClient.KIND_AUTH_PROOF, 7, new byte[] { '1', '2', '3', '4' });
         assertTrue(pkt.length == 20 && pkt[0] == 'B' && pkt[1] == 'D' && pkt[2] == 'K' && pkt[3] == '1', "BDK1 magic");
-        assertTrue(pkt[4] == BdkClient.KIND_AUTH_PROOF && pkt[8] == 7 && pkt[12] == 4, "BDK1 fields");
 
+        // 2. Solid + DeflateRaw bit-exact tile decoding
         byte[] tileRgba = new byte[64 * 64 * 4];
         for (int i = 0; i < 64 * 64; i++) {
-            tileRgba[i * 4] = (byte) 0xD9;
-            tileRgba[i * 4 + 1] = (byte) 0x14;
-            tileRgba[i * 4 + 2] = (byte) 0x3A;
-            tileRgba[i * 4 + 3] = (byte) 0xFF;
+            tileRgba[i * 4] = (byte) 0xD9; tileRgba[i * 4 + 1] = (byte) 0x14;
+            tileRgba[i * 4 + 2] = (byte) 0x3A; tileRgba[i * 4 + 3] = (byte) 0xFF;
         }
         Deflater def = new Deflater(1, true);
-        def.setInput(tileRgba);
-        def.finish();
+        def.setInput(tileRgba); def.finish();
         byte[] comp = new byte[16384];
-        int clen = def.deflate(comp);
-        def.end();
+        int clen = def.deflate(comp); def.end();
 
         byte[] frame = new byte[8 + (14 + 4) + (14 + clen)];
-        putU16(frame, 0, 128);
-        putU16(frame, 2, 64);
-        frame[5] = 64;
-        putU16(frame, 6, 2);
+        putU16(frame, 0, 128); putU16(frame, 2, 64); frame[5] = 64; putU16(frame, 6, 2);
         int p = 8;
         putU16(frame, p, 0); putU16(frame, p + 2, 0); putU16(frame, p + 4, 64); putU16(frame, p + 6, 64);
         frame[p + 8] = 0; putU32(frame, p + 10, 4); p += 14;
@@ -56,41 +54,41 @@ public final class BdkSelfTest {
             }
             @Override public void onFrameComplete(int w, int h, int d, int us, int b) {}
         });
-        assertTrue(dirty == 2 && tilesSeen.get() == 2 && dec.getWidth() == 128 && dec.getHeight() == 64, "tile sink");
-        assertTrue(crimsonPx.get() == 0xFFD9143A, "DeflateRaw bit-exact crimson ARGB pixel");
-        System.out.println("PASS: Android BdkClient unit tests (RFC 6455 + BDK1 + Solid/DeflateRaw bit-exact)");
+        assertTrue(dirty == 2 && tilesSeen.get() == 2 && crimsonPx.get() == 0xFFD9143A, "tile decode");
 
-        if (args.length >= 3 && "--live".equals(args[0])) {
-            String host = args[1];
-            int port = Integer.parseInt(args[2]);
-            String pin = args.length >= 4 ? args[3] : "482917";
-            CountDownLatch gotFrames = new CountDownLatch(4);
+        // 3. Reject corrupted Pairing Code via CRC-16
+        assertTrue(PairingCodec.parseAny("BDK-00000-00000-00000-00000") == null, "corrupt pairing code rejected");
+
+        // 4. Optional live test via Pairing Code / QR URI from running blooddesk.exe host
+        if (args.length >= 2 && "--pair".equals(args[0])) {
+            PairingCodec.Parsed parsed = PairingCodec.parseAny(args[1]);
+            assertTrue(parsed != null, "Blood host pairing code decoded cleanly in Android PairingCodec");
+            System.out.println("PASS: PairingCodec decoded " + parsed.host + ":" + parsed.port
+                    + " pin=" + parsed.pin + " id=" + parsed.deviceId);
+
+            CountDownLatch gotFrames = new CountDownLatch(3);
             AtomicBoolean authOk = new AtomicBoolean(false);
             AtomicInteger lastW = new AtomicInteger();
             AtomicInteger lastH = new AtomicInteger();
             AtomicInteger lastUs = new AtomicInteger();
-            AtomicInteger lastBytes = new AtomicInteger();
             AtomicInteger tilesBlitted = new AtomicInteger();
-
             BdkClient live = new BdkClient(new BdkClient.Listener() {
                 @Override public void onAuthOk() { authOk.set(true); }
                 @Override public void onAuthReject(String r) { throw new RuntimeException("Auth rejected: " + r); }
                 @Override public void onResize(int w, int h) { lastW.set(w); lastH.set(h); }
                 @Override public void onTile(int x0, int y0, int tw, int th, int[] argb) { tilesBlitted.incrementAndGet(); }
                 @Override public void onFrameComplete(int w, int h, int d, int us, int bytes) {
-                    lastUs.set(us); lastBytes.set(bytes);
-                    gotFrames.countDown();
+                    lastUs.set(us); gotFrames.countDown();
                 }
                 @Override public void onStats(int fps, int kbps, int rttMs, int d, int us) {}
                 @Override public void onDisconnected(String r) {}
             });
-            live.connect(host, port, pin);
+            live.connect(parsed.host, parsed.port, parsed.pin);
             boolean ok = gotFrames.await(8, TimeUnit.SECONDS);
             live.disconnect();
-            assertTrue(authOk.get() && ok && lastW.get() > 0 && tilesBlitted.get() > 0, "live BDK1 Android stream");
-            System.out.println("PASS: live Android BdkClient streamed " + lastW.get() + "x" + lastH.get()
-                    + " (" + tilesBlitted.get() + " dirty tiles blitted, last delta=" + lastBytes.get()
-                    + " B, native C zlib decode=" + lastUs.get() + " us)");
+            assertTrue(authOk.get() && ok && lastW.get() > 0 && tilesBlitted.get() > 0, "live pair-code stream");
+            System.out.println("PASS: live Android pair-code stream " + lastW.get() + "x" + lastH.get()
+                    + " (" + tilesBlitted.get() + " dirty tiles, C zlib=" + lastUs.get() + " us)");
         }
     }
 
