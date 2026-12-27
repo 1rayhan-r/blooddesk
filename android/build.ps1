@@ -46,6 +46,7 @@ $srcFiles = @(
     (Join-Path $root "src\com\blooddesk\app\DeviceStore.java"),
     (Join-Path $root "src\com\blooddesk\app\BdkClient.java"),
     (Join-Path $root "src\com\blooddesk\app\RemoteSurfaceView.java"),
+    (Join-Path $root "src\com\blooddesk\app\FloatingMouseView.java"),
     (Join-Path $root "src\com\blooddesk\app\MainActivity.java"),
     (Join-Path $gen "com\blooddesk\app\R.java")
 )

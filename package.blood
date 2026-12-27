@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "blooddesk.main"
     src: "src"
     test_deps: [

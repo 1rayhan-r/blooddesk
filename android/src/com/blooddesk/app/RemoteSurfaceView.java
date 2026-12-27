@@ -11,20 +11,21 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Choreographer;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
-import android.view.ScaleGestureDetector;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Ultra-accessible hardware-blitted remote viewport:
- * - True 1:1 isotropic Trackpad cursor (same speed horizontally & vertically regardless of monitor aspect!)
- * - Smooth animated zoom (1.0x -> 8.0x) via pinch-to-zoom, accessible +/- buttons, and 1-tap Fit / Fill Screen
- * - Smart auto-follow camera: moving cursor near zoomed viewport edges glides camera smoothly (1-handed control!)
- * - Dedicated right-edge thumb scroll rail for effortless scrolling even while zoomed in
- * - Scalable high-visibility cursor (Normal / Large / XL) + visual long-press ring & crimson tap confirmation
- * - Direct Touch mode with accurate tap, double-tap, and animated long-press right-click
+ * RustDesk-grade hardware-blitted mobile remote viewport:
+ * - Direct simultaneous 2-finger pinch-to-zoom + 2-finger pan (no ScaleGestureDetector lockup!)
+ * - 3-finger vertical drag smooth scroll (exact RustDesk gesture) + optional right-edge 1-thumb scroll rail
+ * - Mouse Mode (1:1 isotropic trackpad, auto-snap cursor into view if off-screen, auto-follow camera,
+ *   1-tap left click, 2-finger tap right click, double-tap & hold drag)
+ * - Touch Mode (1-tap direct click, double-tap, 1-finger direct drag, animated long-press right click)
+ * - VSYNC Choreographer coalesced rendering + native NEON libjpeg-turbo dirty-rect blit
  */
 public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolder.Callback {
     public interface InputSink {
@@ -55,9 +56,9 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private final Object frameLock = new Object();
     private final Object surfaceLock = new Object();
     private final BitmapFactory.Options jpegOpts = new BitmapFactory.Options();
-    private final ScaleGestureDetector scaleDetector;
+    private final AtomicBoolean vsyncQueued = new AtomicBoolean(false);
     private final Runnable longPressTask;
-    private final Runnable animTick;
+    private final Choreographer.FrameCallback vsyncCallback;
 
     private volatile boolean surfaceReady;
     private Bitmap bitmap;
@@ -65,8 +66,9 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private int remoteW;
     private int remoteH;
 
-    // Accessibility & ergonomics config
-    private volatile boolean trackpadMode = true;
+    // Mode & preferences
+    private volatile boolean touchMode = false; // false = Mouse/Trackpad, true = Touch
+    private volatile boolean canvasLocked = false;
     private volatile boolean dragLocked = false;
     private volatile boolean autoFollow = true;
     private volatile boolean scrollRailEnabled = true;
@@ -74,12 +76,12 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private volatile float pointerGain = 1.0f;
     private volatile float cursorScale = 1.35f;
 
-    // Cursor in remote-pixel coordinates (exact 1:1 isotropic tracking!)
+    // Cursor in remote pixels
     private float curPxX = 0f;
     private float curPxY = 0f;
     private boolean cursorInitialized = false;
 
-    // Smooth camera state (current + animated targets)
+    // Camera zoom & pan (smoothly interpolated on button clicks, instant 1:1 on pinch/pan)
     private float zoom = 1.0f;
     private float targetZoom = 1.0f;
     private float panX = 0f;
@@ -88,7 +90,7 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private float targetPanY = 0f;
     private boolean animatingCamera = false;
 
-    // Visual feedback states
+    // Visual effects
     private float rippleX = -1f;
     private float rippleY = -1f;
     private long rippleTimeMs = 0L;
@@ -100,21 +102,23 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     private float railLastY = 0f;
     private float railThumbPos = 0.5f;
 
-    // Touch gesture states
-    private float downX;
-    private float downY;
-    private float lastX;
-    private float lastY;
-    private float lastMidX;
-    private float lastMidY;
+    // Multi-touch gesture state (no ScaleGestureDetector lockup!)
+    private float downX, downY;
+    private float lastX, lastY;
+    private float prevMidX, prevMidY;
+    private float prevSpan;
+    private float threeFingerY;
+    private float scrollAccum;
+    private float twoFingerTravel;
     private long downTimeMs;
     private long lastTapUpMs;
     private long twoFingerDownMs;
     private boolean moved;
-    private boolean twoFingerMoved;
     private boolean longPressed;
     private boolean multiTouchUsed;
+    private boolean threeFingerUsed;
     private boolean doubleTapDragging;
+    private boolean touchDirectDragging;
     private long lastMoveSentMs;
 
     public RemoteSurfaceView(Context ctx, InputSink sink) {
@@ -140,43 +144,41 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         lpRingPaint.setColor(Color.rgb(239, 35, 74));
 
         railTrackPaint.setStyle(Paint.Style.FILL);
-        railTrackPaint.setColor(Color.argb(95, 25, 27, 36));
+        railTrackPaint.setColor(Color.argb(72, 25, 27, 36));
         railThumbPaint.setStyle(Paint.Style.FILL);
-        railThumbPaint.setColor(Color.argb(175, 217, 20, 58));
+        railThumbPaint.setColor(Color.argb(155, 217, 20, 58));
 
-        this.animTick = new Runnable() {
-            @Override
-            public void run() {
-                boolean keepRunning = false;
-                if (animatingCamera) {
-                    zoom += (targetZoom - zoom) * 0.34f;
-                    panX += (targetPanX - panX) * 0.34f;
-                    panY += (targetPanY - panY) * 0.34f;
-                    if (Math.abs(targetZoom - zoom) < 0.01f
-                            && Math.abs(targetPanX - panX) < 1f
-                            && Math.abs(targetPanY - panY) < 1f) {
-                        zoom = targetZoom;
-                        panX = targetPanX;
-                        panY = targetPanY;
-                        animatingCamera = false;
-                    } else {
-                        keepRunning = true;
-                    }
-                    sink.onZoomChanged(zoom);
+        this.vsyncCallback = frameTimeNanos -> {
+            vsyncQueued.set(false);
+            boolean keep = false;
+            if (animatingCamera) {
+                zoom += (targetZoom - zoom) * 0.36f;
+                panX += (targetPanX - panX) * 0.36f;
+                panY += (targetPanY - panY) * 0.36f;
+                if (Math.abs(targetZoom - zoom) < 0.01f
+                        && Math.abs(targetPanX - panX) < 1f
+                        && Math.abs(targetPanY - panY) < 1f) {
+                    zoom = targetZoom;
+                    panX = targetPanX;
+                    panY = targetPanY;
+                    animatingCamera = false;
+                } else {
+                    keep = true;
                 }
-                if (lpProgressActive || (rippleX >= 0f && System.currentTimeMillis() - rippleTimeMs < 240L)) {
-                    keepRunning = true;
-                }
-                drawNow();
-                if (keepRunning && surfaceReady) {
-                    mainHandler.postDelayed(this, 16L);
-                }
+                sink.onZoomChanged(zoom);
+            }
+            if (lpProgressActive || (rippleX >= 0f && System.currentTimeMillis() - rippleTimeMs < 240L)) {
+                keep = true;
+            }
+            drawFrameLocked();
+            if (keep && surfaceReady) {
+                requestRender();
             }
         };
 
         this.longPressTask = () -> {
             lpProgressActive = false;
-            if (!trackpadMode && !moved && !multiTouchUsed && this.sink.isControlEnabled()) {
+            if (touchMode && !moved && !multiTouchUsed && this.sink.isControlEnabled()) {
                 longPressed = true;
                 haptic(HapticFeedbackConstants.LONG_PRESS);
                 this.sink.onMouseButton(1, true);
@@ -185,70 +187,44 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
             }
         };
 
-        this.scaleDetector = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            @Override
-            public boolean onScale(ScaleGestureDetector d) {
-                animatingCamera = false;
-                float prevZoom = zoom;
-                float nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom * d.getScaleFactor()));
-                if (nextZoom <= 1.03f) {
-                    zoom = 1.0f;
-                    panX = 0f;
-                    panY = 0f;
-                } else {
-                    float cx = getWidth() * 0.5f;
-                    float cy = getHeight() * 0.5f;
-                    float fx = d.getFocusX() - cx;
-                    float fy = d.getFocusY() - cy;
-                    float ratio = nextZoom / prevZoom;
-                    panX = fx - (fx - panX) * ratio;
-                    panY = fy - (fy - panY) * ratio;
-                    zoom = nextZoom;
-                }
-                targetZoom = zoom;
-                targetPanX = panX;
-                targetPanY = panY;
-                sink.onZoomChanged(zoom);
-                drawNow();
-                return true;
-            }
-        });
-
         getHolder().addCallback(this);
         setFocusable(true);
         setFocusableInTouchMode(true);
     }
 
     public void applyPrefs(UiPrefs p) {
-        this.trackpadMode = p.trackpadDefault;
+        this.touchMode = p.touchMode;
+        this.canvasLocked = p.lockCanvas;
         this.autoFollow = p.autoFollowCursor;
         this.scrollRailEnabled = p.scrollRail;
         this.hapticsEnabled = p.haptics;
         this.pointerGain = p.pointerGainMultiplier();
         this.cursorScale = p.cursorScaleFactor();
-        drawNow();
+        requestRender();
     }
 
-    public boolean isTrackpadMode() { return trackpadMode; }
-
-    public void setTrackpadMode(boolean enabled) {
-        this.trackpadMode = enabled;
-        drawNow();
-    }
-
-    public boolean isDragLocked() { return dragLocked; }
+    public boolean isTouchMode() { return touchMode; }
+    public float getZoom() { return zoom; }
 
     public void setDragLocked(boolean locked) {
         if (this.dragLocked != locked) {
             this.dragLocked = locked;
             if (sink.isControlEnabled()) sink.onMouseButton(0, locked);
-            drawNow();
+            requestRender();
         }
     }
 
-    public float getZoom() { return zoom; }
+    public boolean isDragLocked() { return dragLocked; }
 
-    /** Smoothly steps zoom around the current cursor position (for accessible +/- buttons). */
+    /** Moves cursor directly from the Floating Virtual Mouse widget (screen-view coordinates). */
+    public void moveCursorFromOverlay(float viewX, float viewY) {
+        if (remoteW <= 0 || remoteH <= 0 || dstRect.width() <= 0f || dstRect.height() <= 0f) return;
+        mapDirectPoint(viewX, viewY);
+        autoFollowIfZoomed();
+        sendCursorNow();
+        requestRender();
+    }
+
     public void stepZoom(float factor) {
         float next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, targetZoom * factor));
         if (next <= 1.06f) {
@@ -258,25 +234,24 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         zoomToCursor(next);
     }
 
-    /** Toggles between Full Fit (1.0x) and Readable Fill Height (auto-calculated for ultrawide portrait!). */
+    /** Toggles Fit (1.0x) <-> Fill Screen (readable ultrawide height!). */
     public void toggleFitOrFill() {
-        if (zoom > 1.15f) {
-            resetZoom();
-        } else {
-            float fillZoom = computeFillZoom();
-            zoomToCursor(Math.max(2.0f, Math.min(4.5f, fillZoom)));
-        }
+        if (zoom > 1.15f) resetZoom();
+        else zoomToCursor(computeFillZoom());
     }
 
-    /** Zooms cleanly so the current cursor is centered in the visible viewport. */
+    public void setZoomExact(float z) {
+        if (z <= 1.04f) resetZoom();
+        else zoomToCursor(z);
+    }
+
     public void zoomToCursor(float nextZoom) {
         int vw = getWidth();
         int vh = getHeight();
         if (vw <= 0 || vh <= 0 || remoteW <= 0 || remoteH <= 0) {
-            targetZoom = nextZoom;
-            zoom = nextZoom;
+            targetZoom = nextZoom; zoom = nextZoom;
             sink.onZoomChanged(zoom);
-            drawNow();
+            requestRender();
             return;
         }
         float clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoom));
@@ -288,10 +263,10 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         targetZoom = clamped;
         targetPanX = (0.5f - normX) * dw;
         targetPanY = (0.5f - normY) * dh;
-        startAnim();
+        animatingCamera = true;
+        requestRender();
     }
 
-    /** Centers the camera smoothly on the cursor (used when soft keyboard opens so typed box stays visible!). */
     public void centerCameraOnCursor() {
         if (zoom <= 1.05f) {
             float fill = computeFillZoom();
@@ -307,7 +282,8 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         targetZoom = 1.0f;
         targetPanX = 0f;
         targetPanY = 0f;
-        startAnim();
+        animatingCamera = true;
+        requestRender();
     }
 
     private float computeFillZoom() {
@@ -316,13 +292,7 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         if (vw <= 0 || vh <= 0 || remoteW <= 0 || remoteH <= 0) return 2.2f;
         float fitScale = Math.min((float) vw / remoteW, (float) vh / remoteH);
         float fillScale = Math.max((float) vw / remoteW, (float) vh / remoteH);
-        return Math.min(4.5f, Math.max(1.8f, (fillScale / Math.max(0.0001f, fitScale)) * 0.85f));
-    }
-
-    private void startAnim() {
-        animatingCamera = true;
-        mainHandler.removeCallbacks(animTick);
-        mainHandler.post(animTick);
+        return Math.min(4.5f, Math.max(1.8f, (fillScale / Math.max(0.0001f, fitScale)) * 0.88f));
     }
 
     public void resizeBitmap(int w, int h) {
@@ -345,13 +315,12 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
 
     public void blitTile(int x0, int y0, int tw, int th, int[] argb) {
         synchronized (frameLock) {
-            if (bitmap != null && x0 + tw <= remoteW && y0 + th <= remoteH) {
+            if (bitmap != null && !bitmap.isRecycled() && x0 + tw <= remoteW && y0 + th <= remoteH) {
                 bitmap.setPixels(argb, 0, tw, x0, y0, tw, th);
             }
         }
     }
 
-    /** Hardware-accelerated libjpeg-turbo NEON decode + zero-contention blit onto back framebuffer. */
     public void blitJpegRect(int x, int y, byte[] data, int off, int len) {
         Bitmap decoded = BitmapFactory.decodeByteArray(data, off, len, jpegOpts);
         if (decoded == null) return;
@@ -367,7 +336,14 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
     }
 
     public void present() {
-        drawNow();
+        requestRender();
+    }
+
+    private void requestRender() {
+        if (!surfaceReady) return;
+        if (vsyncQueued.compareAndSet(false, true)) {
+            mainHandler.post(() -> Choreographer.getInstance().postFrameCallback(vsyncCallback));
+        }
     }
 
     private void haptic(int kind) {
@@ -379,12 +355,11 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
             rippleX = dstRect.left + (curPxX / remoteW) * dstRect.width();
             rippleY = dstRect.top + (curPxY / remoteH) * dstRect.height();
             rippleTimeMs = System.currentTimeMillis();
-            mainHandler.removeCallbacks(animTick);
-            mainHandler.post(animTick);
+            requestRender();
         }
     }
 
-    private void drawNow() {
+    private void drawFrameLocked() {
         if (!surfaceReady) return;
         synchronized (surfaceLock) {
             if (!surfaceReady) return;
@@ -404,8 +379,7 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
 
                         float dens = getResources().getDisplayMetrics().density;
 
-                        // Draw high-visibility scalable cursor in Trackpad mode (or when Drag locked)
-                        if (trackpadMode || dragLocked) {
+                        if (!touchMode || dragLocked) {
                             float cx = dstRect.left + (curPxX / remoteW) * dstRect.width();
                             float cy = dstRect.top + (curPxY / remoteH) * dstRect.height();
                             float s = dens * cursorScale;
@@ -425,7 +399,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
                             canvas.drawPath(cursorPath, cursorInner);
                         }
 
-                        // Long-press right-click radial progress ring (Direct Touch mode)
                         if (lpProgressActive) {
                             float elapsed = Math.min(1f, (System.currentTimeMillis() - lpStartMs) / 420f);
                             float r = 22f * dens;
@@ -433,7 +406,6 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
                             canvas.drawArc(oval, -90f, 360f * elapsed, false, lpRingPaint);
                         }
 
-                        // Subtle crimson tap confirmation ring
                         long age = System.currentTimeMillis() - rippleTimeMs;
                         if (rippleX >= 0f && age >= 0 && age < 240L) {
                             float t = age / 240f;
@@ -443,17 +415,16 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
                             canvas.drawCircle(rippleX, rippleY, r, ripplePaint);
                         }
 
-                        // Tactile right-edge thumb scroll rail
                         if (scrollRailEnabled && vw > 0 && vh > 0) {
-                            float rw = 6f * dens;
-                            float pad = 8f * dens;
-                            float rh = Math.min(vh * 0.44f, 220f * dens);
+                            float rw = 5f * dens;
+                            float pad = 6f * dens;
+                            float rh = Math.min(vh * 0.40f, 200f * dens);
                             float top = (vh - rh) * 0.5f;
                             railRect.set(vw - pad - rw, top, vw - pad, top + rh);
                             canvas.drawRoundRect(railRect, rw, rw, railTrackPaint);
-                            float th = Math.max(28f * dens, rh * 0.24f);
+                            float th = Math.max(26f * dens, rh * 0.24f);
                             float ty = top + (rh - th) * railThumbPos;
-                            railThumbPaint.setAlpha(scrollingOnRail ? 235 : 130);
+                            railThumbPaint.setAlpha(scrollingOnRail ? 235 : 115);
                             canvas.drawRoundRect(railRect.left, ty, railRect.right, ty + th, rw, rw, railThumbPaint);
                         }
                     }
@@ -480,17 +451,27 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         out.set(left, top, left + dw, top + dh);
     }
 
-    /** Gently pans the zoomed camera whenever the cursor approaches viewport edges (one-handed navigation!). */
+    /** RustDesk remote_input.dart:404 — if cursor is off-screen when starting a Mouse drag, bring it to visible center! */
+    private void snapCursorIntoViewIfOffscreen() {
+        if (dstRect.width() <= 0f || remoteW <= 0 || remoteH <= 0) return;
+        float cx = dstRect.left + (curPxX / remoteW) * dstRect.width();
+        float cy = dstRect.top + (curPxY / remoteH) * dstRect.height();
+        if (cx < 0f || cx > getWidth() || cy < 0f || cy > getHeight()) {
+            mapDirectPoint(getWidth() * 0.5f, getHeight() * 0.5f);
+            sendCursorNow();
+        }
+    }
+
     private void autoFollowIfZoomed() {
-        if (!autoFollow || zoom <= 1.05f || dstRect.width() <= 0f || remoteW <= 0 || remoteH <= 0) return;
+        if (!autoFollow || canvasLocked || zoom <= 1.05f || dstRect.width() <= 0f || remoteW <= 0 || remoteH <= 0) return;
         int vw = getWidth();
         int vh = getHeight();
         if (vw <= 0 || vh <= 0) return;
 
         float cx = dstRect.left + (curPxX / remoteW) * dstRect.width();
         float cy = dstRect.top + (curPxY / remoteH) * dstRect.height();
-        float marginX = vw * 0.18f;
-        float marginY = vh * 0.18f;
+        float marginX = vw * 0.16f;
+        float marginY = vh * 0.16f;
 
         if (cx < marginX) panX += (marginX - cx);
         else if (cx > vw - marginX) panX -= (cx - (vw - marginX));
@@ -504,150 +485,201 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
-        scaleDetector.onTouchEvent(ev);
         if (remoteW <= 0 || remoteH <= 0) return true;
 
         int action = ev.getActionMasked();
+        int count = ev.getPointerCount();
         float dens = getResources().getDisplayMetrics().density;
-        float slop = 10f * dens;
-        float railHitZone = 34f * dens;
+        float slop = 9f * dens;
+        float railHitZone = 30f * dens;
 
-        // 1. Right-edge thumb scroll rail (effortless 1-finger vertical scrolling even while zoomed!)
-        if (action == MotionEvent.ACTION_DOWN && scrollRailEnabled && ev.getPointerCount() == 1
+        // 1. Optional Right-Edge 1-Thumb Scroll Rail
+        if (action == MotionEvent.ACTION_DOWN && scrollRailEnabled && count == 1
                 && ev.getX() >= getWidth() - railHitZone
-                && ev.getY() >= railRect.top - 24f * dens
-                && ev.getY() <= railRect.bottom + 24f * dens) {
+                && ev.getY() >= railRect.top - 20f * dens
+                && ev.getY() <= railRect.bottom + 20f * dens) {
             scrollingOnRail = true;
             railLastY = ev.getY();
             haptic(HapticFeedbackConstants.KEYBOARD_TAP);
-            drawNow();
+            requestRender();
             return true;
         }
         if (scrollingOnRail) {
             if (action == MotionEvent.ACTION_MOVE) {
                 float dy = ev.getY() - railLastY;
-                if (Math.abs(dy) >= 8f * dens) {
+                if (Math.abs(dy) >= 7f * dens) {
                     railLastY = ev.getY();
                     railThumbPos = Math.max(0f, Math.min(1f, (ev.getY() - railRect.top) / Math.max(1f, railRect.height())));
-                    if (sink.isControlEnabled()) {
-                        sink.onMouseWheel(dy > 0 ? -120 : 120);
-                    }
-                    drawNow();
+                    if (sink.isControlEnabled()) sink.onMouseWheel(dy > 0 ? -120 : 120);
+                    requestRender();
                 }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 scrollingOnRail = false;
                 railThumbPos = 0.5f;
-                drawNow();
+                requestRender();
             }
             return true;
         }
 
         if (action == MotionEvent.ACTION_DOWN) {
             animatingCamera = false;
-            downX = ev.getX();
-            downY = ev.getY();
-            lastX = downX;
-            lastY = downY;
+            downX = ev.getX(); downY = ev.getY();
+            lastX = downX; lastY = downY;
             downTimeMs = System.currentTimeMillis();
             moved = false;
-            twoFingerMoved = false;
             longPressed = false;
             multiTouchUsed = false;
+            threeFingerUsed = false;
             doubleTapDragging = false;
+            touchDirectDragging = false;
             lpProgressActive = false;
 
-            if (trackpadMode && sink.isControlEnabled() && (downTimeMs - lastTapUpMs) < 260L) {
-                // Double-tap-and-hold -> click-and-drag cleanly in Trackpad mode
+            if (!touchMode && sink.isControlEnabled() && (downTimeMs - lastTapUpMs) < 260L) {
+                // RustDesk Mouse Mode: double-tap & hold -> left click-and-drag!
                 doubleTapDragging = true;
                 sink.onMouseButton(0, true);
                 haptic(HapticFeedbackConstants.KEYBOARD_TAP);
-            } else if (!trackpadMode && sink.isControlEnabled()) {
+            } else if (touchMode && sink.isControlEnabled()) {
                 mapDirectPoint(downX, downY);
                 sendCursorNow();
                 lpProgressActive = true;
-                lpX = downX;
-                lpY = downY;
+                lpX = downX; lpY = downY;
                 lpStartMs = downTimeMs;
                 mainHandler.removeCallbacks(longPressTask);
                 mainHandler.postDelayed(longPressTask, 420L);
-                mainHandler.removeCallbacks(animTick);
-                mainHandler.post(animTick);
+                requestRender();
             }
-        } else if (action == MotionEvent.ACTION_POINTER_DOWN && ev.getPointerCount() >= 2) {
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
             moved = true;
             multiTouchUsed = true;
             lpProgressActive = false;
-            twoFingerDownMs = System.currentTimeMillis();
-            twoFingerMoved = false;
             mainHandler.removeCallbacks(longPressTask);
             if (doubleTapDragging) {
                 doubleTapDragging = false;
                 sink.onMouseButton(0, false);
             }
-            lastMidX = (ev.getX(0) + ev.getX(1)) * 0.5f;
-            lastMidY = (ev.getY(0) + ev.getY(1)) * 0.5f;
+            if (touchDirectDragging) {
+                touchDirectDragging = false;
+                sink.onMouseButton(0, false);
+            }
+            if (count == 2) {
+                twoFingerDownMs = System.currentTimeMillis();
+                twoFingerTravel = 0f;
+                prevMidX = (ev.getX(0) + ev.getX(1)) * 0.5f;
+                prevMidY = (ev.getY(0) + ev.getY(1)) * 0.5f;
+                prevSpan = (float) Math.hypot(ev.getX(1) - ev.getX(0), ev.getY(1) - ev.getY(0));
+            } else if (count >= 3) {
+                threeFingerUsed = true;
+                threeFingerY = (ev.getY(0) + ev.getY(1) + ev.getY(2)) / 3f;
+                scrollAccum = 0f;
+            }
         } else if (action == MotionEvent.ACTION_MOVE) {
-            if (ev.getPointerCount() == 1 && !multiTouchUsed) {
+            if (count == 1 && !multiTouchUsed) {
                 float x = ev.getX();
                 float y = ev.getY();
-                if (Math.hypot(x - downX, y - downY) > slop) {
+                if (!moved && Math.hypot(x - downX, y - downY) > slop) {
                     moved = true;
                     lpProgressActive = false;
                     mainHandler.removeCallbacks(longPressTask);
+                    if (!touchMode) {
+                        snapCursorIntoViewIfOffscreen();
+                    } else if (sink.isControlEnabled()) {
+                        // RustDesk Touch Mode: 1-finger drag = Left button down & drag!
+                        touchDirectDragging = true;
+                        sink.onMouseButton(0, true);
+                    }
                 }
-                if (sink.isControlEnabled()) {
-                    if (trackpadMode) {
+                if (moved && sink.isControlEnabled()) {
+                    if (!touchMode) {
                         float dx = x - lastX;
                         float dy = y - lastY;
-                        lastX = x;
-                        lastY = y;
-
-                        // True 1:1 isotropic pixel mapping: identical physical feel in X and Y!
+                        lastX = x; lastY = y;
                         float speedDp = (float) Math.hypot(dx, dy) / Math.max(1f, dens);
                         float accel = (1.0f + Math.min(2.2f, speedDp * 0.11f)) * pointerGain;
                         float pxPerViewPx = (dstRect.width() > 1f) ? (remoteW / dstRect.width()) : 1.5f;
-                        // Cap sensitivity gently so zoomed-in fine aim stays surgical and zoomed-out stays reachable.
-                        float scale = Math.max(0.45f, Math.min(2.4f, pxPerViewPx * 0.85f)) * accel;
+                        float scale = Math.max(0.45f, Math.min(2.4f, pxPerViewPx * 0.88f)) * accel;
 
                         curPxX = Math.max(0f, Math.min(remoteW - 1f, curPxX + dx * scale));
                         curPxY = Math.max(0f, Math.min(remoteH - 1f, curPxY + dy * scale));
                         autoFollowIfZoomed();
                         throttledCursorSend();
-                        drawNow();
+                        requestRender();
                     } else {
                         mapDirectPoint(x, y);
                         throttledCursorSend();
-                        drawNow();
+                        requestRender();
                     }
                 }
-            } else if (ev.getPointerCount() >= 2 && !scaleDetector.isInProgress()) {
+            } else if (count == 2 && !threeFingerUsed) {
+                // EXACT RustDesk onTwoFingerScaleUpdate: simultaneous focal Pinch-Zoom + 2-Finger Pan!
                 float midX = (ev.getX(0) + ev.getX(1)) * 0.5f;
                 float midY = (ev.getY(0) + ev.getY(1)) * 0.5f;
-                float dx = midX - lastMidX;
-                float dy = midY - lastMidY;
-                if (Math.hypot(dx, dy) > 6f * dens) twoFingerMoved = true;
-                if (zoom > 1.05f) {
-                    panX += dx;
-                    panY += dy;
+                float span = (float) Math.hypot(ev.getX(1) - ev.getX(0), ev.getY(1) - ev.getY(0));
+                float dMidX = midX - prevMidX;
+                float dMidY = midY - prevMidY;
+                float dSpan = Math.abs(span - prevSpan);
+                twoFingerTravel += (float) Math.hypot(dMidX, dMidY) + dSpan;
+
+                if (!canvasLocked && twoFingerTravel > 6f * dens) {
+                    float factor = (prevSpan > 20f * dens && span > 20f * dens) ? (span / prevSpan) : 1.0f;
+                    // Dampen tiny accidental zoom jitter while panning cleanly
+                    if (Math.abs(factor - 1.0f) < 0.008f) factor = 1.0f;
+                    float nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom * factor));
+                    if (nextZoom <= 1.02f && factor < 1.0f) {
+                        zoom = 1.0f;
+                        panX = 0f;
+                        panY = 0f;
+                    } else {
+                        float cx = getWidth() * 0.5f;
+                        float cy = getHeight() * 0.5f;
+                        float fx = midX - cx;
+                        float fy = midY - cy;
+                        float ratio = nextZoom / Math.max(0.01f, zoom);
+                        panX = fx - (fx - panX) * ratio + dMidX;
+                        panY = fy - (fy - panY) * ratio + dMidY;
+                        zoom = nextZoom;
+                    }
+                    targetZoom = zoom;
                     targetPanX = panX;
                     targetPanY = panY;
-                    lastMidX = midX;
-                    lastMidY = midY;
-                    drawNow();
-                } else if (sink.isControlEnabled() && Math.abs(dy) >= 12f * dens) {
-                    lastMidY = midY;
-                    sink.onMouseWheel(dy > 0 ? 120 : -120);
+                    sink.onZoomChanged(zoom);
+                    requestRender();
+                } else if (canvasLocked && sink.isControlEnabled() && Math.abs(dMidY) >= 12f * dens) {
+                    sink.onMouseWheel(dMidY > 0 ? 120 : -120);
+                }
+                prevMidX = midX; prevMidY = midY; prevSpan = span;
+            } else if (count >= 3 && sink.isControlEnabled()) {
+                // EXACT RustDesk onThreeFingerVerticalDragUpdate: smooth Mouse Wheel Scroll!
+                float y3 = (ev.getY(0) + ev.getY(1) + ev.getY(2)) / 3f;
+                float dy = y3 - threeFingerY;
+                threeFingerY = y3;
+                scrollAccum += dy / (10f * dens);
+                while (scrollAccum >= 1f) {
+                    sink.onMouseWheel(120);
+                    scrollAccum -= 1f;
+                }
+                while (scrollAccum <= -1f) {
+                    sink.onMouseWheel(-120);
+                    scrollAccum += 1f;
                 }
             }
-        } else if (action == MotionEvent.ACTION_POINTER_UP && ev.getPointerCount() == 2) {
-            // Crisp 2-finger tap -> Right Click!
-            if (!twoFingerMoved && !scaleDetector.isInProgress()
+        } else if (action == MotionEvent.ACTION_POINTER_UP) {
+            if (count == 2 && !threeFingerUsed && twoFingerTravel < 18f * dens
                     && sink.isControlEnabled()
                     && (System.currentTimeMillis() - twoFingerDownMs) < 280L) {
+                // RustDesk 2-finger tap -> Right Click!
                 haptic(HapticFeedbackConstants.KEYBOARD_TAP);
                 sink.onMouseButton(1, true);
                 sink.onMouseButton(1, false);
                 triggerRipple();
+            } else if (count == 3) {
+                // Re-anchor 2-finger midpoint when lifting 3rd finger so viewport never jumps!
+                int lifted = ev.getActionIndex();
+                int i0 = lifted == 0 ? 1 : 0;
+                int i1 = lifted == 2 ? 1 : 2;
+                prevMidX = (ev.getX(i0) + ev.getX(i1)) * 0.5f;
+                prevMidY = (ev.getY(i0) + ev.getY(i1)) * 0.5f;
+                prevSpan = (float) Math.hypot(ev.getX(i1) - ev.getX(i0), ev.getY(i1) - ev.getY(i0));
             }
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             lpProgressActive = false;
@@ -655,10 +687,13 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
             if (doubleTapDragging) {
                 doubleTapDragging = false;
                 if (sink.isControlEnabled()) sink.onMouseButton(0, false);
+            } else if (touchDirectDragging) {
+                touchDirectDragging = false;
+                if (sink.isControlEnabled()) sink.onMouseButton(0, false);
             } else if (action == MotionEvent.ACTION_UP && !moved && !longPressed && !multiTouchUsed
                     && sink.isControlEnabled()
                     && (System.currentTimeMillis() - downTimeMs) < 350L) {
-                if (!trackpadMode) mapDirectPoint(ev.getX(), ev.getY());
+                if (touchMode) mapDirectPoint(ev.getX(), ev.getY());
                 sendCursorNow();
                 haptic(HapticFeedbackConstants.KEYBOARD_TAP);
                 sink.onMouseButton(0, true);
@@ -666,7 +701,7 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
                 lastTapUpMs = System.currentTimeMillis();
                 triggerRipple();
             }
-            drawNow();
+            requestRender();
         }
         return true;
     }
@@ -693,14 +728,13 @@ public final class RemoteSurfaceView extends SurfaceView implements SurfaceHolde
         sink.onMouseMove(rx, ry, remoteW, remoteH);
     }
 
-    @Override public void surfaceCreated(SurfaceHolder holder) { surfaceReady = true; drawNow(); }
+    @Override public void surfaceCreated(SurfaceHolder holder) { surfaceReady = true; requestRender(); }
     @Override public void surfaceChanged(SurfaceHolder holder, int f, int w, int h) {
         if (w > h && zoom > 1.05f) {
-            // Reset portrait zoom cleanly when rotating to Landscape so full desktop fits crisply!
             zoom = 1.0f; targetZoom = 1.0f; panX = 0f; panY = 0f; targetPanX = 0f; targetPanY = 0f;
             sink.onZoomChanged(1.0f);
         }
-        drawNow();
+        requestRender();
     }
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         synchronized (surfaceLock) { surfaceReady = false; }
