@@ -31,6 +31,9 @@ pub enum PacketKind {
     JpegFrame
     FrameAck
     H264Frame
+    EncryptedFrame
+    MonitorInfo
+    AudioFrame
     MouseMove
     MouseButton
     MouseWheel
@@ -38,6 +41,8 @@ pub enum PacketKind {
     Clipboard
     ClipboardReq
     SetQuality
+    SwitchMonitor
+    SetAudio
     FileOffer
     FileChunk
     FileAck
@@ -136,6 +141,9 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .JpegFrame => 12
         .FrameAck => 13
         .H264Frame => 14
+        .EncryptedFrame => 15
+        .MonitorInfo => 16
+        .AudioFrame => 17
         .MouseMove => 20
         .MouseButton => 21
         .MouseWheel => 22
@@ -143,6 +151,8 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .Clipboard => 24
         .ClipboardReq => 25
         .SetQuality => 26
+        .SwitchMonitor => 27
+        .SetAudio => 28
         .FileOffer => 30
         .FileChunk => 31
         .FileAck => 32
@@ -172,6 +182,9 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         12 => .JpegFrame
         13 => .FrameAck
         14 => .H264Frame
+        15 => .EncryptedFrame
+        16 => .MonitorInfo
+        17 => .AudioFrame
         20 => .MouseMove
         21 => .MouseButton
         22 => .MouseWheel
@@ -179,6 +192,8 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         24 => .Clipboard
         25 => .ClipboardReq
         26 => .SetQuality
+        27 => .SwitchMonitor
+        28 => .SetAudio
         30 => .FileOffer
         31 => .FileChunk
         32 => .FileAck

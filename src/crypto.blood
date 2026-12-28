@@ -226,22 +226,131 @@ pub fn hash_salted_password(salt_hex: str, password: str) -> str {
     "$salt_hex:$hex"
 }
 
-/// Constant-time verification of a candidate password against a stored `salt_hex:sha256_hex` string.
-pub fn verify_salted_password(stored_spec: str, candidate: [u8]) -> bool {
-    if candidate.len == 0 || stored_spec.len() < 66 { return false }
-    let colon = stored_spec.find(":") catch { std.NotFound => return false }
-    if colon == 0 || stored_spec.len() - colon - 1 != 64 { return false }
-    let salt: view str = stored_spec[0..colon]
-    let expected_hex: view str = stored_spec[(colon + 1)..]
-
-    let msg = std.bytes.Bytes.with_capacity(salt.len() + candidate.len + 16)
-    msg.push_str("BDK-PASS-V1:")
-    msg.push_str(salt)
+/// Computes `SHA-256("BDK-AUTH-V2:" || host_nonce || ":" || secret)` for zero-plaintext challenge-response auth.
+pub fn compute_auth_challenge_proof(host_nonce: [u8], secret: [u8]) -> [u8; 32] {
+    let msg = std.bytes.Bytes.with_capacity(host_nonce.len + secret.len + 16)
+    msg.push_str("BDK-AUTH-V2:")
+    msg.push_bytes(host_nonce)
     msg.push_byte(':')
-    msg.push_bytes(candidate)
-    let digest = std.crypto.sha256(msg.view_of())
-    let got_hex = pubkey_to_hex(digest)
-    let got_b = std.bytes.of_str(got_hex)
-    let exp_b = std.bytes.of_str(expected_hex)
-    ct_eq_bytes(got_b.view_of(), exp_b.view_of())
+    msg.push_bytes(secret)
+    std.crypto.sha256(msg.view_of())
+}
+
+/// Extracts the hex salt portion from `salt_hex:sha256_hex` (or empty string if malformed).
+pub fn extract_password_salt(stored_spec: str) -> str {
+    if stored_spec.len() < 66 { return "" }
+    let colon = stored_spec.find(":") catch { std.NotFound => return "" }
+    if colon == 0 || stored_spec.len() - colon - 1 != 64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(colon)
+    for i in 0..colon { out.push_byte(stored_spec.byte(i)) }
+    out.to_str() ?? ""
+}
+
+/// Extracts the 64-char hex digest portion from `salt_hex:sha256_hex` (or empty string if malformed).
+pub fn extract_password_hash(stored_spec: str) -> str {
+    if stored_spec.len() < 66 { return "" }
+    let colon = stored_spec.find(":") catch { std.NotFound => return "" }
+    if colon == 0 || stored_spec.len() - colon - 1 != 64 { return "" }
+    let start = colon + 1
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in start..stored_spec.len() { out.push_byte(stored_spec.byte(i)) }
+    out.to_str() ?? ""
+}
+
+/// Derives directional E2EE v2 AES-256-GCM keys from X25519 shared secret + challenge nonce + verified auth proof.
+pub fn derive_e2ee_v2_keys(
+    shared_secret: [u8],
+    host_nonce: [u8],
+    auth_proof: [u8],
+) -> SessionKeys fails { CryptoError } {
+    let salt = std.bytes.Bytes.with_capacity(host_nonce.len + auth_proof.len)
+    salt.push_bytes(host_nonce)
+    salt.push_bytes(auth_proof)
+    let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), shared_secret)
+
+    let c2h_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bdk2-c2h").view_of(), 32) catch {
+        _ => fail .KeyDerivationFailed
+    }
+    let h2c_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bdk2-h2c").view_of(), 32) catch {
+        _ => fail .KeyDerivationFailed
+    }
+    let sid_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bdk2-sid").view_of(), 16) catch {
+        _ => fail .KeyDerivationFailed
+    }
+    SessionKeys {
+        c2h_key: copy_32(c2h_vec.view_of())
+        h2c_key: copy_32(h2c_vec.view_of())
+        session_id: copy_16(sid_vec.view_of())
+    }
+}
+
+/// Builds a 12-byte AES-256-GCM nonce (`"BD2" || dir || u64_le(seq)`).
+pub fn make_nonce_v2(direction: u8, seq: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    nonce[0] = 'B'
+    nonce[1] = 'D'
+    nonce[2] = '2'
+    nonce[3] = direction
+    nonce[4] = (seq & 0xff).to_u8()
+    nonce[5] = ((seq >> 8) & 0xff).to_u8()
+    nonce[6] = ((seq >> 16) & 0xff).to_u8()
+    nonce[7] = ((seq >> 24) & 0xff).to_u8()
+    nonce[8] = ((seq >> 32) & 0xff).to_u8()
+    nonce[9] = ((seq >> 40) & 0xff).to_u8()
+    nonce[10] = ((seq >> 48) & 0xff).to_u8()
+    nonce[11] = ((seq >> 56) & 0xff).to_u8()
+    nonce
+}
+
+/// Hardware-accelerated AES-256-GCM transport channel with strict monotonic anti-replay protection.
+pub struct AesGcmChannel {
+    priv tx: std.crypto.AesGcmKey
+    priv rx: std.crypto.AesGcmKey
+    priv tx_dir: u8
+    priv rx_dir: u8
+    priv tx_seq: u64
+    priv rx_next_seq: u64
+}
+
+pub fn AesGcmChannel.from_keys(keys: SessionKeys, is_host: bool) -> AesGcmChannel fails { CryptoError } {
+    let tx_raw = if is_host { keys.h2c_key } else { keys.c2h_key }
+    let rx_raw = if is_host { keys.c2h_key } else { keys.h2c_key }
+    let tx = std.crypto.AesGcmKey.new(tx_raw) catch { _ => fail .KeyDerivationFailed }
+    let rx = std.crypto.AesGcmKey.new(rx_raw) catch { _ => fail .KeyDerivationFailed }
+    AesGcmChannel {
+        tx
+        rx
+        tx_dir: if is_host { 1 } else { 2 }
+        rx_dir: if is_host { 2 } else { 1 }
+        tx_seq: 1
+        rx_next_seq: 1
+    }
+}
+
+pub fn AesGcmChannel.seal(
+    mut ch: AesGcmChannel,
+    aad: [u8],
+    plaintext: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { CryptoError } {
+    let seq = ch.tx_seq
+    let nonce = make_nonce_v2(ch.tx_dir, seq)
+    ch.tx.seal(nonce, aad, plaintext, mut out) catch { _ => fail .PacketTooLarge }
+    ch.tx_seq += 1
+    seq
+}
+
+pub fn AesGcmChannel.open(
+    mut ch: AesGcmChannel,
+    seq: u64,
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { CryptoError } {
+    if seq < ch.rx_next_seq {
+        fail .ReplayDetected { got_seq: seq, min_seq: ch.rx_next_seq }
+    }
+    let nonce = make_nonce_v2(ch.rx_dir, seq)
+    ch.rx.open(nonce, aad, sealed, mut out) catch { _ => fail .AuthFailed }
+    ch.rx_next_seq = seq + 1
 }

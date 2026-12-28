@@ -72,6 +72,19 @@ extern service NativeHost {
     fn load_identity(@ptr mut out_seed: [u8], cap: u64) -> i32 = "bd_win_load_identity"
     fn save_identity(@ptr seed: [u8], len: u64) -> i32 = "bd_win_save_identity"
     fn load_password_hash(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_win_load_password_hash"
+    fn monitor_count() -> i32 = "bd_win_monitor_count"
+    fn set_monitor(idx: i32) -> i32 = "bd_win_set_monitor"
+    fn clipboard_seq() -> u32 = "bd_win_clipboard_seq"
+    fn file_write_chunk(
+        @ptr name: [u8],
+        name_len: u64,
+        offset: u64,
+        @ptr data: [u8],
+        data_len: u64,
+    ) -> i32 = "bd_win_file_write_chunk"
+    fn audio_start() -> i32 = "bd_audio_start"
+    fn audio_read_adpcm(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_audio_read_adpcm"
+    fn audio_stop() = "bd_audio_stop"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -117,6 +130,13 @@ pub service DeskPlatform {
     fn load_identity() -> Option<[u8; 32]>
     fn save_identity(seed: [u8; 32]) -> bool
     fn load_password_hash() -> str
+    fn monitor_count() -> u8
+    fn set_monitor(idx: u8) -> u8
+    fn clipboard_seq() -> u32
+    fn file_write_chunk(filename: str, offset: u64, data: [u8]) -> i32
+    fn audio_start() -> bool
+    fn audio_read_adpcm(mut dst: Vec<u8>) -> i32
+    fn audio_stop()
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -291,6 +311,39 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         let n = NativeHost.load_password_hash(mut buf.items.slice_mut(0, 256), 256)
         if n <= 0 { return "" }
         std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+    }
+
+    fn monitor_count() -> u8 {
+        let c = NativeHost.monitor_count()
+        if c < 1 { 1 } else if c > 16 { 16 } else { c.to_u8() }
+    }
+
+    fn set_monitor(idx: u8) -> u8 {
+        let r = NativeHost.set_monitor(idx.to_i32())
+        if r < 0 { 0 } else { r.to_u8() }
+    }
+
+    fn clipboard_seq() -> u32 {
+        NativeHost.clipboard_seq()
+    }
+
+    fn file_write_chunk(filename: str, offset: u64, data: [u8]) -> i32 {
+        let nb = std.bytes.of_str(filename)
+        NativeHost.file_write_chunk(nb.view_of(), nb.len(), offset, data, data.len)
+    }
+
+    fn audio_start() -> bool {
+        NativeHost.audio_start() == 0
+    }
+
+    fn audio_read_adpcm(mut dst: Vec<u8>) -> i32 {
+        let cap: u64 = 4096
+        if dst.len() < cap { dst.resize_u8(cap, 0) }
+        NativeHost.audio_read_adpcm(mut dst.items.slice_mut(0, cap), cap)
+    }
+
+    fn audio_stop() {
+        NativeHost.audio_stop()
     }
 }
 

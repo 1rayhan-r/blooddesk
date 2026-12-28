@@ -76,6 +76,52 @@ int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
     return res;
 }
 
+int32_t bd_win_file_write_chunk(
+    const uint8_t *name, size_t name_len,
+    uint64_t offset,
+    const uint8_t *data, size_t data_len
+) {
+    if (!name || name_len == 0 || offset + data_len > (64ull * 1024ull * 1024ull)) return -1;
+    char clean[128];
+    size_t clen = 0;
+    for (size_t i = 0; i < name_len && clen < 110; i++) {
+        uint8_t c = name[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+            clean[clen++] = (char)c;
+        } else if (c == ' ') {
+            clean[clen++] = '_';
+        }
+    }
+    size_t start = 0;
+    while (start < clen && clean[start] == '.') start++;
+    if (start >= clen) { memcpy(clean, "file.bin", 9); }
+    else if (start > 0) { memmove(clean, clean + start, clen - start); clean[clen - start] = '\0'; }
+    else { clean[clen] = '\0'; }
+
+    const char *home = getenv("HOME");
+    char dl[384], dir[448], full[600];
+    snprintf(dl, sizeof(dl), "%s/Downloads", (home && home[0]) ? home : ".");
+    mkdir(dl, 0755);
+    snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
+    mkdir(dir, 0755);
+    snprintf(full, sizeof(full), "%s/%s", dir, clean);
+
+    FILE *f = fopen(full, offset == 0 ? "wb" : "r+b");
+    if (!f && offset > 0) f = fopen(full, "wb");
+    if (!f) return -2;
+    if (offset > 0 && fseek(f, (long)offset, SEEK_SET) != 0) { fclose(f); return -3; }
+    size_t wr = (data && data_len > 0) ? fwrite(data, 1, data_len, f) : 0;
+    fclose(f);
+    return (wr == data_len) ? (int32_t)wr : -4;
+}
+
+int32_t bd_win_monitor_count(void) { return 1; }
+int32_t bd_win_set_monitor(int32_t idx) { (void)idx; return 0; }
+uint32_t bd_win_clipboard_seq(void) { return 0u; }
+int32_t bd_audio_start(void) { return -1; }
+int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) { (void)out; (void)out_cap; return 0; }
+void bd_audio_stop(void) {}
+
 #if defined(__linux__)
 #include <dlfcn.h>
 #include <sys/ipc.h>
@@ -402,13 +448,21 @@ int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
 }
 
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
-    (void)dst; (void)dst_cap;
-    return -1;
+    if (!dst || dst_cap == 0) return -1;
+    FILE *p = popen("xclip -o -selection clipboard 2>/dev/null || wl-paste --no-newline 2>/dev/null", "r");
+    if (!p) return -1;
+    size_t n = fread(dst, 1, dst_cap, p);
+    pclose(p);
+    return (int32_t)n;
 }
 
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
-    (void)src; (void)len;
-    return -1;
+    if (!src) return -1;
+    FILE *p = popen("xclip -i -selection clipboard 2>/dev/null || wl-copy 2>/dev/null", "w");
+    if (!p) return -1;
+    size_t n = fwrite(src, 1, len, p);
+    pclose(p);
+    return n == len ? 0 : -2;
 }
 
 int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {

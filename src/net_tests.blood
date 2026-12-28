@@ -61,3 +61,32 @@ test "simulated socket pair streams BDK1 packet end-to-end" {
         assert rx.to_str()? == "hello-blooddesk-simnet"
     }
 }
+
+test "bidirectional relay pair bridges bytes between two peer sockets" {
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimTapeStore(),
+        std.sim.NetEnv,
+    } {
+        let (peer_a, srv_a) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer_a)
+        defer std.sys.Net.close_quiet(move srv_a)
+        let (peer_b, srv_b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer_b)
+        defer std.sys.Net.close_quiet(move srv_b)
+
+        send_all(peer_a, std.bytes.of_str("FRAME-H264-FROM-HOST").view_of())?
+        send_all(peer_b, std.bytes.of_str("KEY-W-FROM-MOBILE").view_of())?
+
+        let relayed = bridge_relay_pair(srv_a, srv_b, 4)
+        assert relayed == 37
+
+        let rx_b = std.bytes.Bytes.with_capacity(64)
+        let rx_a = std.bytes.Bytes.with_capacity(64)
+        let _ = std.sys.Net.recv_upto(peer_b, mut rx_b, 64)?
+        let _ = std.sys.Net.recv_upto(peer_a, mut rx_a, 64)?
+        assert rx_b.to_str()? == "FRAME-H264-FROM-HOST"
+        assert rx_a.to_str()? == "KEY-W-FROM-MOBILE"
+    }
+}

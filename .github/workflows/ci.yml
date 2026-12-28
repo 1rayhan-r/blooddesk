@@ -61,3 +61,71 @@ jobs:
           blood build -o blooddesk.exe
           ./blooddesk.exe info
           ./blooddesk.exe bench
+
+  android-test-and-build:
+    name: Android Self-Tests & APK Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Run Android Crypto / Protocol / I18n Self-Tests
+        run: |
+          mkdir -p android/build/test
+          javac -encoding UTF-8 --release 11 -d android/build/test \
+            android/src/com/blooddesk/app/I18n.java \
+            android/src/com/blooddesk/app/PairingCodec.java \
+            android/src/com/blooddesk/app/BdkCrypto.java \
+            android/src/com/blooddesk/app/BdkClient.java \
+            android/src/com/blooddesk/app/BdkSelfTest.java
+          java -cp android/build/test com.blooddesk.app.BdkSelfTest
+
+      - name: Build & Verify Signed Android APK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)"
+          PLAT="$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -n 1)"
+          mkdir -p android/build/gen android/build/obj android/build/zxing-qr android/build/dex
+          python3 -c "
+          import zipfile, re, os
+          pat = re.compile(r'^com/google/zxing/([^/]+\.class|common/.*\.class|qrcode/(QRCodeReader.*\.class|decoder/.*\.class|detector/.*\.class))$')
+          with zipfile.ZipFile('android/libs/zxing-core-3.5.3.jar') as z:
+              for n in z.namelist():
+                  if pat.match(n):
+                      dest = os.path.join('android/build/zxing-qr', n)
+                      os.makedirs(os.path.dirname(dest), exist_ok=True)
+                      with open(dest, 'wb') as f: f.write(z.read(n))
+          "
+          "$BT/aapt2" compile --dir android/res -o android/build/res.zip
+          "$BT/aapt2" link -o android/build/unaligned.apk -I "$PLAT" \
+            --manifest android/AndroidManifest.xml --java android/build/gen \
+            --min-sdk-version 24 --target-sdk-version 34 --auto-add-overlay android/build/res.zip
+          javac -encoding UTF-8 --release 11 -cp "$PLAT:android/build/zxing-qr" -d android/build/obj \
+            android/src/com/blooddesk/app/I18n.java \
+            android/src/com/blooddesk/app/UiPrefs.java \
+            android/src/com/blooddesk/app/PairingCodec.java \
+            android/src/com/blooddesk/app/DeviceStore.java \
+            android/src/com/blooddesk/app/BdkCrypto.java \
+            android/src/com/blooddesk/app/BdkClient.java \
+            android/src/com/blooddesk/app/RemoteSurfaceView.java \
+            android/src/com/blooddesk/app/RadialMenuView.java \
+            android/src/com/blooddesk/app/GamePadOverlayView.java \
+            android/src/com/blooddesk/app/QrScanActivity.java \
+            android/src/com/blooddesk/app/MainActivity.java \
+            android/build/gen/com/blooddesk/app/R.java
+          jar cf android/build/all.jar -C android/build/obj . -C android/build/zxing-qr .
+          "$BT/d8" --min-api 24 --lib "$PLAT" --output android/build/dex android/build/all.jar
+          (cd android/build/dex && jar uf ../unaligned.apk classes.dex)
+          "$BT/zipalign" -f 4 android/build/unaligned.apk android/build/aligned.apk
+          keytool -genkeypair -v -keystore android/build/ci.keystore -storepass android -alias blooddesk \
+            -keypass android -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=BloodDesk CI,O=BloodDesk,C=US"
+          "$BT/apksigner" sign --ks android/build/ci.keystore --ks-pass pass:android \
+            --ks-key-alias blooddesk --key-pass pass:android --out android/build/blooddesk-android.apk android/build/aligned.apk
+          "$BT/apksigner" verify --verbose android/build/blooddesk-android.apk
+          ls -lh android/build/blooddesk-android.apk

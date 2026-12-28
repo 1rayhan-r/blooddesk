@@ -62,13 +62,48 @@ test "constant time byte equality rejects mismatches and length diffs" {
     assert !ct_eq_bytes(a.view_of(), d.view_of())
 }
 
-test "unattended persistent password salted sha256 verification" {
-    let stored = hash_salted_password("0123456789abcdef0123456789abcdef", "CrimsonWoW2026!")
-    let good = std.bytes.of_str("CrimsonWoW2026!")
-    let bad = std.bytes.of_str("WrongPass")
-    let empty = std.bytes.of_str("")
-    assert verify_salted_password(stored, good.view_of())
-    assert !verify_salted_password(stored, bad.view_of())
-    assert !verify_salted_password(stored, empty.view_of())
-    assert !verify_salted_password("malformed", good.view_of())
+test "unattended persistent password salted sha256 and challenge-response proof" {
+    let salt = "0123456789abcdef0123456789abcdef"
+    let stored = hash_salted_password(salt, "CrimsonWoW2026!")
+    assert extract_password_salt(stored) == salt
+    let h = extract_password_hash(stored)
+    assert h.len() == 64
+    let nonce: [u8; 32] = [42; 32]
+    let p_good = compute_auth_challenge_proof(nonce, std.bytes.of_str(h).view_of())
+    let wrong_stored = hash_salted_password(salt, "WrongPass")
+    let p_bad = compute_auth_challenge_proof(nonce, std.bytes.of_str(extract_password_hash(wrong_stored)).view_of())
+    assert ct_eq_bytes(p_good, p_good)
+    assert !ct_eq_bytes(p_good, p_bad)
+    assert extract_password_salt("malformed").is_empty()
+}
+
+test "e2ee v2 x25519 challenge-response and aes-256-gcm channel with anti-replay" {
+    let host_sk: [u8; 32] = [11; 32]
+    let cli_sk: [u8; 32] = [22; 32]
+    let host_pk = std.crypto.x25519_public(host_sk)
+    let cli_pk = std.crypto.x25519_public(cli_sk)
+    let ss_h = std.crypto.x25519_shared(host_sk, cli_pk)?
+    let ss_c = std.crypto.x25519_shared(cli_sk, host_pk)?
+    assert std.crypto.ct_eq(ss_h, ss_c)
+
+    let nonce: [u8; 32] = [99; 32]
+    let proof = compute_auth_challenge_proof(nonce, std.bytes.of_str("482917").view_of())
+    let kh = derive_e2ee_v2_keys(ss_h, nonce, proof)?
+    let kc = derive_e2ee_v2_keys(ss_c, nonce, proof)?
+
+    let host_ch = AesGcmChannel.from_keys(kh, true)?
+    let cli_ch = AesGcmChannel.from_keys(kc, false)?
+    let aad = std.bytes.of_str("BDK2")
+    let msg = std.bytes.of_str("encrypted-h264-and-wasd-payload")
+    let sealed = std.bytes.Bytes.with_capacity(128)
+    let opened = std.bytes.Bytes.with_capacity(128)
+
+    let s1 = host_ch.seal(aad.view_of(), msg.view_of(), mut sealed)?
+    assert s1 == 1
+    cli_ch.open(s1, aad.view_of(), sealed.view_of(), mut opened)?
+    assert opened.to_str()? == "encrypted-h264-and-wasd-payload"
+
+    opened.clear()
+    let rep = try cli_ch.open(s1, aad.view_of(), sealed.view_of(), mut opened)
+    assert rep is .Err(.ReplayDetected { .. })
 }

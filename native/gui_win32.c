@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <stdint.h>
@@ -654,11 +655,23 @@ static void copy_to_clipboard(const char *text) {
     }
 }
 
+static void csprng_bytes(uint8_t *dst, size_t len) {
+    if (BCryptGenRandom(NULL, dst, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        // Fallback entropy only if Windows CNG unavailable
+        LARGE_INTEGER qpc;
+        QueryPerformanceCounter(&qpc);
+        uint64_t s = (uint64_t)qpc.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 32) ^ 0x9E3779B97F4A7C15ull;
+        for (size_t i = 0; i < len; i++) {
+            s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+            dst[i] = (uint8_t)((s * 2685821657736338717ull) >> 56);
+        }
+    }
+}
+
 static void gen_random_pin(char out[16]) {
-    static uint32_t s = 0;
-    if (s == 0) s = GetTickCount() ^ (uint32_t)GetCurrentProcessId() ^ 0x5A17C931u;
-    s = s * 1664525u + 1013904223u;
-    snprintf(out, 16, "%06u", (s % 900000u) + 100000u);
+    uint32_t v = 0;
+    csprng_bytes((uint8_t *)&v, sizeof(v));
+    snprintf(out, 16, "%06u", (v % 900000u) + 100000u);
 }
 
 static int find_free_port(int start_port) {
@@ -784,13 +797,16 @@ static void load_config(void) {
 }
 
 static void make_salted_pass_hash(const char *password, char out[128]) {
-    // 128-bit salt mixed from QPC + TickCount + PID + address entropy.
-    LARGE_INTEGER qpc;
-    QueryPerformanceCounter(&qpc);
-    uint64_t s1 = (uint64_t)qpc.QuadPart ^ ((uint64_t)GetTickCount() << 32) ^ 0x9E3779B97F4A7C15ull;
-    uint64_t s2 = ((uint64_t)GetCurrentProcessId() << 17) ^ (uintptr_t)out ^ 0xBF58476D1CE4E5B9ull;
+    // 128-bit cryptographic salt from Windows BCryptGenRandom CSPRNG.
+    uint8_t raw_salt[16];
+    csprng_bytes(raw_salt, sizeof(raw_salt));
+    static const char HEX[] = "0123456789abcdef";
     char salt[33];
-    snprintf(salt, sizeof(salt), "%016llx%016llx", (unsigned long long)s1, (unsigned long long)s2);
+    for (int i = 0; i < 16; i++) {
+        salt[i * 2]     = HEX[(raw_salt[i] >> 4) & 0xFu];
+        salt[i * 2 + 1] = HEX[raw_salt[i] & 0xFu];
+    }
+    salt[32] = '\0';
 
     char msg[320];
     int mlen = snprintf(msg, sizeof(msg), "BDK-PASS-V1:%s:%s", salt, password);
@@ -876,13 +892,15 @@ static void start_host_process(void) {
 
     wchar_t pin_w[32] = {0}, wan_w[192] = {0}, cmd[1024];
     MultiByteToWideChar(CP_UTF8, 0, g_app.pin, -1, pin_w, 32);
+    // Pass PIN via child environment variable so other local users cannot read it via Task Manager / process command line!
+    SetEnvironmentVariableW(L"BDK_PIN", pin_w);
     if (g_app.wan_ready && g_app.wan_host[0]) {
         MultiByteToWideChar(CP_UTF8, 0, g_app.wan_host, -1, wan_w, 192);
-        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d --pin %ls --public https://%ls --gui-ipc",
-            exe_path, g_app.port, g_app.target_fps, pin_w, wan_w);
+        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d --public https://%ls --gui-ipc",
+            exe_path, g_app.port, g_app.target_fps, wan_w);
     } else {
-        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d --pin %ls --gui-ipc",
-            exe_path, g_app.port, g_app.target_fps, pin_w);
+        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d --gui-ipc",
+            exe_path, g_app.port, g_app.target_fps);
     }
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -905,6 +923,7 @@ static void start_host_process(void) {
     } else {
         CloseHandle(r);
     }
+    SetEnvironmentVariableW(L"BDK_PIN", NULL);
     CloseHandle(w);
 }
 
@@ -1188,8 +1207,8 @@ static void open_remote_target(const char *raw_in) {
         if (hash) {
             *hash = '\0';
             const char *host = p + 4, *pin = hash + 1;
-            if (strchr(host, '.')) snprintf(url, sizeof(url), "https://%s/?pin=%s", host, pin);
-            else snprintf(url, sizeof(url), "https://%s.trycloudflare.com/?pin=%s", host, pin);
+            if (strchr(host, '.')) snprintf(url, sizeof(url), "https://%s/#pin=%s", host, pin);
+            else snprintf(url, sizeof(url), "https://%s.trycloudflare.com/#pin=%s", host, pin);
         }
     } else {
         char clean[128];
@@ -1207,7 +1226,7 @@ static void open_remote_target(const char *raw_in) {
                 v60 = (v60 << 5) | (uint64_t)v;
             }
             if (ok) {
-                snprintf(url, sizeof(url), "http://%u.%u.%u.%u:21118/?pin=%06u",
+                snprintf(url, sizeof(url), "http://%u.%u.%u.%u:21118/#pin=%06u",
                     (uint32_t)((v60 >> 52) & 0xFFu), (uint32_t)((v60 >> 44) & 0xFFu),
                     (uint32_t)((v60 >> 36) & 0xFFu), (uint32_t)((v60 >> 28) & 0xFFu),
                     (uint32_t)((v60 >> 8) & 0xFFFFFu));
@@ -1233,14 +1252,14 @@ static void open_remote_target(const char *raw_in) {
                         for (int b = 0; b < 5; b++) v = (v << 1) | bits[pos++];
                         host[i] = (v == 26) ? '-' : (char)('a' + v);
                     }
-                    snprintf(url, sizeof(url), "https://%s.trycloudflare.com/?pin=%06u", host, pin);
+                    snprintf(url, sizeof(url), "https://%s.trycloudflare.com/#pin=%06u", host, pin);
                 } else if (mode == 1 && pos + tlen * 8 <= nb && tlen < 80) {
                     for (int i = 0; i < tlen; i++) {
                         int v = 0;
                         for (int b = 0; b < 8; b++) v = (v << 1) | bits[pos++];
                         host[i] = (char)v;
                     }
-                    snprintf(url, sizeof(url), "https://%s/?pin=%06u", host, pin);
+                    snprintf(url, sizeof(url), "https://%s/#pin=%06u", host, pin);
                 }
             }
         }

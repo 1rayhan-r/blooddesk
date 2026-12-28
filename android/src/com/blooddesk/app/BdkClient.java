@@ -27,6 +27,7 @@ import javax.net.ssl.SSLSocketFactory;
  * - Full Unicode key injection, live 4G/HD/RAW quality switching, and bidirectional clipboard sync
  */
 public final class BdkClient {
+    public static final int KIND_AUTH_CHALLENGE = 3;
     public static final int KIND_AUTH_PROOF = 4;
     public static final int KIND_AUTH_OK = 5;
     public static final int KIND_AUTH_REJECT = 6;
@@ -35,6 +36,9 @@ public final class BdkClient {
     public static final int KIND_JPEG_FRAME = 12;
     public static final int KIND_FRAME_ACK = 13;
     public static final int KIND_H264_FRAME = 14;
+    public static final int KIND_ENCRYPTED_FRAME = 15;
+    public static final int KIND_MONITOR_INFO = 16;
+    public static final int KIND_AUDIO_FRAME = 17;
     public static final int KIND_MOUSE_MOVE = 20;
     public static final int KIND_MOUSE_BUTTON = 21;
     public static final int KIND_MOUSE_WHEEL = 22;
@@ -42,6 +46,8 @@ public final class BdkClient {
     public static final int KIND_CLIPBOARD = 24;
     public static final int KIND_CLIPBOARD_REQ = 25;
     public static final int KIND_SET_QUALITY = 26;
+    public static final int KIND_SWITCH_MONITOR = 27;
+    public static final int KIND_SET_AUDIO = 28;
     public static final int KIND_PING = 40;
     public static final int KIND_PONG = 41;
 
@@ -55,11 +61,16 @@ public final class BdkClient {
     private static final class TxItem {
         final int opcode;
         final int kind;
+        final int flags;
         final byte[] payload;
-        TxItem(int opcode, int kind, byte[] payload) {
+        TxItem(int opcode, int kind, int flags, byte[] payload) {
             this.opcode = opcode;
             this.kind = kind;
+            this.flags = flags;
             this.payload = payload;
+        }
+        TxItem(int opcode, int kind, byte[] payload) {
+            this(opcode, kind, 0, payload);
         }
     }
 
@@ -77,13 +88,25 @@ public final class BdkClient {
         void onStats(int fps, int kbps, int rttMs, int lastDirty, int lastDecodeUs);
         void onClipboardReceived(String text);
         void onDisconnected(String reason);
+        default void onMonitorInfo(int count, int active) {}
+        default void onAudioPcm(short[] samples, int count, int sampleRateHz) {}
     }
+
+    private static final int[] IMA_STEP = {
+        7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,
+        130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,
+        1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
+        5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,
+        27086,29794,32767
+    };
+    private static final int[] IMA_IDX = { -1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8 };
 
     private final Listener listener;
     private final SecureRandom rng = new SecureRandom();
     private final Inflater inflater = new Inflater(true); // raw deflate (RFC 1951)
     private final byte[] tileRawBuf = new byte[64 * 64 * 4];
     private final int[] tileArgbBuf = new int[64 * 64];
+    private final short[] audioPcmBuf = new short[4096];
     private final LinkedBlockingQueue<TxItem> txQueue = new LinkedBlockingQueue<>(256);
 
     private volatile boolean running;
@@ -97,6 +120,12 @@ public final class BdkClient {
     private int fbH;
     private volatile int lastRttMs;
     private volatile TxItem pendingMove;
+    private volatile BdkCrypto.AesGcmSession e2eeSession;
+    private BdkCrypto.AesGcmSession pendingE2eePin;
+    private BdkCrypto.AesGcmSession pendingE2eePass;
+    private byte[] lastChallengeNonce;
+    private byte[] lastHostX25519Pk;
+    private String lastChallengeSalt = "";
 
     public BdkClient(Listener listener) {
         this.listener = listener;
@@ -132,8 +161,43 @@ public final class BdkClient {
         rxThread.start();
     }
 
+    public boolean isE2eeActive() {
+        return e2eeSession != null;
+    }
+
     public void submitPin(final String pin) {
-        enqueueBdk(KIND_AUTH_PROOF, pin.trim().getBytes(StandardCharsets.UTF_8));
+        if (lastChallengeNonce == null || lastHostX25519Pk == null) return;
+        try {
+            String clean = pin.trim();
+            byte[] cliSk = BdkCrypto.generateX25519Private(rng);
+            byte[] cliPk = BdkCrypto.x25519Public(cliSk);
+            byte[] shared = BdkCrypto.x25519(cliSk, lastHostX25519Pk);
+            byte[] pinProof = BdkCrypto.computeAuthProof(lastChallengeNonce, clean.getBytes(StandardCharsets.UTF_8));
+            byte[] passProof = BdkCrypto.computeUnattendedProof(lastChallengeNonce, lastChallengeSalt, clean);
+
+            byte[][] pinKeys = BdkCrypto.deriveE2eeV2Keys(shared, lastChallengeNonce, pinProof);
+            pendingE2eePin = new BdkCrypto.AesGcmSession(pinKeys[0], pinKeys[1], true);
+            if (lastChallengeSalt != null && !lastChallengeSalt.isEmpty()) {
+                byte[][] passKeys = BdkCrypto.deriveE2eeV2Keys(shared, lastChallengeNonce, passProof);
+                pendingE2eePass = new BdkCrypto.AesGcmSession(passKeys[0], passKeys[1], true);
+            } else {
+                pendingE2eePass = null;
+            }
+
+            byte[] pl = new byte[96];
+            System.arraycopy(cliPk, 0, pl, 0, 32);
+            System.arraycopy(pinProof, 0, pl, 32, 32);
+            System.arraycopy(passProof, 0, pl, 64, 32);
+            txQueue.offer(new TxItem(0x02, KIND_AUTH_PROOF, 2, pl));
+        } catch (Exception ignored) {}
+    }
+
+    public void switchMonitor(int idx) {
+        enqueueBdk(KIND_SWITCH_MONITOR, new byte[] { (byte) idx });
+    }
+
+    public void setAudioEnabled(boolean enable) {
+        enqueueBdk(KIND_SET_AUDIO, new byte[] { (byte) (enable ? 1 : 0) });
     }
 
     public void disconnect() {
@@ -143,6 +207,11 @@ public final class BdkClient {
 
     private void closeTransport() {
         running = false;
+        e2eeSession = null;
+        pendingE2eePin = null;
+        pendingE2eePass = null;
+        lastChallengeNonce = null;
+        lastHostX25519Pk = null;
         txQueue.clear();
         pendingMove = null;
         Socket s = socket;
@@ -250,6 +319,19 @@ public final class BdkClient {
         txQueue.offer(new TxItem(0x02, kind, payload));
     }
 
+    private byte[] encodeOutPacket(int kind, int flags, byte[] payload) {
+        byte[] inner = encodeBdkPacket(kind, flags, seq++, payload);
+        BdkCrypto.AesGcmSession ch = e2eeSession;
+        if (ch != null && kind != KIND_AUTH_PROOF) {
+            try {
+                long[] s = new long[1];
+                byte[] sealed = ch.seal(inner, s);
+                return encodeBdkPacket(KIND_ENCRYPTED_FRAME, 1, (int) s[0], sealed);
+            } catch (Exception ignored) {}
+        }
+        return inner;
+    }
+
     private void startTxThread(final OutputStream os) {
         txThread = new Thread(() -> {
             try {
@@ -260,12 +342,12 @@ public final class BdkClient {
                     TxItem mv = pendingMove;
                     if (mv != null) {
                         pendingMove = null;
-                        byte[] mvPkt = encodeBdkPacket(KIND_MOUSE_MOVE, seq++, mv.payload);
+                        byte[] mvPkt = encodeOutPacket(KIND_MOUSE_MOVE, 0, mv.payload);
                         writeMaskedWsFrame(os, 0x02, mvPkt, rng);
                     }
                     if (item.opcode >= 0) {
                         byte[] wire = (item.opcode == 0x02)
-                                ? encodeBdkPacket(item.kind, seq++, item.payload)
+                                ? encodeOutPacket(item.kind, item.flags, item.payload)
                                 : item.payload;
                         writeMaskedWsFrame(os, item.opcode, wire, rng);
                     }
@@ -314,8 +396,7 @@ public final class BdkClient {
 
             performWsHandshake(host, port, tls, in, os);
             startTxThread(os);
-
-            submitPin(pin);
+            // Host immediately sends KIND_AUTH_CHALLENGE (3); client responds with X25519 + SHA-256 AuthProof (no plaintext PIN!).
 
             int frames = 0;
             long bytesRx = 0;
@@ -359,14 +440,62 @@ public final class BdkClient {
                 bytesRx += data.length;
                 if (data[0] != 'B' || data[1] != 'D' || data[2] != 'K' || data[3] != '1') continue;
                 int kind = data[4] & 0xFF;
+                int flags = data[5] & 0xFF;
                 int pktSeq = getU32LE(data, 8);
                 int plen = getU32LE(data, 12);
                 if (16 + plen > data.length) continue;
 
-                if (kind == KIND_AUTH_OK) {
-                    if (listener != null) listener.onAuthOk();
-                    lastPing = System.nanoTime();
-                    sendPing();
+                // Transparently decrypt AES-256-GCM EncryptedFrame (15) when E2EE v2 is active!
+                if (kind == KIND_ENCRYPTED_FRAME) {
+                    byte[] plain = null;
+                    if (e2eeSession != null) {
+                        plain = e2eeSession.open(pktSeq & 0xFFFFFFFFL, data, 16, plen);
+                    } else if (pendingE2eePin != null) {
+                        // First encrypted frame after AuthOk(flags=1): resolve whether PIN or Unattended Password matched!
+                        try {
+                            plain = pendingE2eePin.open(pktSeq & 0xFFFFFFFFL, data, 16, plen);
+                            e2eeSession = pendingE2eePin;
+                        } catch (Exception pinErr) {
+                            if (pendingE2eePass != null) {
+                                plain = pendingE2eePass.open(pktSeq & 0xFFFFFFFFL, data, 16, plen);
+                                e2eeSession = pendingE2eePass;
+                            } else {
+                                throw pinErr;
+                            }
+                        }
+                        pendingE2eePin = null;
+                        pendingE2eePass = null;
+                        if (listener != null) listener.onAuthOk();
+                        lastPing = System.nanoTime();
+                        sendPing();
+                    }
+                    if (plain == null || plain.length < 16 || plain[0] != 'B' || plain[1] != 'D' || plain[2] != 'K' || plain[3] != '1') {
+                        continue;
+                    }
+                    data = plain;
+                    kind = data[4] & 0xFF;
+                    flags = data[5] & 0xFF;
+                    pktSeq = getU32LE(data, 8);
+                    plen = getU32LE(data, 12);
+                    if (16 + plen > data.length) continue;
+                }
+
+                if (kind == KIND_AUTH_CHALLENGE && plen >= 65) {
+                    lastChallengeNonce = Arrays.copyOfRange(data, 16, 16 + 32);
+                    lastHostX25519Pk = Arrays.copyOfRange(data, 16 + 32, 16 + 64);
+                    int slen = data[16 + 64] & 0xFF;
+                    lastChallengeSalt = (slen > 0 && 65 + slen <= plen)
+                            ? new String(data, 16 + 65, slen, StandardCharsets.US_ASCII)
+                            : "";
+                    submitPin(pin);
+                } else if (kind == KIND_AUTH_OK) {
+                    if ((flags & 1) == 0) {
+                        if (listener != null) listener.onAuthOk();
+                        lastPing = System.nanoTime();
+                        sendPing();
+                    }
+                    // When flags==1 (E2EE), host immediately follows AuthOk with encrypted MonitorInfo;
+                    // we decrypt it above to disambiguate PIN vs Unattended Password key and fire onAuthOk()!
                 } else if (kind == KIND_AUTH_REJECT) {
                     String msg = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
                     if (listener != null) {
@@ -374,6 +503,10 @@ public final class BdkClient {
                                 ? "Session locked after 3 invalid attempts"
                                 : "Invalid session PIN");
                     }
+                } else if (kind == KIND_MONITOR_INFO && plen >= 2) {
+                    if (listener != null) listener.onMonitorInfo(data[16] & 0xFF, data[17] & 0xFF);
+                } else if (kind == KIND_AUDIO_FRAME && plen >= 5) {
+                    decodeAdpcmFrame(data, 16, plen);
                 } else if (kind == KIND_CLIPBOARD) {
                     String clip = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
                     if (listener != null) listener.onClipboardReceived(clip);
@@ -602,11 +735,42 @@ public final class BdkClient {
         }
     }
 
+    private void decodeAdpcmFrame(byte[] buf, int off, int len) {
+        if (listener == null || len < 5) return;
+        int rateHz = (buf[off] & 0xFF) * 1000;
+        if (rateHz < 8000) rateHz = 24000;
+        int pred = (short) ((buf[off + 1] & 0xFF) | ((buf[off + 2] & 0xFF) << 8));
+        int idx = Math.max(0, Math.min(88, buf[off + 3] & 0xFF));
+        int nibBytes = Math.min(len - 4, audioPcmBuf.length / 2);
+        int out = 0;
+        for (int i = 0; i < nibBytes; i++) {
+            int b = buf[off + 4 + i] & 0xFF;
+            for (int n = 0; n < 2; n++) {
+                int code = (n == 0) ? (b & 0x0F) : (b >>> 4);
+                int step = IMA_STEP[idx];
+                int diff = step >>> 3;
+                if ((code & 4) != 0) diff += step;
+                if ((code & 2) != 0) diff += (step >>> 1);
+                if ((code & 1) != 0) diff += (step >>> 2);
+                pred += ((code & 8) != 0) ? -diff : diff;
+                if (pred > 32767) pred = 32767;
+                else if (pred < -32768) pred = -32768;
+                idx = Math.max(0, Math.min(88, idx + IMA_IDX[code]));
+                audioPcmBuf[out++] = (short) pred;
+            }
+        }
+        listener.onAudioPcm(audioPcmBuf, out, rateHz);
+    }
+
     public static byte[] encodeBdkPacket(int kind, int seq, byte[] payload) {
+        return encodeBdkPacket(kind, 0, seq, payload);
+    }
+
+    public static byte[] encodeBdkPacket(int kind, int flags, int seq, byte[] payload) {
         int plen = payload != null ? payload.length : 0;
         byte[] out = new byte[16 + plen];
         out[0] = 'B'; out[1] = 'D'; out[2] = 'K'; out[3] = '1';
-        out[4] = (byte) kind; out[5] = 0; out[6] = 0; out[7] = 0;
+        out[4] = (byte) kind; out[5] = (byte) flags; out[6] = 0; out[7] = 0;
         putU32LE(out, 8, seq);
         putU32LE(out, 12, plen);
         if (plen > 0) System.arraycopy(payload, 0, out, 16, plen);

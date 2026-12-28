@@ -106,7 +106,9 @@ priv fn run_cli() needs {
         let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_HOST_PORT)?
         let raw_fps = parse_u32_flag(args, "--fps", 60)?
         let fps = if raw_fps < 5 { 5 } else if raw_fps > 120 { 120 } else { raw_fps }
-        let pin = parse_str_flag(args, "--pin", "")
+        let cli_pin = parse_str_flag(args, "--pin", "")
+        let env_pin = std.sys.Env.var("BDK_PIN") ?? ""
+        let pin = if !cli_pin.is_empty() { cli_pin } else { env_pin }
         let password = parse_str_flag(args, "--password", "")
         let public_host = parse_str_flag(args, "--public", "")
         let gui_ipc = has_flag(args, "--gui-ipc")
@@ -168,22 +170,20 @@ priv fn print_info() needs {
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v1.0.0 (written in Blood · Windows GUI + Linux MIT-SHM + Android APK)
+BloodDesk v1.1.0 (written in Blood · Windows GUI + Linux MIT-SHM + Android APK)
   Device ID      : $id_str (persistent Ed25519 identity)
   Ed25519 PubKey : $pk_hex
   Unattended Auth: $has_pass
-  Post-Quantum   : Hybrid X25519 + ML-KEM-768 (NIST FIPS 203, 0 unsafe)
-  Transport AEAD : ChaCha20-Poly1305 & AES-256-GCM (HW AES-NI)
+  Wire Security  : X25519 + Challenge-Response + AES-256-GCM E2EE (ML-KEM-768 ready)
   Display        : $mon
-  Wire Protocol  : BDK1 (16B zero-alloc header, 120 FPS DXGI->NV12 GPU H.264)
-  Codecs         : GPU H.264 (NVENC/AMF/QSV) + Solid-RLE (4B) + Zstd + DeflateRaw
+  Wire Protocol  : BDK1 (16B header · 120 FPS GPU H.264 · Multi-Monitor · Audio · Files)
 """
     std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v1.0.0 — 120 FPS, Post-Quantum portable remote desktop written in Blood
+BloodDesk v1.1.0 — 120 FPS, E2EE portable remote desktop written in Blood
 
 USAGE:
   blooddesk [ui]

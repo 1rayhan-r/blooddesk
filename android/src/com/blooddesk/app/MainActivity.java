@@ -16,6 +16,9 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -172,6 +175,10 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private Button modCtrlBtn, modAltBtn, modShiftBtn, modWinBtn;
 
     private boolean controlEnabled = true;
+    private boolean audioEnabled = false;
+    private int remoteMonitorCount = 1;
+    private int remoteActiveMonitor = 0;
+    private AudioTrack audioTrack;
     private int qualityPreset = BdkClient.QUALITY_4G;
     private DeviceStore.SavedDevice activeDevice;
     private DeviceStore.SavedDevice pendingDevice;
@@ -826,12 +833,16 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     }
 
     private void openMoreRadialWheel() {
+        String monLbl = remoteMonitorCount > 1
+                ? ("Mon " + (remoteActiveMonitor + 1) + "/" + remoteMonitorCount)
+                : I18n.t("Bloq. zoom", "Lock zoom");
+        String monId = remoteMonitorCount > 1 ? "NEXT_MON" : "LOCK_ZOOM";
         RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
+            new RadialMenuView.Slice("TOGGLE_AUDIO", I18n.t("Audio", "Audio"), audioEnabled, false),
+            new RadialMenuView.Slice(monId, monLbl, remoteMonitorCount > 1, false),
             new RadialMenuView.Slice("CLIP_SEND", I18n.t("Enviar txt", "Send clip"), false, false),
             new RadialMenuView.Slice("CLIP_PULL", I18n.t("Traer txt", "Pull clip"), false, false),
-            new RadialMenuView.Slice("LOCK_ZOOM", I18n.t("Bloq. zoom", "Lock zoom"), prefs.lockCanvas, false),
             new RadialMenuView.Slice("TOGGLE_FPS", I18n.t("Ver FPS", "Show FPS"), prefs.showTelemetry, false),
-            new RadialMenuView.Slice("TOGGLE_CTRL", controlEnabled ? I18n.t("Solo ver", "View only") : I18n.t("Control", "Control"), !controlEnabled, false),
             new RadialMenuView.Slice("DISCONNECT", I18n.t("Salir", "Exit"), false, true)
         };
         radialMenu.open(I18n.t("Más", "More"), items, true);
@@ -882,6 +893,13 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             announce(prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"));
         } else if ("ROTATE".equals(id)) {
             toggleOrientation();
+        } else if ("TOGGLE_AUDIO".equals(id)) {
+            audioEnabled = !audioEnabled;
+            if (!audioEnabled) stopAudioTrack();
+            client.setAudioEnabled(audioEnabled);
+            announce(audioEnabled ? "Audio ON" : "Audio OFF");
+        } else if ("NEXT_MON".equals(id)) {
+            client.switchMonitor(255);
         } else if ("CLIP_SEND".equals(id)) {
             pushClipboardToPc();
         } else if ("CLIP_PULL".equals(id)) {
@@ -1699,12 +1717,54 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     }
 
     @Override
+    public void onMonitorInfo(final int count, final int active) {
+        remoteMonitorCount = Math.max(1, count);
+        remoteActiveMonitor = Math.max(0, active);
+    }
+
+    @Override
+    public void onAudioPcm(short[] samples, int count, int sampleRateHz) {
+        if (!audioEnabled || count <= 0) return;
+        try {
+            if (audioTrack == null) {
+                int minBuf = AudioTrack.getMinBufferSize(
+                        sampleRateHz, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                AudioTrack.Builder b = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setSampleRate(sampleRateHz)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build())
+                        .setBufferSizeInBytes(Math.max(minBuf, 4096))
+                        .setTransferMode(AudioTrack.MODE_STREAM);
+                audioTrack = b.build();
+                audioTrack.play();
+            }
+            audioTrack.write(samples, 0, count);
+        } catch (Throwable ignored) {}
+    }
+
+    private void stopAudioTrack() {
+        AudioTrack at = audioTrack;
+        audioTrack = null;
+        if (at != null) {
+            try { at.stop(); } catch (Throwable ignored) {}
+            try { at.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
     public void onStats(final int fps, final int kbps, final int rttMs, final int lastDirty, final int lastDecodeUs) {
         final String modeTag = surfaceView.isH264Active()
                 ? (qualityPreset == BdkClient.QUALITY_HD ? "HD" : "H264")
                 : (qualityPreset == BdkClient.QUALITY_RAW ? "RAW" : "JPG");
+        final String encTag = client.isE2eeActive() ? " · E2EE" : "";
         runOnUiThread(() -> telemetryText.setText(
-                fps + " fps · " + (rttMs > 0 ? rttMs + "ms" : "--") + " · " + kbps + "K · " + modeTag));
+                fps + " fps · " + (rttMs > 0 ? rttMs + "ms" : "--") + " · " + kbps + "K · " + modeTag + encTag));
     }
 
     @Override public void onZoomChanged(final float z) {}
@@ -1732,6 +1792,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     private void disconnectToHome(String msg) {
         activeDevice = null;
+        audioEnabled = false;
+        stopAudioTrack();
         if (radialMenu != null) radialMenu.close();
         if (gamePadOverlay != null) { gamePadOverlay.releaseAll(); gamePadOverlay.setVisibility(View.GONE); }
         closeSoftKeyboard();
