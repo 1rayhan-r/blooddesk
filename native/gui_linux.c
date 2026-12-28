@@ -54,8 +54,9 @@ typedef int (*pXDrawString)(Display *, Drawable, GC, int, int, const char *, int
 typedef int (*pXClearWindow)(Display *, Window);
 typedef Atom (*pXInternAtom)(Display *, const char *, int);
 typedef int (*pXSetWMProtocols)(Display *, Window, Atom *, int);
-typedef Font (*pXLoadFont)(Display *, const char *);
+typedef void *(*pXLoadQueryFont)(Display *, const char *);
 typedef int (*pXSetFont)(Display *, GC, Font);
+typedef struct { void *ext_data; Font fid; } BdXFontStruct;
 
 #define BD_EXPOSE_MASK      (1L << 15)
 #define BD_BUTTON_MASK      (1L << 2)
@@ -273,7 +274,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     pXDrawString fDrawStr = (pXDrawString)dlsym(lib, "XDrawString");
     pXInternAtom fIntern = (pXInternAtom)dlsym(lib, "XInternAtom");
     pXSetWMProtocols fWMProto = (pXSetWMProtocols)dlsym(lib, "XSetWMProtocols");
-    pXLoadFont fLoadFont = (pXLoadFont)dlsym(lib, "XLoadFont");
+    pXLoadQueryFont fLoadQueryFont = (pXLoadQueryFont)dlsym(lib, "XLoadQueryFont");
     pXSetFont fSetFont = (pXSetFont)dlsym(lib, "XSetFont");
 
     if (!fOpen || !fCreateWin || !fCreateGC || !fFillRect || !fDrawStr) return -1;
@@ -292,10 +293,11 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     if (wm_del && fWMProto) fWMProto(dpy, win, &wm_del, 1);
 
     GC gc = fCreateGC(dpy, win, 0, NULL);
-    if (fLoadFont && fSetFont) {
-        Font fn = fLoadFont(dpy, "9x15bold");
-        if (!fn) fn = fLoadFont(dpy, "fixed");
-        if (fn) fSetFont(dpy, gc, fn);
+    if (fLoadQueryFont && fSetFont) {
+        // XLoadQueryFont returns NULL safely (no async BadName XError) if a font is missing on minimal Xvfb/XWayland.
+        BdXFontStruct *fs = (BdXFontStruct *)fLoadQueryFont(dpy, "9x15bold");
+        if (!fs) fs = (BdXFontStruct *)fLoadQueryFont(dpy, "fixed");
+        if (fs && fs->fid) fSetFont(dpy, gc, fs->fid);
     }
     fMapWin(dpy, win);
     fFlush(dpy);

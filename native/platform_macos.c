@@ -589,6 +589,9 @@ static uint64_t g_vt_frame = 0;
 static uint8_t *g_vt_out = NULL;
 static size_t g_vt_out_len = 0, g_vt_out_cap = 0;
 static uint32_t g_vt_out_flags = 0;
+static uint8_t *g_vt_prev_rgba = NULL;
+static size_t g_vt_prev_cap = 0;
+static int g_vt_has_prev = 0;
 
 static void vt_emit_cb(void *refcon, void *src_ref, int32_t status, uint32_t info_flags, CMSampleBufferRef sbuf) {
     (void)refcon; (void)src_ref; (void)info_flags;
@@ -641,6 +644,10 @@ void bd_h264_close(void) {
         if (g_CFRelease) g_CFRelease(g_vt_sess);
         g_vt_sess = NULL;
     }
+    free(g_vt_prev_rgba);
+    g_vt_prev_rgba = NULL;
+    g_vt_prev_cap = 0;
+    g_vt_has_prev = 0;
     g_vt_w = 0; g_vt_h = 0; g_vt_is_hevc = 0; g_vt_frame = 0;
 }
 
@@ -688,6 +695,19 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
     (void)bitrate_bps;
     if (out_flags) *out_flags = 0;
     if (!g_vt_sess || !rgba || !out_buf || !g_CVPBCreate || src_w != g_vt_w || src_h != g_vt_h) return -1;
+    // Skip encoding when frame is byte-identical to previous frame (0 KB/s idle desktop bandwidth).
+    size_t rgba_sz = (size_t)g_vt_w * (size_t)g_vt_h * 4u;
+    if (!force_key && g_vt_has_prev && g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz && memcmp(g_vt_prev_rgba, rgba, rgba_sz) == 0) {
+        return 0;
+    }
+    if (rgba_sz > g_vt_prev_cap) {
+        uint8_t *nb = (uint8_t *)realloc(g_vt_prev_rgba, rgba_sz);
+        if (nb) { g_vt_prev_rgba = nb; g_vt_prev_cap = rgba_sz; }
+    }
+    if (g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz) {
+        memcpy(g_vt_prev_rgba, rgba, rgba_sz);
+        g_vt_has_prev = 1;
+    }
     CVPixelBufferRef pb = NULL;
     if (g_CVPBCreate(NULL, g_vt_w, g_vt_h, 0x42475241u /* 'BGRA' */, NULL, &pb) != 0 || !pb) return -2;
     g_CVPBLock(pb, 0);
