@@ -37,7 +37,7 @@
 - **Built for real work *and* games on mobile:** Edge-to-edge fullscreen in landscape, pinch-to-zoom (`1×–8×`), CS:GO-style 6-wedge shortcut wheel, multi-touch holdable WASD/Space/L/R pad with real PS/2 hardware scancodes, and 8 languages (`EN / ES / FR / DE / PT / IT / JA / ZH`).
 
 <p align="center">
-  <img src="assets/blood-benchmark.svg" alt="BloodDesk v1.2.0 — 240 ms WAN Speed & Idle RAM Benchmark" width="100%" />
+  <img src="assets/blood-benchmark.jpg" alt="BloodDesk v1.2.0 — 240 ms WAN Speed & Idle RAM Benchmark" width="100%" />
 </p>
 
 <p align="center">
