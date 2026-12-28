@@ -106,61 +106,6 @@ jobs:
           done
           gh release create "$REL_TAG" blooddesk-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --title "BloodDesk $REL_TAG" --generate-notes
 
-  build-macos:
-    name: Build & Upload blooddesk-macos-arm64 (.dmg + binary)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Blood
-        run: |
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
-          sh install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-
-      - name: Check, Lint, Test, Build & Create macOS .dmg
-        env:
-          REL_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          blood pkg update
-          blood check --all-errors
-          blood lint
-          blood test
-          blood build --release --opt z --lto thin -o blooddesk-macos-arm64
-          chmod +x blooddesk-macos-arm64
-          VER="${REL_TAG#v}"
-          mkdir -p dmg_stage/BloodDesk.app/Contents/MacOS
-          cp blooddesk-macos-arm64 dmg_stage/BloodDesk.app/Contents/MacOS/blooddesk
-          cat > dmg_stage/BloodDesk.app/Contents/Info.plist <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>CFBundleName</key><string>BloodDesk</string>
-            <key>CFBundleIdentifier</key><string>com.blooddesk.host</string>
-            <key>CFBundleVersion</key><string>${VER}</string>
-            <key>CFBundleShortVersionString</key><string>${VER}</string>
-            <key>CFBundleExecutable</key><string>blooddesk</string>
-            <key>LSMinimumSystemVersion</key><string>14.0</string>
-          </dict></plist>
-          EOF
-          ln -s /Applications dmg_stage/Applications
-          hdiutil create -volname "BloodDesk" -srcfolder dmg_stage -ov -format UDZO blooddesk-macos-arm64.dmg
-          ls -lh blooddesk-macos-arm64 blooddesk-macos-arm64.dmg
-
-      - name: Attach macOS binary & .dmg to Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REL_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          for i in 1 2 3 4 5; do
-            if gh release view "$REL_TAG" >/dev/null 2>&1; then
-              gh release upload "$REL_TAG" blooddesk-macos-arm64 blooddesk-macos-arm64.dmg --clobber
-              exit 0
-            fi
-            sleep 5
-          done
-          gh release create "$REL_TAG" blooddesk-macos-arm64 blooddesk-macos-arm64.dmg --title "BloodDesk $REL_TAG" --generate-notes
-
   build-windows:
     name: Build & Upload blooddesk-windows-x86_64.exe
     runs-on: windows-latest
@@ -225,6 +170,7 @@ jobs:
             android/src/com/blooddesk/app/BdkCrypto.java \
             android/src/com/blooddesk/app/BdkFec.java \
             android/src/com/blooddesk/app/BdkClient.java \
+            android/src/com/blooddesk/app/AppUpdater.java \
             android/src/com/blooddesk/app/BdkSelfTest.java
           java -cp android/build/test com.blooddesk.app.BdkSelfTest
 
@@ -256,6 +202,8 @@ jobs:
             android/src/com/blooddesk/app/RemoteSurfaceView.java \
             android/src/com/blooddesk/app/RadialMenuView.java \
             android/src/com/blooddesk/app/GamePadOverlayView.java \
+            android/src/com/blooddesk/app/UpdateApkProvider.java \
+            android/src/com/blooddesk/app/AppUpdater.java \
             android/src/com/blooddesk/app/QrScanActivity.java \
             android/src/com/blooddesk/app/MainActivity.java \
             android/build/gen/com/blooddesk/app/R.java

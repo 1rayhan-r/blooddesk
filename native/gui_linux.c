@@ -10,15 +10,20 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#define BD_LINUX_CUR_VER "3.1.0"
+#define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 
 typedef unsigned long XID;
 typedef XID Window;
@@ -116,7 +121,103 @@ typedef struct {
     char  url[160];
     int   qr_size;
     char  qr_bits[2600];
+    volatile int update_avail;
+    volatile int update_busy;
+    char  update_tag[32];
 } GuiState;
+
+static int linux_semver_gt(const char *latest, const char *cur) {
+    if (!latest || !cur) return 0;
+    if (*latest == 'v' || *latest == 'V') latest++;
+    if (*cur == 'v' || *cur == 'V') cur++;
+    int lmaj = 0, lmin = 0, lpat = 0, cmaj = 0, cmin = 0, cpat = 0;
+    if (sscanf(latest, "%d.%d.%d", &lmaj, &lmin, &lpat) < 2) return 0;
+    if (sscanf(cur, "%d.%d.%d", &cmaj, &cmin, &cpat) < 2) return 0;
+    if (lmaj != cmaj) return lmaj > cmaj;
+    if (lmin != cmin) return lmin > cmin;
+    return lpat > cpat;
+}
+
+static void *check_update_linux_thread(void *arg) {
+    GuiState *st = (GuiState *)arg;
+    FILE *p = popen("curl -fsSL --max-time 6 -H 'User-Agent: BloodDesk/3.1.0' https://api.github.com/repos/Dafenxz0/blooddesk/releases/latest 2>/dev/null", "r");
+    if (!p) return NULL;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, p);
+    pclose(p);
+    buf[n] = '\0';
+    const char *k = strstr(buf, "\"tag_name\"");
+    if (k) {
+        const char *q1 = strchr(k + 10, '"');
+        if (q1) {
+            q1++;
+            const char *q2 = strchr(q1, '"');
+            if (q2 && q2 > q1 && (size_t)(q2 - q1) < sizeof(st->update_tag)) {
+                char tag[32];
+                size_t tl = (size_t)(q2 - q1);
+                memcpy(tag, q1, tl);
+                tag[tl] = '\0';
+                int safe = 1;
+                for (size_t i = 0; i < tl; i++) {
+                    char c = tag[i];
+                    if (!((c >= '0' && c <= '9') || c == '.' || c == 'v' || c == 'V')) { safe = 0; break; }
+                }
+                if (safe && linux_semver_gt(tag, BD_LINUX_CUR_VER)) {
+                    snprintf(st->update_tag, sizeof(st->update_tag), "%s", tag);
+                    st->update_avail = 1;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static void open_browser_url(const char *url);
+
+static int apply_update_linux_now(GuiState *st) {
+    if (!st->update_avail || !st->update_tag[0]) return 0;
+    st->update_busy = 1;
+    char exe[512] = {0};
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n <= 0 || (size_t)n + 5 >= sizeof(exe)) {
+        char rel[160];
+        snprintf(rel, sizeof(rel), "https://github.com/%s/releases/tag/%s", BD_LINUX_REPO, st->update_tag);
+        open_browser_url(rel);
+        st->update_busy = 0;
+        return 0;
+    }
+    char tmp[520];
+    snprintf(tmp, sizeof(tmp), "%s.new", exe);
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+        "curl -fsSL --max-time 60 -o '%s' 'https://github.com/%s/releases/download/%s/blooddesk-linux-x86_64' >/dev/null 2>&1",
+        tmp, BD_LINUX_REPO, st->update_tag);
+    int rc = system(cmd);
+    int ok = 0;
+    if (rc == 0) {
+        FILE *f = fopen(tmp, "rb");
+        if (f) {
+            uint8_t elf[4] = {0};
+            size_t rd = fread(elf, 1, 4, f);
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fclose(f);
+            if (rd == 4 && elf[0] == 0x7F && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F' && sz >= 400000) {
+                chmod(tmp, 0755);
+                ok = 1;
+            }
+        }
+    }
+    if (ok && rename(tmp, exe) == 0) {
+        return 1;
+    }
+    unlink(tmp);
+    char rel[160];
+    snprintf(rel, sizeof(rel), "https://github.com/%s/releases/tag/%s", BD_LINUX_REPO, st->update_tag);
+    open_browser_url(rel);
+    st->update_busy = 0;
+    return 0;
+}
 
 static void stop_host_graceful(GuiState *st) {
     if (st->pipe_fd >= 0) { close(st->pipe_fd); st->pipe_fd = -1; }
@@ -314,8 +415,13 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     int is_autotest = (autotest && autotest[0] == '1');
     if (!is_autotest) {
         start_host_child(&st);
+        pthread_t utid;
+        if (pthread_create(&utid, NULL, check_update_linux_thread, &st) == 0) {
+            pthread_detach(utid);
+        }
     }
 
+    const Rect btn_update = { W - 216, 18, 130, 28 };
     const Rect btn_lang   = { W - 76, 18, 52, 28 };
     const Rect btn_toggle = { 28, 354, 176, 42 };
     const Rect btn_open   = { 216, 354, 134, 42 };
@@ -346,6 +452,15 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         fDrawRect(dpy, win, gc, 210, 19, 86, 26);
         const char *st_txt = st.running ? L->live_lbl : L->ready_lbl;
         fDrawStr(dpy, win, gc, 224, 37, st_txt, (int)strlen(st_txt));
+
+        // Optional 1-click crimson Update button when a newer GitHub Release exists
+        if (st.update_avail && st.update_tag[0]) {
+            char ulbl[40];
+            snprintf(ulbl, sizeof(ulbl), st.update_busy ? "Updating..." : "Update %s", st.update_tag);
+            fSetFg(dpy, gc, 0xD9143Aul); fFillRect(dpy, win, gc, btn_update.x, btn_update.y, (unsigned int)btn_update.w, (unsigned int)btn_update.h);
+            fSetFg(dpy, gc, 0xFF3358ul); fDrawRect(dpy, win, gc, btn_update.x, btn_update.y, (unsigned int)btn_update.w, (unsigned int)btn_update.h);
+            fSetFg(dpy, gc, 0xFFFFFFul); fDrawStr(dpy, win, gc, btn_update.x + 12, btn_update.y + 19, ulbl, (int)strlen(ulbl));
+        }
 
         // Language switch pill
         fSetFg(dpy, gc, 0x16171Dul); fFillRect(dpy, win, gc, btn_lang.x, btn_lang.y, (unsigned int)btn_lang.w, (unsigned int)btn_lang.h);
@@ -442,6 +557,18 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
                 int px = ev.xbutton.x, py = ev.xbutton.y;
                 if (pt_in(btn_lang, px, py)) {
                     st.lang = (st.lang + 1) & 7;
+                } else if (st.update_avail && !st.update_busy && pt_in(btn_update, px, py)) {
+                    if (apply_update_linux_now(&st)) {
+                        stop_host_graceful(&st);
+                        if (fFreeGC) fFreeGC(dpy, gc);
+                        if (fClose) fClose(dpy);
+                        char exe[512] = {0};
+                        if (readlink("/proc/self/exe", exe, sizeof(exe) - 1) > 0) {
+                            char *rargv[] = { exe, "ui", NULL };
+                            execv(exe, rargv);
+                        }
+                        return 0;
+                    }
                 } else if (pt_in(btn_reveal, px, py)) {
                     st.revealed = !st.revealed;
                 } else if (pt_in(btn_toggle, px, py)) {

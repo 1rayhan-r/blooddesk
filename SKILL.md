@@ -1,6 +1,6 @@
 # BloodDesk Agent Skill (`SKILL.md`)
 
-Install, configure, operate, and diagnose **BloodDesk** (`https://github.com/Dafenxz0/blooddesk`) — a single-binary (`~1.2 MiB`), zero-dependency remote desktop host written in Blood + C11 supporting **Windows, Linux (X11 & Wayland + native GUI), macOS (Apple Silicon), and Android (`169 KB` APK)**.
+Install, configure, operate, and diagnose **BloodDesk** (`https://github.com/Dafenxz0/blooddesk`) — a single-binary (`~1.24 MiB`), zero-dependency remote desktop host written in Blood + C11 supporting **Windows, Linux (X11 & Wayland + native GUI), Android (`173 KB` APK), and macOS (Coming Soon)**, with built-in 1-click auto-updates.
 
 ## 1. Quick Install (Pick Host OS)
 
@@ -26,13 +26,8 @@ curl -fsSLO https://github.com/Dafenxz0/blooddesk/releases/latest/download/blood
 sudo pacman -U --noconfirm blooddesk-linux-x86_64.pkg.tar.zst
 ```
 
-### macOS (`arm64` Apple Silicon)
-```bash
-curl -fsSL https://github.com/Dafenxz0/blooddesk/releases/latest/download/blooddesk-macos-arm64 -o /usr/local/bin/blooddesk
-chmod +x /usr/local/bin/blooddesk
-# Grant Screen Recording & Accessibility permissions in System Settings -> Privacy & Security
-blooddesk status --json
-```
+### macOS *(Coming Soon)*
+Experimental Apple Silicon host source lives in `native/platform_macos.c`; prebuilt `.dmg` releases are planned for an upcoming release.
 
 ## 2. Common Agent Workflows
 

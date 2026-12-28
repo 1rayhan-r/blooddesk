@@ -176,7 +176,15 @@ public final class BdkSelfTest {
                 && "desk.example.com".equals(wan2.host) && "987654".equals(wan2.pin)
                 && "618 286 199".equals(wan2.deviceId), "WAN QR URI");
 
-        System.out.println("PASS: Offline self-tests (RFC 7748 X25519 + AES-256-GCM + 8-lang I18n + BDK1 + PairingCodec)");
+        // 7. GitHub Releases Semver Auto-Updater parser
+        assertTrue(AppUpdater.isNewerVersion("v3.2.0", "3.1.0"), "semver minor bump");
+        assertTrue(AppUpdater.isNewerVersion("v10.0.0", "3.9.9"), "semver major bump");
+        assertTrue(!AppUpdater.isNewerVersion("v3.1.0", "3.1.0"), "semver equal");
+        assertTrue(!AppUpdater.isNewerVersion("v3.0.9", "3.1.0"), "semver older");
+        assertEq("v3.2.1", AppUpdater.extractTagName("{\"id\":1,\"tag_name\":\"v3.2.1\",\"draft\":false}"), "extract tag_name");
+        assertTrue(AppUpdater.extractTagName("{\"tag_name\":\"v3.2;rm -rf /\"}") == null, "reject unsafe tag_name");
+
+        System.out.println("PASS: Offline self-tests (RFC 7748 X25519 + AES-256-GCM + 8-lang I18n + BDK1 + PairingCodec + AppUpdater)");
 
         // 7. Optional live E2EE v2 + H.264 + multi-monitor + lockout verification against running blooddesk host
         if (args.length >= 4 && "--live-e2ee".equals(args[0])) {

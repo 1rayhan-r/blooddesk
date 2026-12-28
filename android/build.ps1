@@ -69,6 +69,8 @@ $srcFiles = @(
     (Join-Path $root "src\com\blooddesk\app\RemoteSurfaceView.java"),
     (Join-Path $root "src\com\blooddesk\app\RadialMenuView.java"),
     (Join-Path $root "src\com\blooddesk\app\GamePadOverlayView.java"),
+    (Join-Path $root "src\com\blooddesk\app\UpdateApkProvider.java"),
+    (Join-Path $root "src\com\blooddesk\app\AppUpdater.java"),
     (Join-Path $root "src\com\blooddesk\app\QrScanActivity.java"),
     (Join-Path $root "src\com\blooddesk\app\MainActivity.java"),
     (Join-Path $gen "com\blooddesk\app\R.java")

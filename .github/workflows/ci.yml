@@ -39,29 +39,6 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libx11-6
           xvfb-run -a env BLOODDESK_GUI_AUTOTEST=1 ./blooddesk ui
 
-  build-macos:
-    name: Build & Test (macOS Apple Silicon)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Blood
-        run: |
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
-          sh install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-
-      - name: Check, Lint, Test & Build macOS arm64
-        run: |
-          blood pkg update
-          blood check --all-errors
-          blood lint
-          blood test
-          blood build --release --opt z --lto thin -o blooddesk
-          ./blooddesk info
-          ./blooddesk status --json
-          ./blooddesk bench
-
   build-windows:
     name: Build & Test (Windows)
     runs-on: windows-latest
@@ -109,6 +86,7 @@ jobs:
             android/src/com/blooddesk/app/BdkCrypto.java \
             android/src/com/blooddesk/app/BdkFec.java \
             android/src/com/blooddesk/app/BdkClient.java \
+            android/src/com/blooddesk/app/AppUpdater.java \
             android/src/com/blooddesk/app/BdkSelfTest.java
           java -cp android/build/test com.blooddesk.app.BdkSelfTest
 
@@ -144,6 +122,8 @@ jobs:
             android/src/com/blooddesk/app/RemoteSurfaceView.java \
             android/src/com/blooddesk/app/RadialMenuView.java \
             android/src/com/blooddesk/app/GamePadOverlayView.java \
+            android/src/com/blooddesk/app/UpdateApkProvider.java \
+            android/src/com/blooddesk/app/AppUpdater.java \
             android/src/com/blooddesk/app/QrScanActivity.java \
             android/src/com/blooddesk/app/MainActivity.java \
             android/build/gen/com/blooddesk/app/R.java

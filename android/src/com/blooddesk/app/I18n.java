@@ -128,6 +128,18 @@ public final class I18n {
             "Tocco diretto · tieni premuto tasto dx · 2 dita zoom",
             "直接タップ・長押し右クリック・2本指ズーム",
             "直接点击 · 长按右键 · 双指缩放");
+        add("Update available", "Nueva versión", "Update available", "Mise à jour", "Update verfügbar", "Nova versão", "Aggiornamento", "アップデートあり", "发现新版本");
+        add("Update now", "Actualizar", "Update now", "Mettre à jour", "Aktualisieren", "Atualizar", "Aggiorna", "今すぐ更新", "立即更新");
+        add("Downloading ", "Descargando ", "Downloading ", "Téléchargement ", "Lade ", "Baixando ", "Download ", "ダウンロード中 ", "正在下载 ");
+        add("Allow app installs once, then tap Update again.",
+            "Permite instalar apps una vez y pulsa Actualizar de nuevo.",
+            "Allow app installs once, then tap Update again.",
+            "Autorisez l'installation puis appuyez à nouveau.",
+            "App-Installation erlauben und erneut tippen.",
+            "Permita instalar apps e toque em Atualizar novamente.",
+            "Consenti l'installazione e tocca di nuovo Aggiorna.",
+            "提供元不明アプリの許可後、もう一度更新をタップしてください。",
+            "请先允许安装应用，然后再点击更新。");
     }
 
     private static void add(String key, String es, String en, String fr, String de, String pt, String it, String ja, String zh) {

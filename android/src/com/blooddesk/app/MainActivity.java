@@ -24,6 +24,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -49,6 +50,7 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.File;
 import java.util.List;
 
 /**
@@ -138,6 +140,13 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private View manualBox;
     private EditText manualHostInput;
     private EditText manualPinInput;
+    private LinearLayout updateBanner;
+    private TextView updateTitleTv;
+    private TextView updateActionTv;
+    private String availUpdateTag = "";
+    private String availReleaseUrl = "";
+    private String availApkUrl = "";
+    private boolean updatingApk = false;
 
     // Safe system bar insets cached for 9:16 portrait notch + gesture pill clearance
     private int insetTopPx = 0;
@@ -230,6 +239,82 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
         refreshSavedDevices();
         handleIncomingIntent(getIntent());
+        startUpdateCheck();
+    }
+
+    private void startUpdateCheck() {
+        String curVer = "3.1.0";
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (vn != null && !vn.isEmpty()) curVer = vn;
+        } catch (Exception ignored) {}
+        AppUpdater.checkLatestAsync(curVer, (latestTag, releaseUrl, apkUrl) -> uiHandler.post(() -> {
+            availUpdateTag = latestTag;
+            availReleaseUrl = releaseUrl;
+            availApkUrl = apkUrl;
+            if (updateBanner != null && updateTitleTv != null && updateActionTv != null) {
+                updateTitleTv.setText(I18n.t("Nueva versión", "Update available") + " " + latestTag);
+                updateActionTv.setText(I18n.t("Actualizar", "Update now"));
+                updateBanner.setVisibility(View.VISIBLE);
+            }
+        }));
+    }
+
+    private void triggerApkSelfUpdate() {
+        if (updatingApk || availApkUrl.isEmpty()) return;
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(this,
+                    I18n.t("Permite instalar apps una vez y pulsa Actualizar de nuevo.",
+                            "Allow app installs once, then tap Update again."),
+                    Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                openReleaseFallback();
+            }
+            return;
+        }
+        updatingApk = true;
+        if (updateActionTv != null) updateActionTv.setText(I18n.t("Descargando ", "Downloading ") + "0%");
+        File dst = new File(getCacheDir(), UpdateApkProvider.APK_NAME);
+        AppUpdater.downloadApkAsync(availApkUrl, dst, new AppUpdater.DownloadCallback() {
+            @Override public void onProgress(int pct) {
+                uiHandler.post(() -> {
+                    if (updateActionTv != null) {
+                        updateActionTv.setText(I18n.t("Descargando ", "Downloading ") + pct + "%");
+                    }
+                });
+            }
+            @Override public void onReady(File apkFile) {
+                uiHandler.post(() -> {
+                    updatingApk = false;
+                    if (updateActionTv != null) updateActionTv.setText(I18n.t("Actualizar", "Update now"));
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_VIEW);
+                        intent.setDataAndType(UpdateApkProvider.contentUri(), "application/vnd.android.package-archive");
+                        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                    } catch (Exception e) {
+                        openReleaseFallback();
+                    }
+                });
+            }
+            @Override public void onError(String reason) {
+                uiHandler.post(() -> {
+                    updatingApk = false;
+                    if (updateActionTv != null) updateActionTv.setText(I18n.t("Actualizar", "Update now"));
+                    openReleaseFallback();
+                });
+            }
+        });
+    }
+
+    private void openReleaseFallback() {
+        if (availReleaseUrl == null || availReleaseUrl.isEmpty()) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(availReleaseUrl)));
+        } catch (Exception ignored) {}
     }
 
     private void applySessionSafeInsets() {
@@ -408,6 +493,34 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(20), dp(24), dp(20), dp(32));
+
+        // RustDesk-style 1-click crimson update bar (hidden until newer GitHub release is detected)
+        updateBanner = new LinearLayout(this);
+        updateBanner.setOrientation(LinearLayout.HORIZONTAL);
+        updateBanner.setGravity(Gravity.CENTER_VERTICAL);
+        updateBanner.setPadding(dp(14), dp(10), dp(12), dp(10));
+        updateBanner.setBackground(rippleBox(COL_CRIMSON_TINT, COL_CRIMSON, dp(12)));
+        updateBanner.setVisibility(View.GONE);
+        updateBanner.setOnClickListener(v -> { haptic(v); triggerApkSelfUpdate(); });
+
+        updateTitleTv = new TextView(this);
+        updateTitleTv.setTextColor(COL_TEXT);
+        updateTitleTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        updateTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        updateBanner.addView(updateTitleTv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        updateActionTv = new TextView(this);
+        updateActionTv.setTextColor(Color.WHITE);
+        updateActionTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        updateActionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        updateActionTv.setPadding(dp(12), dp(6), dp(12), dp(6));
+        updateActionTv.setBackground(box(COL_CRIMSON, COL_CRIMSON, dp(8)));
+        updateBanner.addView(updateActionTv);
+
+        LinearLayout.LayoutParams ublp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ublp.bottomMargin = dp(16);
+        body.addView(updateBanner, ublp);
 
         // Direct RustDesk-style Connect Hero (flat, calm, zero outer card clutter)
         TextView heroLbl = new TextView(this);

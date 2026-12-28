@@ -42,6 +42,11 @@
 #define ID_TIMER_POLL   2001
 #define WM_CF_READY     (WM_USER + 1)
 #define WM_WAN_LIVE     (WM_USER + 2)
+#define WM_UPD_READY    (WM_USER + 3)
+#define WM_UPD_DONE     (WM_USER + 4)
+
+#define BD_CUR_VERSION  "3.1.0"
+#define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 // ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
 enum {
@@ -88,6 +93,9 @@ typedef struct {
     const char *t_auto_off;
     const char *t_fps_set;
     const char *remote_pc;
+    const char *upd_btn;
+    const char *upd_busy;
+    const char *t_upd_fail;
 } LangPack;
 
 static const LangPack LANGS[LANG_COUNT] = {
@@ -102,7 +110,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Código copiado", "ID permanente copiado", "PIN actualizado", "Enlace copiado",
       "Código Tailscale copiado", "Pega un código de acceso", "Abriendo sesión...",
       "Contraseña fija guardada", "Contraseña fija eliminada", "Mínimo 4 caracteres",
-      "Inicio con Windows activado", "Inicio con Windows desactivado", "Modo %d FPS activado", "PC Remoto" },
+      "Inicio con Windows activado", "Inicio con Windows desactivado", "Modo %d FPS activado", "PC Remoto",
+      "Actualizar %s", "Actualizando...", "Abriendo página de descarga..." },
     // 1: English
     { "EN", "In session", "Online · 4G", "Tailscale P2P", "Connecting...", "Ready",
       "Loading QR...", "Scan with BloodDesk Android", "Copy access code", "New",
@@ -114,7 +123,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Code copied", "Permanent ID copied", "PIN refreshed", "Link copied",
       "Tailscale code copied", "Paste an access code", "Opening session...",
       "Unattended password saved", "Unattended password cleared", "Minimum 4 characters",
-      "Auto-start enabled", "Auto-start disabled", "%d FPS mode active", "Remote PC" },
+      "Auto-start enabled", "Auto-start disabled", "%d FPS mode active", "Remote PC",
+      "Update %s", "Updating...", "Opening release page..." },
     // 2: Français
     { "FR", "En session", "En ligne · 4G", "Tailscale P2P", "Connexion...", "Prêt",
       "Chargement QR...", "Scannez avec BloodDesk Android", "Copier le code d'accès", "Nouveau",
@@ -126,7 +136,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Code copié", "ID permanent copié", "PIN mis à jour", "Lien copié",
       "Code Tailscale copié", "Collez un code d'accès", "Ouverture...",
       "Mot de passe enregistré", "Mot de passe supprimé", "4 caractères minimum",
-      "Démarrage auto activé", "Démarrage auto désactivé", "Mode %d FPS actif", "PC Distant" },
+      "Démarrage auto activé", "Démarrage auto désactivé", "Mode %d FPS actif", "PC Distant",
+      "MàJ %s", "Mise à jour...", "Ouverture de la page..." },
     // 3: Deutsch
     { "DE", "Verbunden", "Online · 4G", "Tailscale P2P", "Verbinde...", "Bereit",
       "QR wird geladen...", "Mit BloodDesk Android scannen", "Zugangscode kopieren", "Neu",
@@ -138,7 +149,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Code kopiert", "Dauer-ID kopiert", "PIN erneuert", "Link kopiert",
       "Tailscale-Code kopiert", "Zugangscode einfügen", "Sitzung wird geöffnet...",
       "Passwort gespeichert", "Passwort entfernt", "Mindestens 4 Zeichen",
-      "Autostart aktiviert", "Autostart deaktiviert", "%d-FPS-Modus aktiv", "Remote-PC" },
+      "Autostart aktiviert", "Autostart deaktiviert", "%d-FPS-Modus aktiv", "Remote-PC",
+      "Update %s", "Lade Update...", "Öffne Downloadseite..." },
     // 4: Português
     { "PT", "Em sessão", "Online · 4G", "Tailscale P2P", "Conectando...", "Pronto",
       "Carregando QR...", "Escaneie no BloodDesk Android", "Copiar código de acesso", "Novo",
@@ -150,7 +162,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Código copiado", "ID permanente copiado", "PIN atualizado", "Link copiado",
       "Código Tailscale copiado", "Cole um código de acesso", "Abrindo sessão...",
       "Senha permanente salva", "Senha removida", "Mínimo 4 caracteres",
-      "Início automático ativado", "Início automático desativado", "Modo %d FPS ativo", "PC Remoto" },
+      "Início automático ativado", "Início automático desativado", "Modo %d FPS ativo", "PC Remoto",
+      "Atualizar %s", "Atualizando...", "Abrindo página de download..." },
     // 5: Italiano
     { "IT", "In sessione", "Online · 4G", "Tailscale P2P", "Connessione...", "Pronto",
       "Caricamento QR...", "Scansiona con BloodDesk Android", "Copia codice di accesso", "Nuovo",
@@ -162,7 +175,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Codice copiato", "ID permanente copiato", "PIN aggiornato", "Link copiato",
       "Codice Tailscale copiato", "Incolla un codice", "Apertura sessione...",
       "Password fissa salvata", "Password rimossa", "Minimo 4 caratteri",
-      "Avvio con Windows attivo", "Avvio con Windows disattivo", "Modalità %d FPS attiva", "PC Remoto" },
+      "Avvio con Windows attivo", "Avvio con Windows disattivo", "Modalità %d FPS attiva", "PC Remoto",
+      "Aggiorna %s", "Aggiorno...", "Apertura pagina download..." },
     // 6: 日本語
     { "JA", "接続中", "オンライン · 4G", "Tailscale P2P", "接続中...", "待機中",
       "QR読込中...", "BloodDesk Androidでスキャン", "アクセスコードをコピー", "更新",
@@ -174,7 +188,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "コードをコピーしました", "固定IDをコピーしました", "PINを更新しました", "リンクをコピーしました",
       "Tailscaleコードをコピーしました", "コードを入力してください", "セッションを開いています...",
       "固定パスワードを保存しました", "固定パスワードを削除しました", "4文字以上で入力してください",
-      "自動起動を有効にしました", "自動起動を無効にしました", "%d FPS モード有効", "リモートPC" },
+      "自動起動を有効にしました", "自動起動を無効にしました", "%d FPS モード有効", "リモートPC",
+      "更新 %s", "更新中...", "リリースページを開きます..." },
     // 7: 中文
     { "ZH", "会话中", "在线 · 4G", "Tailscale 直连", "连接中...", "就绪",
       "正在生成二维码...", "使用 BloodDesk Android 扫码", "复制访问码", "刷新",
@@ -186,7 +201,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "访问码已复制", "永久 ID 已复制", "PIN 已更新", "链接已复制",
       "Tailscale 码已复制", "请输入访问码", "正在打开会话...",
       "固定密码已保存", "固定密码已清除", "密码至少 4 个字符",
-      "已开启开机自启", "已关闭开机自启", "已切换至 %d FPS", "远程电脑" }
+      "已开启开机自启", "已关闭开机自启", "已切换至 %d FPS", "远程电脑",
+      "更新 %s", "更新中...", "正在打开下载页..." }
 };
 
 // ==================== COMPACT PURE-C FIPS 180-4 SHA-256 ====================
@@ -266,6 +282,7 @@ typedef enum {
     ACT_COPY_TS,
     ACT_OPEN_WEB,
     ACT_COPY_URL,
+    ACT_UPDATE,
     ACT_RECENT_BASE = 100,
     ACT_RECENT_DEL_BASE = 200
 } ActionId;
@@ -339,6 +356,10 @@ typedef struct {
 
     RecentItem recents[8];
     int recent_count;
+
+    int update_avail;
+    int update_busy;
+    char update_tag[32];
 } GuiApp;
 
 static GuiApp g_app;
@@ -1036,6 +1057,167 @@ static DWORD WINAPI wait_wan_dns_thread(LPVOID param) {
     return 0;
 }
 
+static int semver_is_newer(const char *latest, const char *cur) {
+    if (!latest || !cur) return 0;
+    if (*latest == 'v' || *latest == 'V') latest++;
+    if (*cur == 'v' || *cur == 'V') cur++;
+    int lmaj = 0, lmin = 0, lpat = 0, cmaj = 0, cmin = 0, cpat = 0;
+    if (sscanf(latest, "%d.%d.%d", &lmaj, &lmin, &lpat) < 2) return 0;
+    if (sscanf(cur, "%d.%d.%d", &cmaj, &cmin, &cpat) < 2) return 0;
+    if (lmaj != cmaj) return lmaj > cmaj;
+    if (lmin != cmin) return lmin > cmin;
+    return lpat > cpat;
+}
+
+static void cleanup_old_exe(void) {
+    wchar_t cur[MAX_PATH], oldp[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, cur, MAX_PATH);
+    if (n > 0 && n + 5 < MAX_PATH) {
+        _snwprintf(oldp, MAX_PATH, L"%ls.old", cur);
+        DeleteFileW(oldp);
+    }
+}
+
+static DWORD WINAPI check_update_thread(LPVOID param) {
+    HWND target = (HWND)param;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE r = NULL, w = NULL;
+    if (!CreatePipe(&r, &w, &sa, 0)) return 0;
+    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+
+    wchar_t cmd[512];
+    _snwprintf(cmd, 512,
+        L"curl.exe -fsSL --max-time 6 -H \"User-Agent: BloodDesk/%hs\" https://api.github.com/repos/%hs/releases/latest",
+        BD_CUR_VERSION, BD_REPO_SLUG);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = w;
+    si.hStdError = w;
+    si.wShowWindow = SW_HIDE;
+
+    char buf[8192];
+    size_t total = 0;
+    if (CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(w);
+        w = NULL;
+        DWORD got = 0;
+        while (total + 1 < sizeof(buf) && ReadFile(r, buf + total, (DWORD)(sizeof(buf) - 1 - total), &got, NULL) && got > 0) {
+            total += got;
+        }
+        WaitForSingleObject(pi.hProcess, 7000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    if (w) CloseHandle(w);
+    CloseHandle(r);
+    buf[total] = '\0';
+
+    const char *p = strstr(buf, "\"tag_name\"");
+    if (p) {
+        const char *q1 = strchr(p + 10, '"');
+        if (q1) {
+            q1++;
+            const char *q2 = strchr(q1, '"');
+            if (q2 && q2 > q1 && (size_t)(q2 - q1) < sizeof(g_app.update_tag)) {
+                char tag[32];
+                size_t tl = (size_t)(q2 - q1);
+                memcpy(tag, q1, tl);
+                tag[tl] = '\0';
+                // Only allow strict semver tag chars before trusting into URL
+                int safe = 1;
+                for (size_t i = 0; i < tl; i++) {
+                    char c = tag[i];
+                    if (!((c >= '0' && c <= '9') || c == '.' || c == 'v' || c == 'V')) { safe = 0; break; }
+                }
+                if (safe && semver_is_newer(tag, BD_CUR_VERSION)) {
+                    snprintf(g_app.update_tag, sizeof(g_app.update_tag), "%s", tag);
+                    g_app.update_avail = 1;
+                    if (IsWindow(target)) PostMessageW(target, WM_UPD_READY, 0, 0);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI apply_update_thread(LPVOID param) {
+    HWND target = (HWND)param;
+    char tag[32];
+    snprintf(tag, sizeof(tag), "%s", g_app.update_tag);
+    wchar_t cur_exe[MAX_PATH], new_exe[MAX_PATH], old_exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, cur_exe, MAX_PATH);
+    if (n == 0 || n + 6 >= MAX_PATH) {
+        if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, 0);
+        return 0;
+    }
+    _snwprintf(new_exe, MAX_PATH, L"%ls.new", cur_exe);
+    _snwprintf(old_exe, MAX_PATH, L"%ls.old", cur_exe);
+    DeleteFileW(new_exe);
+
+    wchar_t cmd[768];
+    _snwprintf(cmd, 768,
+        L"curl.exe -fsSL --max-time 90 -o \"%ls\" https://github.com/%hs/releases/download/%hs/blooddesk-windows-x86_64.exe",
+        new_exe, BD_REPO_SLUG, tag);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    int ok = 0;
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 95000);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        if (code == 0) {
+            FILE *f = _wfopen(new_exe, L"rb");
+            if (f) {
+                uint8_t mz[2] = {0, 0};
+                size_t rd = fread(mz, 1, 2, f);
+                _fseeki64(f, 0, SEEK_END);
+                long long sz = _ftelli64(f);
+                fclose(f);
+                if (rd == 2 && mz[0] == 'M' && mz[1] == 'Z' && sz >= 500000) ok = 1;
+            }
+        }
+    }
+
+    if (ok) {
+        // Stop host/tunnel children before swapping running binary so ports are freed cleanly.
+        stop_child(&g_app.host_pi, &g_app.host_stdout_r);
+        stop_child(&g_app.cf_pi, &g_app.cf_stderr_r);
+        DeleteFileW(old_exe);
+        if (MoveFileExW(cur_exe, old_exe, MOVEFILE_REPLACE_EXISTING) &&
+            MoveFileExW(new_exe, cur_exe, MOVEFILE_REPLACE_EXISTING)) {
+            STARTUPINFOW rsi;
+            PROCESS_INFORMATION rpi;
+            memset(&rsi, 0, sizeof(rsi));
+            memset(&rpi, 0, sizeof(rpi));
+            rsi.cb = sizeof(rsi);
+            if (CreateProcessW(cur_exe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &rsi, &rpi)) {
+                CloseHandle(rpi.hProcess);
+                CloseHandle(rpi.hThread);
+                if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 1, 0);
+                return 0;
+            }
+        }
+    }
+
+    DeleteFileW(new_exe);
+    if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, 0);
+    return 0;
+}
+
 static void start_internet_default(void) {
     wchar_t cf_path[MAX_PATH];
     get_data_path_w(L"cloudflared.exe", cf_path);
@@ -1381,8 +1563,20 @@ static void paint_app(HDC hdc) {
     int mx = sb_w + dp(28);
     int mw = W - mx - dp(28);
 
-    // Header + compact language switcher
-    draw_text_utf8(lp->connect_title, mx, dp(22), mw - dp(68), dp(28), g_app.f_h1, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // Header + optional 1-click crimson Update button + compact language switcher
+    int hdr_right = dp(68);
+    if (g_app.update_avail && g_app.update_tag[0]) {
+        int uw = dp(132);
+        char upd_lbl[48];
+        if (g_app.update_busy) {
+            snprintf(upd_lbl, sizeof(upd_lbl), "%s", lp->upd_busy);
+        } else {
+            snprintf(upd_lbl, sizeof(upd_lbl), lp->upd_btn, g_app.update_tag);
+        }
+        draw_button(mx + mw - dp(64) - uw, dp(22), uw, dp(28), upd_lbl, ACT_UPDATE, 1, g_app.f_small);
+        hdr_right += uw + dp(8);
+    }
+    draw_text_utf8(lp->connect_title, mx, dp(22), mw - hdr_right, dp(28), g_app.f_h1, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     char lang_lbl[16];
     snprintf(lang_lbl, sizeof(lang_lbl), "%s \xE2\x96\xBE", lp->code);
     draw_button(mx + mw - dp(56), dp(22), dp(56), dp(28), lang_lbl, ACT_CYCLE_LANG, 0, g_app.f_small);
@@ -1534,6 +1728,12 @@ static void on_action(ActionId id) {
     } else if (id == ACT_COPY_URL && g_app.web_url[0]) {
         copy_to_clipboard(g_app.web_url);
         show_toast(lp->t_link_copied);
+    } else if (id == ACT_UPDATE && g_app.update_avail && !g_app.update_busy) {
+        g_app.update_busy = 1;
+        show_toast(lp->upd_busy);
+        HANDLE th = CreateThread(NULL, 0, apply_update_thread, (LPVOID)g_app.hwnd, 0, NULL);
+        if (th) CloseHandle(th);
+        else g_app.update_busy = 0;
     } else if (id >= ACT_RECENT_BASE && id < ACT_RECENT_BASE + 8) {
         int idx = (int)(id - ACT_RECENT_BASE);
         if (idx < g_app.recent_count) open_remote_target(g_app.recents[idx].code);
@@ -1619,6 +1819,21 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app.wan_ready = 1;
             start_host_process();
             InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case WM_UPD_READY:
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case WM_UPD_DONE:
+            g_app.update_busy = 0;
+            if (wp == 1) {
+                DestroyWindow(hwnd);
+            } else {
+                char rel_url[160];
+                snprintf(rel_url, sizeof(rel_url), "https://github.com/%s/releases/tag/%s", BD_REPO_SLUG, g_app.update_tag);
+                show_toast(L()->t_upd_fail);
+                ShellExecuteA(NULL, "open", rel_url, NULL, NULL, SW_SHOWNORMAL);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, ID_TIMER_POLL);
@@ -1713,8 +1928,11 @@ int32_t bd_gui_run(int32_t auto_wan) {
     UpdateWindow(g_app.hwnd);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 
+    cleanup_old_exe();
     start_host_process();
     start_internet_default();
+    HANDLE uth = CreateThread(NULL, 0, check_update_thread, (LPVOID)g_app.hwnd, 0, NULL);
+    if (uth) CloseHandle(uth);
     SetTimer(g_app.hwnd, ID_TIMER_POLL, 60, NULL);
 
     MSG m;
