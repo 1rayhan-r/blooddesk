@@ -219,6 +219,14 @@ public final class BdkSelfTest {
             boolean ok = gotFirst.await(10, TimeUnit.SECONDS);
             Thread.sleep(900);
             boolean e2eeOn = live.isE2eeActive();
+            String httpTok = live.getHttpToken();
+            assertTrue(httpTok != null && httpTok.length() >= 16, "live BloodHTTP token received");
+            byte[] upPayload = new byte[262144];
+            for (int i = 0; i < upPayload.length; i++) upPayload[i] = (byte) ((i * 31 + 7) & 0xFF);
+            BdkClient.UploadResult upRes = live.uploadFileHttp(
+                    new ByteArrayInputStream(upPayload), "selftest_mobile_upload.bin", upPayload.length);
+            assertTrue(upRes.bytes == upPayload.length, "BloodHTTP upload byte count == 262144");
+            System.out.println("PASS: Live BloodHTTP upload verified (" + (upRes.bytes / 1024) + " KB in " + upRes.elapsedMs + " ms)");
             live.sendKeyEvent(0x57, true);
             live.sendKeyEvent(0x57, false);
             live.disconnect();

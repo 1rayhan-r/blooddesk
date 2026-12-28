@@ -71,6 +71,13 @@ public final class I18n {
         add("Tasks", "Tareas", "Tasks", "Tâches", "Tasks", "Tarefas", "Attività", "タスク", "任务管理器");
         add("Send clip", "Enviar txt", "Send clip", "Envoyer", "Senden", "Enviar txt", "Invia txt", "送信", "发送剪贴板");
         add("Pull clip", "Traer txt", "Pull clip", "Recevoir", "Holen", "Trazer txt", "Prendi txt", "取得", "获取剪贴板");
+        add("Send file", "Enviar archivo", "Send file", "Envoyer fichier", "Datei senden", "Enviar arquivo", "Invia file", "ファイル送信", "发送文件");
+        add("Photo · File", "Foto · Archivo", "Photo · File", "Photo · Fichier", "Foto · Datei", "Foto · Arquivo", "Foto · File", "写真・ファイル", "照片 · 文件");
+        add("File · Audio", "Archivo · Audio", "File · Audio", "Fichier · Audio", "Datei · Audio", "Arquivo · Áudio", "File · Audio", "ファイル・音声", "文件 · 音频");
+        add("Sending ", "Enviando ", "Sending ", "Envoi de ", "Sende ", "Enviando ", "Invio ", "送信中: ", "正在发送 ");
+        add("Sent to PC: ", "Enviado al PC: ", "Sent to PC: ", "Envoyé au PC : ", "An PC gesendet: ", "Enviado ao PC: ", "Inviato al PC: ", "PCへ送信完了: ", "已发送到电脑: ");
+        add("Upload failed: ", "Error al enviar: ", "Upload failed: ", "Échec envoi : ", "Upload fehlgeschlagen: ", "Falha ao enviar: ", "Errore invio: ", "送信失敗: ", "上传失败: ");
+        add("No active connection for upload.", "Sin conexión activa para enviar.", "No active connection for upload.", "Aucune connexion active.", "Keine aktive Verbindung.", "Sem conexão ativa.", "Nessuna connessione attiva.", "接続されていません。", "未连接到电脑。");
         add("Lock zoom", "Bloq. zoom", "Lock zoom", "Verr. zoom", "Zoom sperr.", "Trav. zoom", "Blocca zoom", "ズーム固定", "锁定缩放");
         add("Show FPS", "Ver FPS", "Show FPS", "Aff. FPS", "FPS zeigen", "Ver FPS", "Mostra FPS", "FPS表示", "显示帧率");
         add("View only", "Solo ver", "View only", "Voir seul", "Nur sehen", "Só ver", "Solo vista", "閲覧のみ", "仅查看");

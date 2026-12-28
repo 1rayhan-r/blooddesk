@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -24,6 +25,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -51,7 +53,9 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
+import java.io.InputStream;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * BloodDesk v1.0.0 — 120 FPS Hardware H.264 Zero-Copy Mobile Remote Client (~165 KB, 0 dependencies):
@@ -83,6 +87,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     private static final int REQ_QR_SCAN = 1001;
     private static final int REQ_CAM_PERM = 1002;
+    private static final int REQ_FILE_PICK = 1003;
     private static final int MAX_RECONNECT = 4;
 
     private static final int VK_CTRL = 0x11;
@@ -916,7 +921,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             new RadialMenuView.Slice("RCLICK", I18n.t("Clic Dcho", "Right Click"), I18n.t("Menú PC", "PC Menu"), false, false),
             new RadialMenuView.Slice("SUB_VIEW", I18n.t("Vista", "View"), qualityShortLabel(), false, false),
             new RadialMenuView.Slice("GAME", I18n.t("Juego", "Game"), prefs.gamePadEnabled ? "ON" : "WASD", prefs.gamePadEnabled, false),
-            new RadialMenuView.Slice("SUB_MORE", I18n.t("Más", "More"), I18n.t("Audio · Salir", "Audio · Exit"), false, false)
+            new RadialMenuView.Slice("SUB_MORE", I18n.t("Más", "More"), I18n.t("Archivo · Audio", "File · Audio"), false, false)
         };
         radialMenu.open("BloodDesk", items, false, "");
     }
@@ -957,11 +962,11 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                 : I18n.t("Bloq. zoom", "Lock zoom");
         String monId = remoteMonitorCount > 1 ? "NEXT_MON" : "LOCK_ZOOM";
         RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
+            new RadialMenuView.Slice("SEND_FILE", I18n.t("Enviar archivo", "Send file"), I18n.t("Foto · Archivo", "Photo · File"), false, false),
             new RadialMenuView.Slice("TOGGLE_AUDIO", I18n.t("Audio", "Audio"), audioEnabled ? "ON" : "OFF", audioEnabled, false),
             new RadialMenuView.Slice(monId, monLbl, remoteMonitorCount > 1 ? I18n.t("Siguiente", "Next") : (prefs.lockCanvas ? "ON" : "OFF"), remoteMonitorCount > 1 || prefs.lockCanvas, false),
             new RadialMenuView.Slice("CLIP_SEND", I18n.t("Enviar txt", "Send clip"), I18n.t("Móvil → PC", "Phone → PC"), false, false),
             new RadialMenuView.Slice("CLIP_PULL", I18n.t("Traer txt", "Pull clip"), I18n.t("PC → Móvil", "PC → Phone"), false, false),
-            new RadialMenuView.Slice("TOGGLE_FPS", I18n.t("Ver FPS", "Show FPS"), prefs.showTelemetry ? "ON" : "OFF", prefs.showTelemetry, false),
             new RadialMenuView.Slice("DISCONNECT", I18n.t("Salir", "Exit"), I18n.t("Desconectar", "Disconnect"), false, true)
         };
         radialMenu.open(I18n.t("Más", "More"), items, true, "BloodDesk");
@@ -1019,6 +1024,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             announce(audioEnabled ? "Audio ON" : "Audio OFF");
         } else if ("NEXT_MON".equals(id)) {
             client.switchMonitor(255);
+        } else if ("SEND_FILE".equals(id)) {
+            launchFileUploadPicker();
         } else if ("CLIP_SEND".equals(id)) {
             pushClipboardToPc();
         } else if ("CLIP_PULL".equals(id)) {
@@ -1610,7 +1617,66 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         if (requestCode == REQ_QR_SCAN && resultCode == RESULT_OK && data != null) {
             String contents = data.getStringExtra("SCAN_RESULT");
             if (contents != null) connectWithCodeOrUri(contents);
+        } else if (requestCode == REQ_FILE_PICK && resultCode == RESULT_OK && data != null) {
+            Uri uri = data.getData();
+            if (uri != null) uploadSelectedUriToPc(uri);
         }
+    }
+
+    private void launchFileUploadPicker() {
+        if (client == null || !client.isConnected() || client.getHttpToken().isEmpty()) {
+            announce(I18n.t("Sin conexión activa para enviar.", "No active connection for upload."));
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQ_FILE_PICK);
+        } catch (Exception e) {
+            announce(I18n.t("Error al enviar: ", "Upload failed: ") + e.getMessage());
+        }
+    }
+
+    private void uploadSelectedUriToPc(final Uri uri) {
+        final BdkClient activeClient = this.client;
+        if (activeClient == null || !activeClient.isConnected()) {
+            announce(I18n.t("Sin conexión activa para enviar.", "No active connection for upload."));
+            return;
+        }
+        String name = "file.bin";
+        long size = -1L;
+        try (Cursor cur = getContentResolver().query(uri,
+                new String[] { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE }, null, null, null)) {
+            if (cur != null && cur.moveToFirst()) {
+                int ni = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                int si = cur.getColumnIndex(OpenableColumns.SIZE);
+                if (ni >= 0 && !cur.isNull(ni)) name = cur.getString(ni);
+                if (si >= 0 && !cur.isNull(si)) size = cur.getLong(si);
+            }
+        } catch (Exception ignored) {}
+        final String finalName = name;
+        final long finalSize = size;
+        announce(I18n.t("Enviando ", "Sending ") + finalName + "...");
+
+        Thread t = new Thread(() -> {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new java.io.IOException("Cannot open file");
+                BdkClient.UploadResult res = activeClient.uploadFileHttp(in, finalName, finalSize);
+                double mb = res.bytes / (1024.0 * 1024.0);
+                double sec = Math.max(0.001, res.elapsedMs / 1000.0);
+                double mbps = mb / sec;
+                String sizeLbl = mb >= 1.0
+                        ? String.format(Locale.US, "%.1f MB · %.1f MB/s", mb, mbps)
+                        : String.format(Locale.US, "%d KB · %d ms", Math.max(1L, res.bytes / 1024L), res.elapsedMs);
+                runOnUiThread(() -> announce(I18n.t("Enviado al PC: ", "Sent to PC: ") + finalName + " (" + sizeLbl + ")"));
+            } catch (Exception e) {
+                final String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                runOnUiThread(() -> announce(I18n.t("Error al enviar: ", "Upload failed: ") + msg));
+            }
+        }, "blooddesk-upload");
+        t.setDaemon(true);
+        t.start();
     }
 
     private boolean tryPastePairingCode() {

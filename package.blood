@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "3.1.6"
+    version: "3.2.0"
     entry: "blooddesk.main"
     src: "src"
     test_deps: [
@@ -28,6 +28,7 @@ Package {
             "bd_h264_capture_and_encode",
             "bd_h264_close",
             "bd_gui_run",
+            "bd_viewer_run",
             "bd_win_load_identity",
             "bd_win_save_identity",
             "bd_win_load_password_hash",
@@ -57,12 +58,12 @@ Package {
             "bd_send_sas",
         ]
         windows: Link {
-            c_sources: ["native/platform_win32.c", "native/bd_jpeg.c", "native/h264_win32.c", "native/audio_win32.c", "native/gui_win32.c"]
+            c_sources: ["native/platform_win32.c", "native/bd_jpeg.c", "native/h264_win32.c", "native/audio_win32.c", "native/gui_win32.c", "native/viewer_win32.c"]
             c_flags: ["-std=c11", "-O3", "-Wall", "-Wextra"]
-            libs: ["user32", "gdi32", "d3d11", "dxgi", "winmm", "dxguid", "mfplat", "mfuuid", "ole32", "oleaut32", "strmiids", "dwmapi", "shell32", "ws2_32", "advapi32", "bcrypt", "wtsapi32"]
+            libs: ["user32", "gdi32", "d3d11", "dxgi", "winmm", "dxguid", "mfplat", "mfuuid", "ole32", "oleaut32", "strmiids", "dwmapi", "shell32", "ws2_32", "advapi32", "bcrypt", "wtsapi32", "winhttp"]
         }
         linux: Link {
-            c_sources: ["native/platform_posix.c", "native/gui_linux.c", "native/bd_jpeg.c"]
+            c_sources: ["native/platform_posix.c", "native/gui_linux.c", "native/viewer_linux.c", "native/bd_jpeg.c"]
             c_flags: ["-std=c11", "-O3", "-Wall", "-Wextra"]
             libs: ["dl", "m", "pthread"]
         }

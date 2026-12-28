@@ -1,14 +1,19 @@
 package com.blooddesk.app;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -129,8 +134,21 @@ public final class BdkClient {
     private int txMaskPos = 4096;
     private byte[] txWsBuf = new byte[2048];
 
+    public static final class UploadResult {
+        public final long bytes;
+        public final long elapsedMs;
+        public UploadResult(long bytes, long elapsedMs) {
+            this.bytes = bytes;
+            this.elapsedMs = elapsedMs;
+        }
+    }
+
     private volatile boolean running;
     private volatile boolean userDisconnected;
+    private volatile String connHost = "";
+    private volatile int connPort = 21118;
+    private volatile boolean connTls = false;
+    private volatile String httpToken = "";
     private Socket socket;
     private volatile OutputStream out;
     private Thread rxThread;
@@ -202,6 +220,100 @@ public final class BdkClient {
         return e2eeSession != null;
     }
 
+    public String getHttpToken() {
+        return httpToken;
+    }
+
+    public String getConnHost() {
+        return connHost;
+    }
+
+    public int getConnPort() {
+        return connPort;
+    }
+
+    public boolean isConnTls() {
+        return connTls;
+    }
+
+    /**
+     * Streams a file or photo directly to the PC's BloodHTTP endpoint (`POST /api/upload`),
+     * using fixed-length 256 KB chunked streaming (zero OOM on multi-GB files, works over LAN http:// and 4G https://).
+     */
+    public UploadResult uploadFileHttp(InputStream src, String filename, long contentLength) throws IOException {
+        String host = connHost;
+        int port = connPort;
+        boolean tls = connTls;
+        String tok = httpToken;
+        if (host == null || host.isEmpty() || tok == null || tok.isEmpty()) {
+            throw new IOException("No active BloodHTTP session token");
+        }
+        String cleanName = (filename == null || filename.trim().isEmpty()) ? "upload.bin" : filename.trim();
+        cleanName = cleanName.replace('/', '_').replace('\\', '_');
+        String encName = URLEncoder.encode(cleanName, "UTF-8").replace("+", "%20");
+        String encTok = URLEncoder.encode(tok, "UTF-8");
+        String hostPort = ((tls && port == 443) || (!tls && port == 80)) ? host : (host + ":" + port);
+        String urlStr = (tls ? "https://" : "http://") + hostPort + "/api/upload?name=" + encName + "&token=" + encTok;
+
+        byte[] bufferedFallback = null;
+        long totalLen = contentLength;
+        if (totalLen <= 0L) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
+            byte[] tmp = new byte[65536];
+            long cap = 64L * 1024L * 1024L;
+            int r;
+            while ((r = src.read(tmp)) != -1) {
+                if (baos.size() + r > cap) throw new IOException("Unknown-length file exceeds 64 MiB buffer");
+                baos.write(tmp, 0, r);
+            }
+            bufferedFallback = baos.toByteArray();
+            totalLen = bufferedFallback.length;
+        }
+        if (totalLen <= 0L) throw new IOException("Empty file");
+
+        long t0 = System.nanoTime();
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        try {
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(45000);
+            conn.setRequestProperty("Content-Type", "application/octet-stream");
+            conn.setRequestProperty("Connection", "close");
+            conn.setFixedLengthStreamingMode(totalLen);
+
+            long sent = 0L;
+            try (OutputStream os = conn.getOutputStream()) {
+                if (bufferedFallback != null) {
+                    os.write(bufferedFallback);
+                    sent = bufferedFallback.length;
+                } else {
+                    byte[] buf = new byte[262144];
+                    int r;
+                    while (sent < totalLen && (r = src.read(buf, 0, (int) Math.min(buf.length, totalLen - sent))) != -1) {
+                        os.write(buf, 0, r);
+                        sent += r;
+                    }
+                }
+                os.flush();
+            }
+
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                throw new IOException("HTTP " + code);
+            }
+            // Drain short JSON response cleanly
+            try (InputStream resp = conn.getInputStream()) {
+                byte[] drain = new byte[256];
+                while (resp.read(drain) != -1) { /* drain */ }
+            } catch (IOException ignored) {}
+            long ms = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
+            return new UploadResult(sent, ms);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     public void submitPin(final String pin) {
         if (lastChallengeNonce == null || lastHostX25519Pk == null) return;
         try {
@@ -245,6 +357,7 @@ public final class BdkClient {
     private void closeTransport() {
         running = false;
         udpActive = false;
+        httpToken = "";
         e2eeSession = null;
         pendingE2eePin = null;
         pendingE2eePass = null;
@@ -422,6 +535,10 @@ public final class BdkClient {
 
     private void runLoop(String host, int port, String pin, boolean tls) {
         String reason = "Disconnected";
+        connHost = host;
+        connPort = port;
+        connTls = tls;
+        httpToken = "";
         try {
             Socket raw = new Socket();
             raw.setTcpNoDelay(true);
@@ -562,6 +679,9 @@ public final class BdkClient {
                             : "";
                     submitPin(pin);
                 } else if (kind == KIND_AUTH_OK) {
+                    if (plen > 0) {
+                        httpToken = new String(data, 16, plen, StandardCharsets.UTF_8).trim();
+                    }
                     if ((flags & 1) == 0) {
                         if (listener != null) listener.onAuthOk();
                         lastPing = System.nanoTime();

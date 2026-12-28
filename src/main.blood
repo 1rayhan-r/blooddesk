@@ -86,6 +86,17 @@ priv fn run_cli() needs {
     } else if cmd == "ui" {
         let rc = blooddesk.platform.DeskPlatform.gui_run(true)
         if rc < 0 { print_usage()? }
+    } else if cmd == "view" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: blooddesk view <code|url|host:port> [--pin 482917]")
+            return
+        }
+        let target = args[1]
+        let pin = parse_str_flag(args, "--pin", "")
+        let rc = blooddesk.platform.DeskPlatform.viewer_run(target, pin)
+        if rc != 0 {
+            std.sys.Stdio.eprintln("[blooddesk] Native viewer exited with code $rc")
+        }
     } else if cmd == "bench" {
         blooddesk.bench.run_all()?
     } else if cmd == "info" {
@@ -291,11 +302,11 @@ priv fn run_status_cli(as_json: bool) needs {
         }
     }
     if as_json {
-        let j = "{\"version\":\"3.1.6\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
+        let j = "{\"version\":\"3.2.0\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(j).view_of())?
     } else {
         let out = """
-BloodDesk v3.1.6 Status
+BloodDesk v3.2.0 Status
   Device ID      : $id_str
   LAN Address    : http://$lan_ip:21118
   Tailscale IP   : ${if ts_ip.is_empty() { "(none)" } else { ts_ip }}
@@ -391,7 +402,7 @@ priv fn print_info() needs {
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v3.1.6 (written in Blood · BloodRTC H.265/HDR10 + TWCC + FlexFEC-03 · BloodHTTP)
+BloodDesk v3.2.0 (written in Blood · BloodRTC H.265/HDR10 + TWCC + FlexFEC-03 · BloodHTTP)
   Device ID      : $id_str (persistent Ed25519 identity)
   Ed25519 PubKey : $pk_hex
   Unattended Auth: $has_pass
@@ -404,11 +415,14 @@ BloodDesk v3.1.6 (written in Blood · BloodRTC H.265/HDR10 + TWCC + FlexFEC-03 �
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v3.1.6 — 120 FPS WebRTC (H.265/HDR10 + TWCC + 2D FlexFEC-03) remote desktop in Blood
+BloodDesk v3.2.0 — 120 FPS WebRTC (H.265/HDR10 + TWCC + 2D FlexFEC-03) remote desktop in Blood
 
 USAGE:
   blooddesk [ui]
       Launch the native Desktop GUI (Windows Win32 & Linux X11/XWayland darkroom UI, live QR, 8 languages).
+
+  blooddesk view <code|url|host:port> [--pin 482917]
+      Open the native GPU viewer (Windows D3D11 + Media Foundation / Linux X11 + low-delay H.264, global Alt+Tab/Win, F11 fullscreen).
 
   blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--hdr] [--public https://tunnel]
       Start the live desktop host + embedded zero-install browser viewer + BloodHTTP + LAN/Tailscale/WAN QR.

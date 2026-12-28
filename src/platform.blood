@@ -71,6 +71,7 @@ extern service NativeHost {
     ) -> i32 = "bd_h264_capture_and_encode"
     fn h264_close() = "bd_h264_close"
     fn gui_run(auto_wan: i32) -> i32 = "bd_gui_run"
+    fn viewer_run(@ptr target: [u8], target_len: u64, @ptr pin: [u8], pin_len: u64) -> i32 = "bd_viewer_run"
     fn load_identity(@ptr mut out_seed: [u8], cap: u64) -> i32 = "bd_win_load_identity"
     fn save_identity(@ptr seed: [u8], len: u64) -> i32 = "bd_win_save_identity"
     fn load_password_hash(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_win_load_password_hash"
@@ -154,6 +155,7 @@ pub service DeskPlatform {
     ) -> (i32, u8)
     fn h264_close()
     fn gui_run(auto_wan: bool) -> i32
+    fn viewer_run(target: str, pin: str) -> i32
     fn load_identity() -> Option<[u8; 32]>
     fn save_identity(seed: [u8; 32]) -> bool
     fn load_password_hash() -> str
@@ -346,6 +348,12 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn gui_run(auto_wan: bool) -> i32 {
         NativeHost.gui_run(if auto_wan { 1 } else { 0 })
+    }
+
+    fn viewer_run(target: str, pin: str) -> i32 {
+        let tb = std.bytes.of_str(target)
+        let pb = std.bytes.of_str(pin)
+        NativeHost.viewer_run(tb.view_of(), tb.len(), pb.view_of(), pb.len())
     }
 
     fn load_identity() -> Option<[u8; 32]> {

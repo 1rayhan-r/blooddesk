@@ -1,0 +1,2344 @@
+// BloodDesk Native Windows GPU Viewer — Zero-browser PC-to-PC remote client (<5 ms decode+present).
+// Built on pure C11 + WinHTTP WebSocket (ws:// LAN & TLS 1.3 wss:// 4G) + BDU1 UDP Cauchy RS-FEC
+// + X25519/HKDF-SHA256/CNG AES-256-GCM E2EE v2 + Media Foundation Low-Latency H.264 Decoder
+// + Direct3D 11 Flip-Model VideoProcessor GPU NV12->BGRA presentation + WH_KEYBOARD_LL global shortcuts.
+
+#if defined(_WIN32)
+#define _CRT_SECURE_NO_WARNINGS
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <windowsx.h>
+#include <winhttp.h>
+#include <bcrypt.h>
+#include <dwmapi.h>
+#include <mmsystem.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <strmif.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <codecapi.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
+#endif
+
+// Explicit GUIDs so MinGW & MSVC link cleanly without extra headers
+static const GUID BD_CLSID_MSH264_DEC = {
+    0x62ce7e72, 0x4c71, 0x4d20, {0xb1, 0x5d, 0x45, 0x28, 0x31, 0xa8, 0x7d, 0x9d}
+};
+static const GUID BD_IID_ID3D11VideoDevice = {
+    0x10ec4d5b, 0x975a, 0x4689, {0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33}
+};
+static const GUID BD_IID_ID3D11VideoContext = {
+    0x61f21c45, 0x3c0e, 0x4a74, {0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4}
+};
+static const GUID BD_IID_IMFDXGIBuffer = {
+    0xe7174cfa, 0x1c9e, 0x48b1, {0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58}
+};
+static const GUID BD_IID_ID3D10Multithread = {
+    0x9b7e4e00, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}
+};
+static const GUID BD_IID_ICodecAPI = {
+    0x901db4c7, 0x31ce, 0x41a2, {0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda}
+};
+static const GUID BD_CODECAPI_AVLowLatencyMode = {
+    0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}
+};
+static const GUID BD_MF_LOW_LATENCY = {
+    0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}
+};
+static const GUID BD_MFSampleExtension_CleanPoint = {
+    0x9cdf01d8, 0xa0f0, 0x43ba, {0xb0, 0x77, 0xea, 0xa0, 0x6c, 0xbd, 0x72, 0x8a}
+};
+
+// BDK1 packet kinds (matches src/proto.blood)
+enum {
+    BD_KIND_AUTH_CHALLENGE = 3,
+    BD_KIND_AUTH_PROOF     = 4,
+    BD_KIND_AUTH_OK        = 5,
+    BD_KIND_AUTH_REJECT    = 6,
+    BD_KIND_KEYFRAME       = 10,
+    BD_KIND_TILE_DELTA     = 11,
+    BD_KIND_JPEG_FRAME     = 12,
+    BD_KIND_FRAME_ACK      = 13,
+    BD_KIND_H264_FRAME     = 14,
+    BD_KIND_ENCRYPTED      = 15,
+    BD_KIND_MONITOR_INFO   = 16,
+    BD_KIND_UDP_INFO       = 18,
+    BD_KIND_MOUSE_MOVE     = 20,
+    BD_KIND_MOUSE_BUTTON   = 21,
+    BD_KIND_MOUSE_WHEEL    = 22,
+    BD_KIND_KEY_EVENT      = 23,
+    BD_KIND_CLIPBOARD      = 24,
+    BD_KIND_SET_QUALITY    = 26,
+    BD_KIND_SWITCH_MONITOR = 27,
+    BD_KIND_KEY_REQ        = 29,
+    BD_KIND_PING           = 40,
+    BD_KIND_PONG           = 41
+};
+
+#define WM_BD_HUD_UPDATE  (WM_USER + 40)
+#define WM_BD_STATUS      (WM_USER + 41)
+#define WM_BD_QUIT        (WM_USER + 42)
+#define ID_TIMER_VIEW     4101
+
+static inline uint16_t rd_u16le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static inline uint32_t rd_u32le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline void wr_u16le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+static inline void wr_u32le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static inline void wr_u64le(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+}
+
+static uint64_t qpc_now_us(void) {
+    static LARGE_INTEGER freq = {0};
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (uint64_t)((now.QuadPart * 1000000LL) / (freq.QuadPart ? freq.QuadPart : 1LL));
+}
+
+// ============================================================================
+// 1. PURE C11 CRYPTO: SHA-256, HMAC-SHA256, HKDF-SHA256, RFC 7748 X25519, CNG AES-256-GCM
+// ============================================================================
+
+static const uint32_t SHA_K[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+
+static inline uint32_t rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void bd_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+    uint32_t h[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    uint64_t bitlen = (uint64_t)len * 8u;
+    size_t total = ((len + 9u + 63u) / 64u) * 64u;
+    uint8_t stack_buf[512];
+    uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : (uint8_t *)malloc(total);
+    if (!buf) { memset(out, 0, 32); return; }
+    if (len > 0) memcpy(buf, data, len);
+    buf[len] = 0x80u;
+    memset(buf + len + 1, 0, total - len - 1);
+    for (int i = 0; i < 8; i++) buf[total - 1 - i] = (uint8_t)(bitlen >> (i * 8));
+
+    for (size_t off = 0; off < total; off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *p = buf + off + i * 4;
+            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+            uint32_t s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], k=h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = k + S1 + ch + SHA_K[i] + w[i];
+            uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            k = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=k;
+    }
+    if (buf != stack_buf) free(buf);
+    for (int i = 0; i < 8; i++) {
+        out[i*4+0] = (uint8_t)(h[i] >> 24); out[i*4+1] = (uint8_t)(h[i] >> 16);
+        out[i*4+2] = (uint8_t)(h[i] >> 8);  out[i*4+3] = (uint8_t)(h[i]);
+    }
+}
+
+static void bd_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32]) {
+    uint8_t k0[64];
+    memset(k0, 0, 64);
+    if (klen > 64) bd_sha256(key, klen, k0);
+    else if (klen > 0) memcpy(k0, key, klen);
+
+    uint8_t *inbuf = (uint8_t *)malloc(64 + mlen);
+    if (!inbuf) { memset(out, 0, 32); return; }
+    for (int i = 0; i < 64; i++) inbuf[i] = k0[i] ^ 0x36u;
+    if (mlen > 0) memcpy(inbuf + 64, msg, mlen);
+    uint8_t inner[32];
+    bd_sha256(inbuf, 64 + mlen, inner);
+    free(inbuf);
+
+    uint8_t outbuf[96];
+    for (int i = 0; i < 64; i++) outbuf[i] = k0[i] ^ 0x5cu;
+    memcpy(outbuf + 64, inner, 32);
+    bd_sha256(outbuf, 96, out);
+}
+
+static void bd_hkdf_expand32(const uint8_t prk[32], const char *info, uint8_t out[32]) {
+    size_t ilen = strlen(info);
+    uint8_t buf[96];
+    if (ilen > 90) ilen = 90;
+    memcpy(buf, info, ilen);
+    buf[ilen] = 1u;
+    bd_hmac_sha256(prk, 32, buf, ilen + 1, out);
+}
+
+// Constant-time RFC 7748 X25519 (TweetNaCl 16-limb GF(2^255-19) field arithmetic)
+typedef int64_t fe25519[16];
+
+static void fe_car(fe25519 o) {
+    for (int i = 0; i < 16; i++) {
+        o[i] += (1LL << 16);
+        int64_t c = o[i] >> 16;
+        o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
+        o[i] -= c << 16;
+    }
+}
+static void fe_sel(fe25519 p, fe25519 q, int b) {
+    int64_t c = ~(b - 1);
+    for (int i = 0; i < 16; i++) {
+        int64_t t = c & (p[i] ^ q[i]);
+        p[i] ^= t; q[i] ^= t;
+    }
+}
+static void fe_unpack(fe25519 o, const uint8_t n[32]) {
+    for (int i = 0; i < 16; i++) o[i] = (int64_t)n[2*i] + ((int64_t)n[2*i+1] << 8);
+    o[15] &= 0x7fff;
+}
+static void fe_pack(uint8_t o[32], const fe25519 n) {
+    fe25519 m, t;
+    for (int i = 0; i < 16; i++) t[i] = n[i];
+    fe_car(t); fe_car(t); fe_car(t);
+    for (int j = 0; j < 2; j++) {
+        m[0] = t[0] - 0xffed;
+        for (int i = 1; i < 15; i++) {
+            m[i] = t[i] - 0xffff - ((m[i-1] >> 16) & 1);
+            m[i-1] &= 0xffff;
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+        int b = (int)((m[15] >> 16) & 1);
+        m[14] &= 0xffff;
+        fe_sel(t, m, 1 - b);
+    }
+    for (int i = 0; i < 16; i++) {
+        o[2*i] = (uint8_t)(t[i] & 0xff);
+        o[2*i+1] = (uint8_t)(t[i] >> 8);
+    }
+}
+static void fe_add(fe25519 o, const fe25519 a, const fe25519 b) { for (int i=0;i<16;i++) o[i]=a[i]+b[i]; }
+static void fe_sub(fe25519 o, const fe25519 a, const fe25519 b) { for (int i=0;i<16;i++) o[i]=a[i]-b[i]; }
+static void fe_mul(fe25519 o, const fe25519 a, const fe25519 b) {
+    int64_t t[31] = {0};
+    for (int i = 0; i < 16; i++)
+        for (int j = 0; j < 16; j++) t[i+j] += a[i] * b[j];
+    for (int i = 0; i < 15; i++) t[i] += 38 * t[i+16];
+    for (int i = 0; i < 16; i++) o[i] = t[i];
+    fe_car(o); fe_car(o);
+}
+static void fe_sq(fe25519 o, const fe25519 a) { fe_mul(o, a, a); }
+static void fe_inv(fe25519 o, const fe25519 i) {
+    fe25519 c;
+    for (int a = 0; a < 16; a++) c[a] = i[a];
+    for (int a = 253; a >= 0; a--) {
+        fe_sq(c, c);
+        if (a != 2 && a != 4) fe_mul(c, c, i);
+    }
+    for (int a = 0; a < 16; a++) o[a] = c[a];
+}
+
+static void bd_x25519(uint8_t q[32], const uint8_t n[32], const uint8_t p[32]) {
+    uint8_t z[32];
+    memcpy(z, n, 32);
+    z[0] &= 248u; z[31] = (z[31] & 127u) | 64u;
+    fe25519 x, a = {1}, b = {0}, c = {0}, d = {1}, e, f;
+    static const fe25519 C121665 = {0xdb41, 1, 0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+    fe_unpack(x, p);
+    for (int i = 0; i < 16; i++) b[i] = x[i];
+    for (int i = 254; i >= 0; i--) {
+        int r = (z[i >> 3] >> (i & 7)) & 1;
+        fe_sel(a, b, r); fe_sel(c, d, r);
+        fe_add(e, a, c); fe_sub(a, a, c);
+        fe_add(c, b, d); fe_sub(b, b, d);
+        fe_sq(d, e); fe_sq(f, a);
+        fe_mul(a, c, a); fe_mul(c, b, e);
+        fe_add(e, a, c); fe_sub(a, a, c);
+        fe_sq(b, a); fe_sub(c, d, f);
+        fe_mul(a, c, C121665); fe_add(a, a, d);
+        fe_mul(c, c, a); fe_mul(a, d, f);
+        fe_mul(d, b, x); fe_sq(b, e);
+        fe_sel(a, b, r); fe_sel(c, d, r);
+    }
+    fe_inv(c, c);
+    fe_mul(a, a, c);
+    fe_pack(q, a);
+}
+
+static void bd_x25519_pub(uint8_t pk[32], const uint8_t sk[32]) {
+    uint8_t base[32] = {9};
+    bd_x25519(pk, sk, base);
+}
+
+// Hardware AES-NI AES-256-GCM via Windows CNG (bcrypt.lib) with 64-bit sliding anti-replay window
+typedef struct {
+    BCRYPT_ALG_HANDLE hAlg;
+    BCRYPT_KEY_HANDLE hTx;
+    BCRYPT_KEY_HANDLE hRx;
+    uint64_t tx_seq;
+    uint64_t rx_max_seq;
+    uint64_t rx_bitmap;
+    int active;
+} AesGcmCtx;
+
+static void gcm_close(AesGcmCtx *ctx) {
+    if (ctx->hTx) { BCryptDestroyKey(ctx->hTx); ctx->hTx = NULL; }
+    if (ctx->hRx) { BCryptDestroyKey(ctx->hRx); ctx->hRx = NULL; }
+    if (ctx->hAlg) { BCryptCloseAlgorithmProvider(ctx->hAlg, 0); ctx->hAlg = NULL; }
+    ctx->active = 0;
+}
+
+static int gcm_init(AesGcmCtx *ctx, const uint8_t c2h[32], const uint8_t h2c[32]) {
+    memset(ctx, 0, sizeof(*ctx));
+    if (BCryptOpenAlgorithmProvider(&ctx->hAlg, BCRYPT_AES_ALGORITHM, NULL, 0) != 0) return -1;
+    if (BCryptSetProperty(ctx->hAlg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_GCM,
+            (ULONG)sizeof(BCRYPT_CHAIN_MODE_GCM), 0) != 0) { gcm_close(ctx); return -2; }
+    if (BCryptGenerateSymmetricKey(ctx->hAlg, &ctx->hTx, NULL, 0, (PUCHAR)c2h, 32, 0) != 0) { gcm_close(ctx); return -3; }
+    if (BCryptGenerateSymmetricKey(ctx->hAlg, &ctx->hRx, NULL, 0, (PUCHAR)h2c, 32, 0) != 0) { gcm_close(ctx); return -4; }
+    ctx->tx_seq = 1;
+    ctx->rx_max_seq = 0;
+    ctx->rx_bitmap = 0;
+    ctx->active = 1;
+    return 0;
+}
+
+static int gcm_seal(AesGcmCtx *ctx, const uint8_t *pt, size_t pt_len, uint8_t *out, uint64_t *seq_out) {
+    if (!ctx->active) return -1;
+    uint64_t sq = ctx->tx_seq++;
+    uint8_t nonce[12] = {'B','D','2', 2}; // client->host dir = 2
+    wr_u64le(nonce + 4, sq);
+    static const uint8_t aad[4] = {'B','D','K','2'};
+    uint8_t tag[16] = {0};
+
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = nonce; info.cbNonce = 12;
+    info.pbAuthData = (PUCHAR)aad; info.cbAuthData = 4;
+    info.pbTag = tag; info.cbTag = 16;
+
+    ULONG out_len = 0;
+    NTSTATUS st = BCryptEncrypt(ctx->hTx, (PUCHAR)pt, (ULONG)pt_len, &info, NULL, 0, out, (ULONG)pt_len, &out_len, 0);
+    if (st != 0) return -2;
+    memcpy(out + out_len, tag, 16);
+    if (seq_out) *seq_out = sq;
+    return (int)(out_len + 16);
+}
+
+static int gcm_open(AesGcmCtx *ctx, uint64_t sq, const uint8_t *ct, size_t ct_len, uint8_t *pt_out) {
+    if (!ctx->active || ct_len < 16 || sq == 0) return -1;
+    // 64-bit sliding anti-replay check (supports out-of-order UDP delivery while blocking replays)
+    if (sq <= ctx->rx_max_seq) {
+        uint64_t diff = ctx->rx_max_seq - sq;
+        if (diff >= 64u || ((ctx->rx_bitmap >> diff) & 1ULL)) return -2;
+    }
+    uint8_t nonce[12] = {'B','D','2', 1}; // host->client dir = 1
+    wr_u64le(nonce + 4, sq);
+    static const uint8_t aad[4] = {'B','D','K','2'};
+    size_t body = ct_len - 16;
+    uint8_t tag[16];
+    memcpy(tag, ct + body, 16);
+
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = nonce; info.cbNonce = 12;
+    info.pbAuthData = (PUCHAR)aad; info.cbAuthData = 4;
+    info.pbTag = tag; info.cbTag = 16;
+
+    ULONG out_len = 0;
+    NTSTATUS st = BCryptDecrypt(ctx->hRx, (PUCHAR)ct, (ULONG)body, &info, NULL, 0, pt_out, (ULONG)body, &out_len, 0);
+    if (st != 0) return -3;
+
+    if (sq > ctx->rx_max_seq) {
+        uint64_t shift = sq - ctx->rx_max_seq;
+        ctx->rx_bitmap = (shift >= 64u) ? 1ULL : ((ctx->rx_bitmap << shift) | 1ULL);
+        ctx->rx_max_seq = sq;
+    } else {
+        ctx->rx_bitmap |= (1ULL << (ctx->rx_max_seq - sq));
+    }
+    return (int)out_len;
+}
+
+// ============================================================================
+// 2. CAUCHY GF(256) REED-SOLOMON FEC (64 KB LUT, 0 ms RTT recovery)
+// ============================================================================
+
+static uint8_t g_gf_exp[512];
+static uint8_t g_gf_log[256];
+static uint8_t g_gf_mul[65536];
+static int     g_gf_ready = 0;
+
+static void gf_init(void) {
+    if (g_gf_ready) return;
+    int x = 1;
+    for (int i = 0; i < 255; i++) {
+        g_gf_exp[i] = (uint8_t)x;
+        g_gf_exp[i + 255] = (uint8_t)x;
+        g_gf_log[x] = (uint8_t)i;
+        x <<= 1;
+        if (x & 0x100) x = (x ^ 0x11d) & 0xff;
+    }
+    g_gf_exp[510] = g_gf_exp[0];
+    g_gf_exp[511] = g_gf_exp[1];
+    memset(g_gf_mul, 0, sizeof(g_gf_mul));
+    for (int a = 1; a < 256; a++) {
+        int la = g_gf_log[a];
+        uint8_t *row = g_gf_mul + a * 256;
+        for (int b = 1; b < 256; b++) row[b] = g_gf_exp[la + g_gf_log[b]];
+    }
+    g_gf_ready = 1;
+}
+
+static inline uint8_t gf_inv(uint8_t a) { return a ? g_gf_exp[255 - g_gf_log[a]] : 0; }
+static inline uint8_t gf_mul(uint8_t a, uint8_t b) { return g_gf_mul[((int)a << 8) | b]; }
+
+static int rs_reconstruct(uint8_t *const *shards, int k, int m, int shard_len, int total_len, uint8_t *out) {
+    int total = k + m;
+    if (k <= 0 || k > 96 || m < 0 || m > 32 || shard_len <= 0) return -1;
+    int all_data = 1;
+    for (int i = 0; i < k; i++) if (!shards[i]) { all_data = 0; break; }
+    if (all_data) {
+        int pos = 0;
+        for (int i = 0; i < k && pos < total_len; i++) {
+            int cp = total_len - pos < shard_len ? total_len - pos : shard_len;
+            memcpy(out + pos, shards[i], (size_t)cp);
+            pos += cp;
+        }
+        return total_len;
+    }
+    int pick[96];
+    int np = 0;
+    for (int s = 0; s < total && np < k; s++) if (shards[s]) pick[np++] = s;
+    if (np < k) return -1;
+
+    uint8_t mat[96 * 96];
+    uint8_t inv[96 * 96];
+    memset(mat, 0, (size_t)(k * k));
+    memset(inv, 0, (size_t)(k * k));
+    for (int r = 0; r < k; r++) {
+        inv[r * k + r] = 1;
+        int sid = pick[r];
+        if (sid < k) mat[r * k + sid] = 1;
+        else {
+            int p = sid - k;
+            for (int c = 0; c < k; c++) mat[r * k + c] = gf_inv((uint8_t)((k + p) ^ c));
+        }
+    }
+    for (int col = 0; col < k; col++) {
+        int piv = col;
+        while (piv < k && mat[piv * k + col] == 0) piv++;
+        if (piv == k) return -1;
+        if (piv != col) {
+            for (int j = 0; j < k; j++) {
+                uint8_t t1 = mat[col * k + j]; mat[col * k + j] = mat[piv * k + j]; mat[piv * k + j] = t1;
+                uint8_t t2 = inv[col * k + j]; inv[col * k + j] = inv[piv * k + j]; inv[piv * k + j] = t2;
+            }
+        }
+        uint8_t sc = gf_inv(mat[col * k + col]);
+        if (sc != 1) {
+            for (int j = 0; j < k; j++) {
+                mat[col * k + j] = gf_mul(mat[col * k + j], sc);
+                inv[col * k + j] = gf_mul(inv[col * k + j], sc);
+            }
+        }
+        for (int r = 0; r < k; r++) {
+            if (r == col) continue;
+            uint8_t f = mat[r * k + col];
+            if (!f) continue;
+            for (int j = 0; j < k; j++) {
+                mat[r * k + j] ^= gf_mul(f, mat[col * k + j]);
+                inv[r * k + j] ^= gf_mul(f, inv[col * k + j]);
+            }
+        }
+    }
+    int pos = 0;
+    uint8_t tmp[1280];
+    for (int i = 0; i < k && pos < total_len; i++) {
+        int cp = total_len - pos < shard_len ? total_len - pos : shard_len;
+        if (shards[i]) {
+            memcpy(out + pos, shards[i], (size_t)cp);
+        } else {
+            memset(tmp, 0, (size_t)cp);
+            for (int r = 0; r < k; r++) {
+                uint8_t coeff = inv[i * k + r];
+                if (!coeff) continue;
+                const uint8_t *row = g_gf_mul + ((int)coeff << 8);
+                const uint8_t *src = shards[pick[r]];
+                for (int b = 0; b < cp; b++) tmp[b] ^= row[src[b]];
+            }
+            memcpy(out + pos, tmp, (size_t)cp);
+        }
+        pos += cp;
+    }
+    return total_len;
+}
+
+// ============================================================================
+// 3. TARGET PARSER (LAN 12-char, WAN W..., BDK@slug#pin, blooddesk://w/..., http(s)://)
+// ============================================================================
+
+typedef struct {
+    char host[192];
+    uint16_t port;
+    char pin[128];
+    int tls;
+} ParsedTarget;
+
+static int vw_b32_val(char c) {
+    if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+    if (c == 'O') return 0;
+    if (c == 'I' || c == 'L') return 1;
+    const char *a = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    const char *p = strchr(a, c);
+    return p ? (int)(p - a) : -1;
+}
+
+static int parse_viewer_target(const char *raw_target, const char *opt_pin, ParsedTarget *out) {
+    memset(out, 0, sizeof(*out));
+    out->port = 21118;
+    if (opt_pin && opt_pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", opt_pin);
+    if (!raw_target || !raw_target[0]) return -1;
+
+    char s[320];
+    snprintf(s, sizeof(s), "%s", raw_target);
+    char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    size_t len = strlen(p);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\r' || p[len - 1] == '\n')) p[--len] = '\0';
+    if (len == 0) return -1;
+
+    // 1. http(s):// or ws(s)://
+    if (_strnicmp(p, "https://", 8) == 0 || _strnicmp(p, "wss://", 6) == 0 ||
+        _strnicmp(p, "http://", 7) == 0  || _strnicmp(p, "ws://", 5) == 0) {
+        int tls = (_strnicmp(p, "https://", 8) == 0 || _strnicmp(p, "wss://", 6) == 0);
+        char *rest = strstr(p, "://") + 3;
+        out->tls = tls;
+        out->port = tls ? 443 : 21118;
+        char *hash = strchr(rest, '#');
+        if (hash) {
+            *hash++ = '\0';
+            if (_strnicmp(hash, "pin=", 4) == 0) hash += 4;
+            if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash);
+        }
+        char *q = strchr(rest, '?');
+        if (q) {
+            *q++ = '\0';
+            char *pp = strstr(q, "pin=");
+            if (pp && !out->pin[0]) {
+                pp += 4;
+                size_t k = 0;
+                while (pp[k] && pp[k] != '&' && k + 1 < sizeof(out->pin)) { out->pin[k] = pp[k]; k++; }
+                out->pin[k] = '\0';
+            }
+        }
+        char *sl = strchr(rest, '/');
+        if (sl) *sl = '\0';
+        char *col = strrchr(rest, ':');
+        if (col && col[1]) {
+            *col++ = '\0';
+            int pv = atoi(col);
+            if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv;
+        }
+        snprintf(out->host, sizeof(out->host), "%s", rest);
+        return out->host[0] ? 0 : -1;
+    }
+
+    // 2. blooddesk://w/<host[:port]>/<pin>
+    if (_strnicmp(p, "blooddesk://w/", 14) == 0) {
+        char *rest = p + 14;
+        char *q = strchr(rest, '?');
+        if (q) *q = '\0';
+        char *sl = strchr(rest, '/');
+        if (!sl) return -1;
+        *sl++ = '\0';
+        if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
+        out->tls = 1; out->port = 443;
+        char *col = strrchr(rest, ':');
+        if (col && col[1]) { *col++ = '\0'; out->port = (uint16_t)atoi(col); }
+        snprintf(out->host, sizeof(out->host), "%s", rest);
+        return out->host[0] ? 0 : -1;
+    }
+
+    // 3. BDK@<slug-or-host>#<pin>
+    if (_strnicmp(p, "bdk@", 4) == 0) {
+        char *rest = p + 4;
+        char *hash = strchr(rest, '#');
+        if (hash) { *hash++ = '\0'; if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash); }
+        out->tls = 1; out->port = 443;
+        if (strchr(rest, '.')) snprintf(out->host, sizeof(out->host), "%s", rest);
+        else snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", rest);
+        return out->host[0] ? 0 : -1;
+    }
+
+    // 4. Clean 12-char LAN or W... WAN pairing codes
+    char clean[140];
+    int cn = 0;
+    for (size_t i = 0; i < len && cn < 132; i++) {
+        if (p[i] != ' ' && p[i] != '-') {
+            clean[cn++] = (p[i] >= 'a' && p[i] <= 'z') ? (char)(p[i] - 32) : p[i];
+        }
+    }
+    clean[cn] = '\0';
+    if (cn == 12 && !strchr(p, '.') && !strchr(p, ':')) {
+        uint64_t v60 = 0;
+        int ok = 1;
+        for (int i = 0; i < 12; i++) {
+            int v = vw_b32_val(clean[i]);
+            if (v < 0) { ok = 0; break; }
+            v60 = (v60 << 5) | (uint64_t)v;
+        }
+        if (ok) {
+            snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u",
+                (uint32_t)((v60 >> 52) & 0xFFu), (uint32_t)((v60 >> 44) & 0xFFu),
+                (uint32_t)((v60 >> 36) & 0xFFu), (uint32_t)((v60 >> 28) & 0xFFu));
+            out->port = 21118; out->tls = 0;
+            if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (uint32_t)((v60 >> 8) & 0xFFFFFu));
+            return 0;
+        }
+    }
+    if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
+        uint8_t bits[660];
+        int nb = 0, ok = 1;
+        for (int i = 1; i < cn && nb + 5 <= 660; i++) {
+            int v = vw_b32_val(clean[i]);
+            if (v < 0) { ok = 0; break; }
+            for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
+        }
+        if (ok && nb >= 37) {
+            int mode = bits[0], tlen = 0;
+            for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
+            uint32_t pv = 0;
+            for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
+            int pos = 27;
+            char slug[96] = {0};
+            if (mode == 0 && pos + tlen * 5 <= nb && tlen < 80) {
+                for (int i = 0; i < tlen; i++) {
+                    int v = 0;
+                    for (int b = 0; b < 5; b++) v = (v << 1) | bits[pos++];
+                    slug[i] = (v == 26) ? '-' : (char)('a' + v);
+                }
+                snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", slug);
+                out->port = 443; out->tls = 1;
+                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
+                return 0;
+            } else if (mode == 1 && pos + tlen * 8 <= nb && tlen < 80) {
+                for (int i = 0; i < tlen; i++) {
+                    int v = 0;
+                    for (int b = 0; b < 8; b++) v = (v << 1) | bits[pos++];
+                    slug[i] = (char)v;
+                }
+                snprintf(out->host, sizeof(out->host), "%s", slug);
+                out->port = 443; out->tls = 1;
+                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
+                return 0;
+            }
+        }
+    }
+
+    // 5. Bare host[:port]
+    char *col = strrchr(p, ':');
+    if (col && col[1]) {
+        *col++ = '\0';
+        int pv = atoi(col);
+        if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv;
+    }
+    if (out->port == 443) out->tls = 1;
+    snprintf(out->host, sizeof(out->host), "%s", p);
+    return out->host[0] ? 0 : -1;
+}
+
+// ============================================================================
+// 4. MEDIA FOUNDATION LOW-LATENCY H.264 DECODER + D3D11 FLIP-MODEL PRESENTER
+// ============================================================================
+
+typedef struct {
+    ID3D11Device                *dev;
+    ID3D11DeviceContext         *ctx;
+    IDXGISwapChain              *sc;
+    ID3D11VideoDevice           *vdev;
+    ID3D11VideoContext          *vctx;
+    ID3D11VideoProcessorEnumerator *vpenum;
+    ID3D11VideoProcessor        *vp;
+    ID3D11Texture2D             *nv12_tex;
+    ID3D11VideoProcessorInputView  *in_view;
+    ID3D11VideoProcessorOutputView *out_view;
+    IMFDXGIDeviceManager        *dxgi_mgr;
+    UINT                         dxgi_token;
+    uint32_t vp_w, vp_h;
+    uint32_t sc_w, sc_h;
+    int gpu_ready;
+    int hw_dec_active;
+
+    // Media Foundation H.264 decoder
+    IMFTransform *dec;
+    uint32_t dec_w, dec_h;
+    uint32_t out_stride;
+    uint32_t out_h;
+    int mf_started;
+    int64_t pts;
+
+    // CPU fallback BGRA buffer (for headless/WARP VMs or screenshot capture)
+    uint8_t *bgra;
+    uint32_t bgra_w, bgra_h;
+    size_t bgra_cap;
+    int has_bgra;
+
+    // Current video rect inside client window (for 1:1 mouse coordinate mapping)
+    RECT video_rc;
+} VideoPipeline;
+
+static void vp_release_views(VideoPipeline *v) {
+    if (v->in_view)  { ID3D11VideoProcessorInputView_Release(v->in_view); v->in_view = NULL; }
+    if (v->nv12_tex) { ID3D11Texture2D_Release(v->nv12_tex); v->nv12_tex = NULL; }
+    if (v->vp)       { ID3D11VideoProcessor_Release(v->vp); v->vp = NULL; }
+    if (v->vpenum)   { ID3D11VideoProcessorEnumerator_Release(v->vpenum); v->vpenum = NULL; }
+    v->vp_w = 0; v->vp_h = 0;
+}
+
+static void vp_release_outview(VideoPipeline *v) {
+    if (v->out_view) { ID3D11VideoProcessorOutputView_Release(v->out_view); v->out_view = NULL; }
+}
+
+static void vp_destroy_d3d(VideoPipeline *v) {
+    vp_release_views(v);
+    vp_release_outview(v);
+    if (v->dxgi_mgr) { IMFDXGIDeviceManager_Release(v->dxgi_mgr); v->dxgi_mgr = NULL; }
+    if (v->vctx) { ID3D11VideoContext_Release(v->vctx); v->vctx = NULL; }
+    if (v->vdev) { ID3D11VideoDevice_Release(v->vdev); v->vdev = NULL; }
+    if (v->sc)   { IDXGISwapChain_Release(v->sc); v->sc = NULL; }
+    if (v->ctx)  { ID3D11DeviceContext_Release(v->ctx); v->ctx = NULL; }
+    if (v->dev)  { ID3D11Device_Release(v->dev); v->dev = NULL; }
+    v->gpu_ready = 0;
+    v->hw_dec_active = 0;
+}
+
+static void vp_destroy_dec(VideoPipeline *v) {
+    if (v->dec) {
+        IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_COMMAND_FLUSH, 0);
+        IMFTransform_Release(v->dec);
+        v->dec = NULL;
+    }
+    v->dec_w = 0; v->dec_h = 0;
+}
+
+static int vp_create_outview(VideoPipeline *v) {
+    vp_release_outview(v);
+    if (!v->sc || !v->vdev || !v->vpenum) return -1;
+    ID3D11Texture2D *bb = NULL;
+    if (FAILED(IDXGISwapChain_GetBuffer(v->sc, 0, &IID_ID3D11Texture2D, (void **)&bb))) return -1;
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd;
+    memset(&ovd, 0, sizeof(ovd));
+    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(
+        v->vdev, (ID3D11Resource *)bb, v->vpenum, &ovd, &v->out_view);
+    ID3D11Texture2D_Release(bb);
+    return SUCCEEDED(hr) ? 0 : -1;
+}
+
+static int vp_init_d3d(VideoPipeline *v, HWND hwnd, uint32_t w, uint32_t h) {
+    vp_destroy_d3d(v);
+    if (w < 64) w = 64;
+    if (h < 64) h = 64;
+    DXGI_SWAP_CHAIN_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.BufferCount = 2;
+    sd.BufferDesc.Width = w;
+    sd.BufferDesc.Height = h;
+    sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hwnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(
+        NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        &fl, 1, D3D11_SDK_VERSION, &sd, &v->sc, &v->dev, NULL, &v->ctx);
+    if (FAILED(hr)) {
+        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        hr = D3D11CreateDeviceAndSwapChain(
+            NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            &fl, 1, D3D11_SDK_VERSION, &sd, &v->sc, &v->dev, NULL, &v->ctx);
+    }
+    if (FAILED(hr)) return -1;
+
+    if (FAILED(ID3D11Device_QueryInterface(v->dev, &BD_IID_ID3D11VideoDevice, (void **)&v->vdev)) ||
+        FAILED(ID3D11DeviceContext_QueryInterface(v->ctx, &BD_IID_ID3D11VideoContext, (void **)&v->vctx))) {
+        vp_destroy_d3d(v);
+        return -2;
+    }
+    ID3D10Multithread *mt = NULL;
+    if (SUCCEEDED(ID3D11Device_QueryInterface(v->dev, &BD_IID_ID3D10Multithread, (void **)&mt)) && mt) {
+        ID3D10Multithread_SetMultithreadProtected(mt, TRUE);
+        ID3D10Multithread_Release(mt);
+    }
+    if (SUCCEEDED(MFCreateDXGIDeviceManager(&v->dxgi_token, &v->dxgi_mgr)) && v->dxgi_mgr) {
+        if (FAILED(IMFDXGIDeviceManager_ResetDevice(v->dxgi_mgr, (IUnknown *)v->dev, v->dxgi_token))) {
+            IMFDXGIDeviceManager_Release(v->dxgi_mgr);
+            v->dxgi_mgr = NULL;
+        }
+    }
+    v->sc_w = w; v->sc_h = h;
+    v->gpu_ready = 1;
+    return 0;
+}
+
+static void vp_resize_swapchain(VideoPipeline *v, uint32_t w, uint32_t h) {
+    if (!v->gpu_ready || !v->sc || w < 16 || h < 16) return;
+    if (v->sc_w == w && v->sc_h == h) return;
+    vp_release_outview(v);
+    if (SUCCEEDED(IDXGISwapChain_ResizeBuffers(v->sc, 0, w, h, DXGI_FORMAT_UNKNOWN, 0))) {
+        v->sc_w = w; v->sc_h = h;
+        if (v->vpenum) vp_create_outview(v);
+    }
+}
+
+static int vp_ensure_nv12_pipeline(VideoPipeline *v, uint32_t fw, uint32_t fh) {
+    if (!v->gpu_ready) return -1;
+    if (v->vp && v->vp_w == fw && v->vp_h == fh && v->nv12_tex && v->in_view) {
+        if (!v->out_view) return vp_create_outview(v);
+        return 0;
+    }
+    vp_release_views(v);
+    vp_release_outview(v);
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd;
+    memset(&cd, 0, sizeof(cd));
+    cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cd.InputWidth = fw; cd.InputHeight = fh;
+    cd.OutputWidth = v->sc_w ? v->sc_w : fw;
+    cd.OutputHeight = v->sc_h ? v->sc_h : fh;
+    cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+    if (FAILED(ID3D11VideoDevice_CreateVideoProcessorEnumerator(v->vdev, &cd, &v->vpenum))) return -1;
+    if (FAILED(ID3D11VideoDevice_CreateVideoProcessor(v->vdev, v->vpenum, 0, &v->vp))) { vp_release_views(v); return -2; }
+
+    D3D11_TEXTURE2D_DESC td;
+    memset(&td, 0, sizeof(td));
+    td.Width = fw; td.Height = fh; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_NV12;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_DECODER;
+    if (FAILED(ID3D11Device_CreateTexture2D(v->dev, &td, NULL, &v->nv12_tex))) {
+        td.BindFlags = 0;
+        if (FAILED(ID3D11Device_CreateTexture2D(v->dev, &td, NULL, &v->nv12_tex))) {
+            vp_release_views(v);
+            return -3;
+        }
+    }
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
+    memset(&ivd, 0, sizeof(ivd));
+    ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    if (FAILED(ID3D11VideoDevice_CreateVideoProcessorInputView(
+            v->vdev, (ID3D11Resource *)v->nv12_tex, v->vpenum, &ivd, &v->in_view))) {
+        vp_release_views(v);
+        return -4;
+    }
+    if (vp_create_outview(v) != 0) { vp_release_views(v); return -5; }
+
+    // Configure studio-swing BT.601 input -> full-range RGB output + obsidian background
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs;
+    memset(&in_cs, 0, sizeof(in_cs));
+    in_cs.Nominal_Range = 1; // 16-235 studio swing
+    ID3D11VideoContext_VideoProcessorSetStreamColorSpace(v->vctx, v->vp, 0, &in_cs);
+    D3D11_VIDEO_COLOR bg;
+    memset(&bg, 0, sizeof(bg));
+    bg.RGBA.R = 0.043f; bg.RGBA.G = 0.047f; bg.RGBA.B = 0.055f; bg.RGBA.A = 1.0f;
+    ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(v->vctx, v->vp, FALSE, &bg);
+
+    v->vp_w = fw; v->vp_h = fh;
+    return 0;
+}
+
+static RECT compute_fit_rect(int win_w, int win_h, int src_w, int src_h) {
+    RECT r = {0, 0, win_w, win_h};
+    if (win_w <= 0 || win_h <= 0 || src_w <= 0 || src_h <= 0) return r;
+    double sa = (double)src_w / (double)src_h;
+    double wa = (double)win_w / (double)win_h;
+    int dw = win_w, dh = win_h;
+    if (wa > sa) dw = (int)(win_h * sa + 0.5);
+    else         dh = (int)(win_w / sa + 0.5);
+    r.left = (win_w - dw) / 2;
+    r.top  = (win_h - dh) / 2;
+    r.right = r.left + dw;
+    r.bottom = r.top + dh;
+    return r;
+}
+
+// Fast BT.601 studio-swing NV12 -> BGRA fallback (used only when D3D11 VideoProcessor unavailable or capturing screenshot)
+static void nv12_to_bgra(const uint8_t *nv12, uint32_t stride, uint32_t aligned_h, uint32_t w, uint32_t h, uint8_t *bgra) {
+    const uint8_t *y_plane = nv12;
+    const uint8_t *uv_plane = nv12 + (size_t)stride * (size_t)aligned_h;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *yr = y_plane + (size_t)y * stride;
+        const uint8_t *uvr = uv_plane + (size_t)(y >> 1) * stride;
+        uint8_t *dst = bgra + (size_t)y * w * 4u;
+        for (uint32_t x = 0; x < w; x++) {
+            int Y = (int)yr[x] - 16;
+            int U = (int)uvr[(x & ~1u)] - 128;
+            int V = (int)uvr[(x & ~1u) + 1] - 128;
+            if (Y < 0) Y = 0;
+            int C = 298 * Y + 128;
+            int r = (C + 409 * V) >> 8;
+            int g = (C - 100 * U - 208 * V) >> 8;
+            int b = (C + 516 * U) >> 8;
+            dst[x * 4 + 0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
+            dst[x * 4 + 1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
+            dst[x * 4 + 2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+            dst[x * 4 + 3] = 255;
+        }
+    }
+}
+
+static int mf_configure_nv12_out(VideoPipeline *v) {
+    for (DWORD i = 0; i < 16; i++) {
+        IMFMediaType *ot = NULL;
+        HRESULT hr = IMFTransform_GetOutputAvailableType(v->dec, 0, i, &ot);
+        if (FAILED(hr)) break;
+        GUID sub = {0};
+        IMFMediaType_GetGUID(ot, &MF_MT_SUBTYPE, &sub);
+        if (memcmp(&sub, &MFVideoFormat_NV12, sizeof(GUID)) == 0) {
+            hr = IMFTransform_SetOutputType(v->dec, 0, ot, 0);
+            if (SUCCEEDED(hr)) {
+                UINT64 fsz = 0;
+                if (SUCCEEDED(IMFMediaType_GetUINT64(ot, &MF_MT_FRAME_SIZE, &fsz))) {
+                    v->out_h = (uint32_t)(fsz & 0xFFFFFFFFu);
+                    uint32_t ow = (uint32_t)(fsz >> 32);
+                    v->out_stride = ow;
+                }
+                UINT32 st = 0;
+                if (SUCCEEDED(IMFMediaType_GetUINT32(ot, &MF_MT_DEFAULT_STRIDE, &st)) && (int32_t)st > 0) {
+                    v->out_stride = (uint32_t)(int32_t)st;
+                }
+                if (v->out_stride < v->dec_w) v->out_stride = v->dec_w;
+                if (v->out_h < v->dec_h) v->out_h = v->dec_h;
+                IMFMediaType_Release(ot);
+                return 0;
+            }
+        }
+        IMFMediaType_Release(ot);
+    }
+    return -1;
+}
+
+static int vp_init_h264_decoder(VideoPipeline *v, uint32_t w, uint32_t h) {
+    if (v->dec && v->dec_w == w && v->dec_h == h) return 0;
+    vp_destroy_dec(v);
+    if (!v->mf_started) {
+        CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return -1;
+        v->mf_started = 1;
+    }
+    HRESULT hr = CoCreateInstance(&BD_CLSID_MSH264_DEC, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&v->dec);
+    if (FAILED(hr) || !v->dec) return -2;
+
+    // Enable zero-reordering low-latency decode mode (<2 ms frame delay!)
+    IMFAttributes *attr = NULL;
+    if (SUCCEEDED(IMFTransform_GetAttributes(v->dec, &attr)) && attr) {
+        IMFAttributes_SetUINT32(attr, &BD_MF_LOW_LATENCY, 1);
+        IMFAttributes_Release(attr);
+    }
+    ICodecAPI *capi = NULL;
+    if (SUCCEEDED(IMFTransform_QueryInterface(v->dec, &BD_IID_ICodecAPI, (void **)&capi)) && capi) {
+        VARIANT vt;
+        VariantInit(&vt);
+        vt.vt = VT_BOOL;
+        vt.boolVal = VARIANT_TRUE;
+        ICodecAPI_SetValue(capi, &BD_CODECAPI_AVLowLatencyMode, &vt);
+        ICodecAPI_Release(capi);
+    }
+
+    // Attach D3D11 DXGI device manager so CLSID_CMSH264DecoderMFT decodes 100% on GPU hardware (NVDEC/QSV/VCN)!
+    v->hw_dec_active = 0;
+    if (v->dxgi_mgr) {
+        if (SUCCEEDED(IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)v->dxgi_mgr))) {
+            v->hw_dec_active = 1;
+        }
+    }
+
+    IMFMediaType *in_t = NULL;
+    if (FAILED(MFCreateMediaType(&in_t))) { vp_destroy_dec(v); return -3; }
+    IMFMediaType_SetGUID(in_t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(in_t, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+    IMFMediaType_SetUINT64(in_t, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | (UINT64)h);
+    IMFMediaType_SetUINT32(in_t, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    hr = IMFTransform_SetInputType(v->dec, 0, in_t, 0);
+    IMFMediaType_Release(in_t);
+    if (FAILED(hr)) { vp_destroy_dec(v); return -4; }
+
+    v->dec_w = w; v->dec_h = h;
+    v->out_stride = w; v->out_h = h;
+    if (mf_configure_nv12_out(v) != 0) { vp_destroy_dec(v); return -5; }
+
+    IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    v->pts = 0;
+    return 0;
+}
+
+// ============================================================================
+// 5. GLOBAL VIEWER STATE, NETWORKING (WinHTTP WS + BDU1 UDP FEC), INPUT & HUD
+// ============================================================================
+
+typedef struct {
+    uint32_t frame_id;
+    uint32_t aead_seq;
+    uint32_t total_len;
+    uint16_t shard_len;
+    uint8_t  k, m, flags;
+    int      received;
+    int      data_received;
+    int      decoded;
+    uint64_t first_us;
+    uint8_t *shards[128];
+} UdpSlot;
+
+typedef struct {
+    ParsedTarget tgt;
+    HWND hwnd;
+    HWND hud_hwnd;
+    HFONT f_ui;
+    HFONT f_mono;
+    CRITICAL_SECTION tx_cs;
+    CRITICAL_SECTION vid_cs;
+
+    HINTERNET hSession, hConnect, hWs;
+    volatile LONG running;
+    volatile LONG authed;
+    volatile LONG e2ee_on;
+    volatile LONG udp_active;
+    volatile LONG grab_keys;
+    volatile LONG fullscreen;
+    volatile LONG quality; // 1=HD, 2=4G
+    volatile LONG mon_count;
+    volatile LONG mon_active;
+
+    // Saved windowed rect for F11 fullscreen restore
+    RECT saved_rect;
+    DWORD saved_style;
+
+    // Crypto
+    AesGcmCtx gcm;
+    AesGcmCtx pend_pin;
+    AesGcmCtx pend_pass;
+    int has_pend_pin;
+    int has_pend_pass;
+    uint32_t tx_pkt_seq;
+
+    // UDP
+    SOCKET udp_sock;
+    uint32_t udp_token;
+    struct sockaddr_in udp_dst;
+    HANDLE hRxThread;
+    HANDLE hUdpThread;
+
+    // Video & metrics
+    VideoPipeline vid;
+    uint32_t fb_w, fb_h;
+    volatile LONG fps;
+    volatile LONG rtt_ms;
+    volatile LONG frames_total;
+    volatile LONG avg_dec_us;
+    volatile LONG max_dec_us;
+    volatile LONG hud_visible;
+    uint64_t hud_hide_us;
+    char status_text[160];
+    DWORD last_clip_seq;
+    uint64_t last_ping_us;
+    int smoke_ms;
+    char smoke_shot[260];
+    int shot_saved;
+
+    // Global keyboard hook state
+    HHOOK kbd_hook;
+    uint16_t held_vks[32];
+    int held_count;
+} ViewerApp;
+
+static ViewerApp g_vw;
+
+static int vw_send_bdk(uint8_t kind, uint8_t flags, const uint8_t *pl, size_t plen) {
+    uint8_t stack_inner[512];
+    uint8_t stack_outer[560];
+    size_t in_len = 16 + plen;
+    uint8_t *inner = in_len <= sizeof(stack_inner) ? stack_inner : (uint8_t *)malloc(in_len);
+    if (!inner) return -1;
+
+    EnterCriticalSection(&g_vw.tx_cs);
+    uint32_t seq = g_vw.tx_pkt_seq++;
+    inner[0]='B'; inner[1]='D'; inner[2]='K'; inner[3]='1';
+    inner[4]=kind; inner[5]=flags; inner[6]=0; inner[7]=0;
+    wr_u32le(inner + 8, seq);
+    wr_u32le(inner + 12, (uint32_t)plen);
+    if (plen > 0 && pl) memcpy(inner + 16, pl, plen);
+
+    int rc = -1;
+    if (g_vw.hWs && g_vw.running) {
+        if (g_vw.gcm.active && kind != BD_KIND_AUTH_PROOF) {
+            size_t out_need = 16 + in_len + 16;
+            uint8_t *outer = out_need <= sizeof(stack_outer) ? stack_outer : (uint8_t *)malloc(out_need);
+            if (outer) {
+                uint64_t aseq = 0;
+                int slen = gcm_seal(&g_vw.gcm, inner, in_len, outer + 16, &aseq);
+                if (slen > 0) {
+                    outer[0]='B'; outer[1]='D'; outer[2]='K'; outer[3]='1';
+                    outer[4]=BD_KIND_ENCRYPTED; outer[5]=1; outer[6]=0; outer[7]=0;
+                    wr_u32le(outer + 8, (uint32_t)aseq);
+                    wr_u32le(outer + 12, (uint32_t)slen);
+                    DWORD err = WinHttpWebSocketSend(g_vw.hWs, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, outer, (DWORD)(16 + slen));
+                    rc = (err == ERROR_SUCCESS) ? 0 : -1;
+                }
+                if (outer != stack_outer) free(outer);
+            }
+        } else {
+            DWORD err = WinHttpWebSocketSend(g_vw.hWs, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, inner, (DWORD)in_len);
+            rc = (err == ERROR_SUCCESS) ? 0 : -1;
+        }
+    }
+    LeaveCriticalSection(&g_vw.tx_cs);
+    if (inner != stack_inner) free(inner);
+    return rc;
+}
+
+static void vw_send_key(uint16_t vk, int down) {
+    uint8_t b[6];
+    wr_u16le(b, vk); wr_u16le(b + 2, 0);
+    b[4] = down ? 1 : 0; b[5] = 0;
+    vw_send_bdk(BD_KIND_KEY_EVENT, 0, b, 6);
+    if (down) {
+        for (int i = 0; i < g_vw.held_count; i++) if (g_vw.held_vks[i] == vk) return;
+        if (g_vw.held_count < 32) g_vw.held_vks[g_vw.held_count++] = vk;
+    } else {
+        for (int i = 0; i < g_vw.held_count; i++) {
+            if (g_vw.held_vks[i] == vk) {
+                g_vw.held_vks[i] = g_vw.held_vks[--g_vw.held_count];
+                break;
+            }
+        }
+    }
+}
+
+static void vw_release_held_keys(void) {
+    while (g_vw.held_count > 0) {
+        uint16_t vk = g_vw.held_vks[--g_vw.held_count];
+        uint8_t b[6];
+        wr_u16le(b, vk); wr_u16le(b + 2, 0); b[4] = 0; b[5] = 0;
+        vw_send_bdk(BD_KIND_KEY_EVENT, 0, b, 6);
+    }
+}
+
+static void vw_send_ping(void) {
+    uint64_t now = qpc_now_us();
+    uint8_t b[8];
+    wr_u64le(b, now);
+    g_vw.last_ping_us = now;
+    vw_send_bdk(BD_KIND_PING, 0, b, 8);
+}
+
+static void vw_set_quality(int q) {
+    g_vw.quality = q;
+    uint8_t b = (uint8_t)q;
+    vw_send_bdk(BD_KIND_SET_QUALITY, 0, &b, 1);
+}
+
+static void vw_save_bmp(const char *path, const uint8_t *bgra, uint32_t w, uint32_t h) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    uint32_t img_sz = w * h * 4u;
+    uint8_t hdr[54];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    wr_u32le(hdr + 2, 54u + img_sz);
+    wr_u32le(hdr + 10, 54u);
+    wr_u32le(hdr + 14, 40u);
+    wr_u32le(hdr + 18, w);
+    wr_u32le(hdr + 22, (uint32_t)(-(int32_t)h)); // top-down DIB
+    wr_u16le(hdr + 26, 1u);
+    wr_u16le(hdr + 28, 32u);
+    wr_u32le(hdr + 34, img_sz);
+    fwrite(hdr, 1, 54, f);
+    fwrite(bgra, 1, img_sz, f);
+    fclose(f);
+}
+
+static uint64_t g_fps_win_us = 0;
+static int      g_fps_cnt    = 0;
+static uint64_t g_dec_sum_us = 0;
+static uint64_t g_dec_cnt    = 0;
+
+static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const uint8_t *nal, size_t nlen) {
+    uint64_t t0 = qpc_now_us();
+    EnterCriticalSection(&g_vw.vid_cs);
+    VideoPipeline *v = &g_vw.vid;
+    g_vw.fb_w = w; g_vw.fb_h = h;
+
+    if (vp_init_h264_decoder(v, w, h) != 0) {
+        LeaveCriticalSection(&g_vw.vid_cs);
+        return;
+    }
+
+    IMFSample *in_s = NULL;
+    IMFMediaBuffer *in_b = NULL;
+    if (SUCCEEDED(MFCreateSample(&in_s)) && SUCCEEDED(MFCreateMemoryBuffer((DWORD)nlen, &in_b))) {
+        BYTE *ptr = NULL;
+        if (SUCCEEDED(IMFMediaBuffer_Lock(in_b, &ptr, NULL, NULL))) {
+            memcpy(ptr, nal, nlen);
+            IMFMediaBuffer_Unlock(in_b);
+            IMFMediaBuffer_SetCurrentLength(in_b, (DWORD)nlen);
+            IMFSample_AddBuffer(in_s, in_b);
+            IMFSample_SetSampleTime(in_s, v->pts);
+            IMFSample_SetSampleDuration(in_s, 166667);
+            if (is_key) IMFSample_SetUINT32(in_s, &BD_MFSampleExtension_CleanPoint, 1);
+            v->pts += 166667;
+            IMFTransform_ProcessInput(v->dec, 0, in_s, 0);
+        }
+    }
+    if (in_b) IMFMediaBuffer_Release(in_b);
+    if (in_s) IMFSample_Release(in_s);
+
+    int presented = 0;
+    for (int iter = 0; iter < 4; iter++) {
+        MFT_OUTPUT_STREAM_INFO osi;
+        memset(&osi, 0, sizeof(osi));
+        IMFTransform_GetOutputStreamInfo(v->dec, 0, &osi);
+        int mft_allocs = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+
+        MFT_OUTPUT_DATA_BUFFER odb;
+        memset(&odb, 0, sizeof(odb));
+        IMFSample *out_s = NULL;
+        IMFMediaBuffer *out_b = NULL;
+        if (!mft_allocs) {
+            DWORD need = osi.cbSize ? osi.cbSize : (w * h * 3u / 2u + 65536u);
+            if (FAILED(MFCreateSample(&out_s)) || FAILED(MFCreateMemoryBuffer(need, &out_b))) {
+                if (out_b) IMFMediaBuffer_Release(out_b);
+                if (out_s) IMFSample_Release(out_s);
+                break;
+            }
+            IMFSample_AddBuffer(out_s, out_b);
+            odb.pSample = out_s;
+        }
+        DWORD status = 0;
+        HRESULT hr = IMFTransform_ProcessOutput(v->dec, 0, 1, &odb, &status);
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            if (out_b) IMFMediaBuffer_Release(out_b);
+            if (out_s) IMFSample_Release(out_s);
+            if (odb.pEvents) IMFCollection_Release(odb.pEvents);
+            mf_configure_nv12_out(v);
+            continue;
+        }
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
+            if (out_b) IMFMediaBuffer_Release(out_b);
+            if (out_s) IMFSample_Release(out_s);
+            if (odb.pEvents) IMFCollection_Release(odb.pEvents);
+            break;
+        }
+
+        IMFSample *got_s = odb.pSample;
+        IMFMediaBuffer *got_b = NULL;
+        if (got_s && SUCCEEDED(IMFSample_GetBufferByIndex(got_s, 0, &got_b)) && got_b) {
+            RECT cr;
+            GetClientRect(g_vw.hwnd, &cr);
+            int cw = cr.right, ch = cr.bottom;
+            IMFDXGIBuffer *dxgi_b = NULL;
+            if (cw > 16 && ch > 16 && v->gpu_ready &&
+                SUCCEEDED(IMFMediaBuffer_QueryInterface(got_b, &BD_IID_IMFDXGIBuffer, (void **)&dxgi_b)) && dxgi_b) {
+                // ZERO-COPY GPU PATH: NVDEC/QSV/VCN decoded D3D11 NV12 texture -> VideoProcessorBlt -> Flip SwapChain!
+                ID3D11Texture2D *dec_tex = NULL;
+                UINT sub_idx = 0;
+                if (SUCCEEDED(IMFDXGIBuffer_GetResource(dxgi_b, &IID_ID3D11Texture2D, (void **)&dec_tex)) && dec_tex) {
+                    IMFDXGIBuffer_GetSubresourceIndex(dxgi_b, &sub_idx);
+                    D3D11_TEXTURE2D_DESC td;
+                    ID3D11Texture2D_GetDesc(dec_tex, &td);
+                    v->video_rc = compute_fit_rect(cw, ch, (int)w, (int)h);
+                    vp_resize_swapchain(v, (uint32_t)cw, (uint32_t)ch);
+                    if (vp_ensure_nv12_pipeline(v, td.Width, td.Height) == 0) {
+                        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
+                        memset(&ivd, 0, sizeof(ivd));
+                        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                        ivd.Texture2D.ArraySlice = sub_idx;
+                        ID3D11VideoProcessorInputView *zv = NULL;
+                        if (SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorInputView(
+                                v->vdev, (ID3D11Resource *)dec_tex, v->vpenum, &ivd, &zv)) && zv) {
+                            RECT src_r = {0, 0, (LONG)w, (LONG)h};
+                            RECT out_r = {0, 0, cw, ch};
+                            ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src_r);
+                            ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &v->video_rc);
+                            ID3D11VideoContext_VideoProcessorSetOutputTargetRect(v->vctx, v->vp, TRUE, &out_r);
+                            D3D11_VIDEO_PROCESSOR_STREAM strm;
+                            memset(&strm, 0, sizeof(strm));
+                            strm.Enable = TRUE;
+                            strm.pInputSurface = zv;
+                            ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out_view, 0, 1, &strm);
+                            IDXGISwapChain_Present(v->sc, 0, 0);
+                            ID3D11VideoProcessorInputView_Release(zv);
+                            presented = 1;
+                        }
+                    }
+                    ID3D11Texture2D_Release(dec_tex);
+                }
+                IMFDXGIBuffer_Release(dxgi_b);
+            }
+            if (!presented) {
+                IMFMediaBuffer_Release(got_b);
+                got_b = NULL;
+                if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(got_s, &got_b)) && got_b) {
+                    BYTE *nv12 = NULL;
+                    DWORD cur_len = 0;
+                    if (SUCCEEDED(IMFMediaBuffer_Lock(got_b, &nv12, NULL, &cur_len)) && nv12) {
+                        uint32_t stride = v->out_stride >= w ? v->out_stride : w;
+                        uint32_t ah = v->out_h >= h ? v->out_h : h;
+                        if ((size_t)stride * ah * 3u / 2u > cur_len && (size_t)w * h * 3u / 2u <= cur_len) {
+                            stride = w; ah = h;
+                        }
+                        if (cw > 16 && ch > 16) {
+                            v->video_rc = compute_fit_rect(cw, ch, (int)w, (int)h);
+                            if (v->gpu_ready) {
+                                vp_resize_swapchain(v, (uint32_t)cw, (uint32_t)ch);
+                                if (vp_ensure_nv12_pipeline(v, w, h) == 0) {
+                                    if (stride == w && ah == h) {
+                                        ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)v->nv12_tex, 0, NULL, nv12, stride, 0);
+                                    } else {
+                                        size_t pack_sz = (size_t)w * h * 3u / 2u;
+                                        if (v->bgra_cap < pack_sz) {
+                                            uint8_t *nb = (uint8_t *)realloc(v->bgra, pack_sz);
+                                            if (nb) { v->bgra = nb; v->bgra_cap = pack_sz; }
+                                        }
+                                        if (v->bgra) {
+                                            for (uint32_t y = 0; y < h; y++) memcpy(v->bgra + (size_t)y * w, nv12 + (size_t)y * stride, w);
+                                            const uint8_t *uvs = nv12 + (size_t)stride * ah;
+                                            uint8_t *uvd = v->bgra + (size_t)w * h;
+                                            for (uint32_t y = 0; y < h / 2; y++) memcpy(uvd + (size_t)y * w, uvs + (size_t)y * stride, w);
+                                            ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)v->nv12_tex, 0, NULL, v->bgra, w, 0);
+                                        }
+                                    }
+                                    RECT src_r = {0, 0, (LONG)w, (LONG)h};
+                                    RECT out_r = {0, 0, cw, ch};
+                                    ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src_r);
+                                    ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &v->video_rc);
+                                    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(v->vctx, v->vp, TRUE, &out_r);
+
+                                    D3D11_VIDEO_PROCESSOR_STREAM strm;
+                                    memset(&strm, 0, sizeof(strm));
+                                    strm.Enable = TRUE;
+                                    strm.pInputSurface = v->in_view;
+                                    ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out_view, 0, 1, &strm);
+                                    IDXGISwapChain_Present(v->sc, 0, 0);
+                                    presented = 1;
+                                }
+                            }
+                            if (!presented || (g_vw.smoke_shot[0] && !g_vw.shot_saved && g_vw.frames_total >= 10)) {
+                                size_t need_bgra = (size_t)w * h * 4u;
+                                if (v->bgra_cap < need_bgra) {
+                                    uint8_t *nb = (uint8_t *)realloc(v->bgra, need_bgra);
+                                    if (nb) { v->bgra = nb; v->bgra_cap = need_bgra; }
+                                }
+                                if (v->bgra) {
+                                    nv12_to_bgra(nv12, stride, ah, w, h, v->bgra);
+                                    v->bgra_w = w; v->bgra_h = h; v->has_bgra = 1;
+                                    if (g_vw.smoke_shot[0] && !g_vw.shot_saved && g_vw.frames_total >= 10) {
+                                        vw_save_bmp(g_vw.smoke_shot, v->bgra, w, h);
+                                        g_vw.shot_saved = 1;
+                                    }
+                                    if (!presented) {
+                                        InvalidateRect(g_vw.hwnd, NULL, FALSE);
+                                        presented = 1;
+                                    }
+                                }
+                            }
+                        }
+                        IMFMediaBuffer_Unlock(got_b);
+                    }
+                }
+            }
+            if (got_b) IMFMediaBuffer_Release(got_b);
+        }
+        if (got_s) IMFSample_Release(got_s);
+        if (out_b) IMFMediaBuffer_Release(out_b);
+        if (odb.pEvents) IMFCollection_Release(odb.pEvents);
+    }
+
+    LeaveCriticalSection(&g_vw.vid_cs);
+
+    if (presented) {
+        uint64_t now = qpc_now_us();
+        uint64_t dec_us = now - t0;
+        InterlockedIncrement(&g_vw.frames_total);
+        g_dec_sum_us += dec_us;
+        g_dec_cnt++;
+        g_vw.avg_dec_us = (LONG)(g_dec_sum_us / g_dec_cnt);
+        if ((LONG)dec_us > g_vw.max_dec_us) g_vw.max_dec_us = (LONG)dec_us;
+        g_fps_cnt++;
+        if (g_fps_win_us == 0) g_fps_win_us = now;
+        else if (now - g_fps_win_us >= 500000ULL) {
+            g_vw.fps = (LONG)((g_fps_cnt * 1000000ULL) / (now - g_fps_win_us));
+            g_fps_cnt = 0;
+            g_fps_win_us = now;
+            if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+        }
+    }
+}
+
+static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len);
+
+// Dedicated UDP BDU1 + Cauchy RS-FEC receiver thread (0 ms RTT loss recovery, zero HoL blocking!)
+static DWORD WINAPI vw_udp_thread(LPVOID param) {
+    (void)param;
+    gf_init();
+    SOCKET s = g_vw.udp_sock;
+    if (s == INVALID_SOCKET) return 0;
+
+    uint8_t hello[12] = {'B','D','U','1'};
+    wr_u32le(hello + 4, g_vw.udp_token);
+    hello[8] = 0; // UDP_KIND_HELLO
+    sendto(s, (const char *)hello, 12, 0, (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst));
+    uint64_t last_hello = qpc_now_us();
+
+    uint8_t ack[16] = {'B','D','U','1'};
+    wr_u32le(ack + 4, g_vw.udp_token);
+    ack[8] = 2; // UDP_KIND_ACK
+
+    UdpSlot slots[16];
+    memset(slots, 0, sizeof(slots));
+    uint8_t rx[2048];
+    uint8_t *ct_buf = (uint8_t *)malloc(262144);
+    uint8_t *pt_buf = (uint8_t *)malloc(262144);
+    uint32_t last_delivered = 0;
+    uint64_t win_exp = 0, win_rec = 0;
+    uint16_t loss_pm = 0;
+    uint64_t last_kreq = 0;
+
+    while (g_vw.running && ct_buf && pt_buf) {
+        uint64_t now = qpc_now_us();
+        if (!g_vw.udp_active && now - last_hello >= 200000ULL) {
+            sendto(s, (const char *)hello, 12, 0, (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst));
+            last_hello = now;
+        }
+        int n = recvfrom(s, (char *)rx, sizeof(rx), 0, NULL, NULL);
+        if (n >= 28 && rx[0]=='B' && rx[1]=='D' && rx[2]=='U' && rx[3]=='1') {
+            uint32_t tok = rd_u32le(rx + 4);
+            if (tok == g_vw.udp_token && rx[8] == 1) {
+                g_vw.udp_active = 1;
+                uint8_t flags = rx[9], k = rx[10], m = rx[11];
+                uint32_t fid = rd_u32le(rx + 12);
+                uint32_t aseq = rd_u32le(rx + 16);
+                uint32_t tlen = rd_u32le(rx + 20);
+                uint16_t sidx = rd_u16le(rx + 24);
+                uint16_t slen = rd_u16le(rx + 26);
+
+                if (fid > last_delivered && k > 0 && k <= 96 && m <= 32 &&
+                    sidx < (uint16_t)(k + m) && slen > 0 && 28 + slen <= n && tlen <= 262000) {
+                    UdpSlot *sl = &slots[fid & 15u];
+                    if (sl->frame_id != fid) {
+                        for (int i = 0; i < 128; i++) { free(sl->shards[i]); sl->shards[i] = NULL; }
+                        memset(sl, 0, sizeof(*sl));
+                        sl->frame_id = fid; sl->aead_seq = aseq; sl->total_len = tlen;
+                        sl->shard_len = slen; sl->k = k; sl->m = m; sl->flags = flags;
+                        sl->first_us = qpc_now_us();
+                    }
+                    if (!sl->shards[sidx]) {
+                        sl->shards[sidx] = (uint8_t *)malloc(slen);
+                        if (sl->shards[sidx]) {
+                            memcpy(sl->shards[sidx], rx + 28, slen);
+                            sl->received++;
+                            if (sidx < k) sl->data_received++;
+                        }
+                    }
+                    if (!sl->decoded && sl->received >= sl->k) {
+                        int got_ct = rs_reconstruct(sl->shards, sl->k, sl->m, sl->shard_len, (int)sl->total_len, ct_buf);
+                        if (got_ct == (int)sl->total_len) {
+                            int got_pt = gcm_open(&g_vw.gcm, sl->aead_seq, ct_buf, (size_t)got_ct, pt_buf);
+                            if (got_pt >= 16 && pt_buf[0]=='B' && pt_buf[1]=='D' && pt_buf[2]=='K' && pt_buf[3]=='1') {
+                                sl->decoded = 1;
+                                wr_u16le(ack + 10, loss_pm);
+                                wr_u32le(ack + 12, fid);
+                                sendto(s, (const char *)ack, 16, 0, (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst));
+
+                                win_exp += (uint64_t)(sl->k + sl->m);
+                                win_rec += (uint64_t)(sl->received < (sl->k + sl->m) ? sl->received : (sl->k + sl->m));
+                                if (win_exp >= 200) {
+                                    uint64_t lost = win_exp > win_rec ? win_exp - win_rec : 0;
+                                    loss_pm = (uint16_t)((lost * 1000ULL) / win_exp);
+                                    win_exp = 0; win_rec = 0;
+                                }
+                                last_delivered = fid;
+                                uint32_t plen = rd_u32le(pt_buf + 12);
+                                if (16u + plen <= (uint32_t)got_pt && pt_buf[4] == BD_KIND_H264_FRAME && plen >= 10) {
+                                    uint16_t fw = rd_u16le(pt_buf + 16);
+                                    uint16_t fh = rd_u16le(pt_buf + 18);
+                                    int is_k = (pt_buf[20] & 1) != 0;
+                                    uint32_t nl = rd_u32le(pt_buf + 22);
+                                    if (10u + nl <= plen) {
+                                        vw_decode_and_present_h264(fw, fh, is_k, pt_buf + 26, nl);
+                                    }
+                                }
+                            }
+                        }
+                        for (int i = 0; i < 128; i++) { free(sl->shards[i]); sl->shards[i] = NULL; }
+                    }
+                }
+            }
+        } else {
+            // Prune aged-out incomplete frames (>35 ms) and ask for IDR if unrecoverable burst drop
+            uint64_t fnow = qpc_now_us();
+            for (int i = 0; i < 16; i++) {
+                UdpSlot *sl = &slots[i];
+                if (sl->frame_id > last_delivered && !sl->decoded && sl->first_us && (fnow - sl->first_us) > 35000ULL) {
+                    last_delivered = sl->frame_id;
+                    for (int j = 0; j < 128; j++) { free(sl->shards[j]); sl->shards[j] = NULL; }
+                    sl->frame_id = 0;
+                    if (fnow - last_kreq > 700000ULL) {
+                        last_kreq = fnow;
+                        uint8_t kreq[12] = {'B','D','U','1'};
+                        wr_u32le(kreq + 4, g_vw.udp_token);
+                        kreq[8] = 3;
+                        sendto(s, (const char *)kreq, 12, 0, (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst));
+                    }
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < 16; i++) for (int j = 0; j < 128; j++) free(slots[i].shards[j]);
+    free(ct_buf); free(pt_buf);
+    return 0;
+}
+
+static void vw_start_udp(uint16_t uport, uint32_t utoken) {
+    if (g_vw.tgt.tls || g_vw.hUdpThread || uport == 0 || utoken == 0) return;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)uport);
+    if (getaddrinfo(g_vw.tgt.host, port_s, &hints, &res) != 0 || !res) return;
+
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) { freeaddrinfo(res); return; }
+    int rcv = 2 * 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&rcv, sizeof(rcv));
+    DWORD to_ms = 12;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to_ms, sizeof(to_ms));
+    memcpy(&g_vw.udp_dst, res->ai_addr, sizeof(g_vw.udp_dst));
+    freeaddrinfo(res);
+    g_vw.udp_sock = s;
+    g_vw.udp_token = utoken;
+    g_vw.hUdpThread = CreateThread(NULL, 0, vw_udp_thread, NULL, 0, NULL);
+}
+
+static void vw_set_local_clipboard(const char *utf8, size_t len) {
+    if (!utf8 || len == 0) return;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, NULL, 0);
+    if (wlen <= 0) return;
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (size_t)(wlen + 1) * sizeof(wchar_t));
+    if (!hg) return;
+    wchar_t *wp = (wchar_t *)GlobalLock(hg);
+    if (wp) {
+        MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, wp, wlen);
+        wp[wlen] = 0;
+        GlobalUnlock(hg);
+        if (OpenClipboard(NULL)) {
+            EmptyClipboard();
+            SetClipboardData(CF_UNICODETEXT, hg);
+            CloseClipboard();
+            g_vw.last_clip_seq = GetClipboardSequenceNumber();
+            return;
+        }
+    }
+    GlobalFree(hg);
+}
+
+static void vw_push_local_clipboard(void) {
+    if (!g_vw.authed) return;
+    DWORD seq = GetClipboardSequenceNumber();
+    if (seq == g_vw.last_clip_seq) return;
+    g_vw.last_clip_seq = seq;
+    if (!OpenClipboard(NULL)) return;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t *ws = (const wchar_t *)GlobalLock(h);
+        if (ws) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, NULL, 0, NULL, NULL);
+            if (n > 1 && n <= 65536) {
+                char *buf = (char *)malloc((size_t)n);
+                if (buf) {
+                    WideCharToMultiByte(CP_UTF8, 0, ws, -1, buf, n, NULL, NULL);
+                    vw_send_bdk(BD_KIND_CLIPBOARD, 0, (const uint8_t *)buf, (size_t)(n - 1));
+                    free(buf);
+                }
+            }
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+}
+
+static void compute_auth_proof(const uint8_t nonce[32], const uint8_t *secret, size_t slen, uint8_t out[32]) {
+    uint8_t buf[256];
+    if (slen > 180) slen = 180;
+    memcpy(buf, "BDK-AUTH-V2:", 12);
+    memcpy(buf + 12, nonce, 32);
+    buf[44] = ':';
+    memcpy(buf + 45, secret, slen);
+    bd_sha256(buf, 45 + slen, out);
+}
+
+static void derive_v2_keys(const uint8_t shared[32], const uint8_t nonce[32], const uint8_t proof[32],
+                           uint8_t c2h[32], uint8_t h2c[32]) {
+    uint8_t salt[64];
+    memcpy(salt, nonce, 32);
+    memcpy(salt + 32, proof, 32);
+    uint8_t prk[32];
+    bd_hmac_sha256(salt, 64, shared, 32, prk);
+    bd_hkdf_expand32(prk, "bdk2-c2h", c2h);
+    bd_hkdf_expand32(prk, "bdk2-h2c", h2c);
+}
+
+static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
+    if (len < 16 || pkt[0]!='B' || pkt[1]!='D' || pkt[2]!='K' || pkt[3]!='1') return;
+    uint8_t kind = pkt[4];
+    uint8_t flags = pkt[5];
+    uint32_t seq = rd_u32le(pkt + 8);
+    uint32_t plen = rd_u32le(pkt + 12);
+    if (16u + plen > len) return;
+    const uint8_t *pl = pkt + 16;
+
+    // Transparently open AES-256-GCM EncryptedFrame (15)
+    uint8_t *dec_buf = NULL;
+    if (kind == BD_KIND_ENCRYPTED) {
+        dec_buf = (uint8_t *)malloc(plen + 16);
+        if (!dec_buf) return;
+        int dlen = -1;
+        if (g_vw.gcm.active) {
+            dlen = gcm_open(&g_vw.gcm, (uint64_t)seq, pl, plen, dec_buf);
+        } else if (g_vw.has_pend_pin) {
+            dlen = gcm_open(&g_vw.pend_pin, (uint64_t)seq, pl, plen, dec_buf);
+            if (dlen > 0) {
+                EnterCriticalSection(&g_vw.tx_cs);
+                g_vw.gcm = g_vw.pend_pin;
+                memset(&g_vw.pend_pin, 0, sizeof(g_vw.pend_pin));
+                if (g_vw.has_pend_pass) { gcm_close(&g_vw.pend_pass); g_vw.has_pend_pass = 0; }
+                g_vw.has_pend_pin = 0;
+                g_vw.e2ee_on = 1;
+                g_vw.authed = 1;
+                LeaveCriticalSection(&g_vw.tx_cs);
+                // Native PC viewer starts at crisp full-res HD GPU H.264!
+                vw_set_quality(1);
+                vw_send_ping();
+                if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+            } else if (g_vw.has_pend_pass) {
+                dlen = gcm_open(&g_vw.pend_pass, (uint64_t)seq, pl, plen, dec_buf);
+                if (dlen > 0) {
+                    EnterCriticalSection(&g_vw.tx_cs);
+                    g_vw.gcm = g_vw.pend_pass;
+                    memset(&g_vw.pend_pass, 0, sizeof(g_vw.pend_pass));
+                    gcm_close(&g_vw.pend_pin);
+                    g_vw.has_pend_pin = 0;
+                    g_vw.has_pend_pass = 0;
+                    g_vw.e2ee_on = 1;
+                    g_vw.authed = 1;
+                    LeaveCriticalSection(&g_vw.tx_cs);
+                    vw_set_quality(1);
+                    vw_send_ping();
+                    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+                }
+            }
+        }
+        if (dlen < 16 || dec_buf[0]!='B' || dec_buf[1]!='D' || dec_buf[2]!='K' || dec_buf[3]!='1') {
+            free(dec_buf);
+            return;
+        }
+        kind = dec_buf[4];
+        flags = dec_buf[5];
+        seq = rd_u32le(dec_buf + 8);
+        plen = rd_u32le(dec_buf + 12);
+        if (16u + plen > (size_t)dlen) { free(dec_buf); return; }
+        pl = dec_buf + 16;
+    }
+
+    switch (kind) {
+        case BD_KIND_AUTH_CHALLENGE:
+            if (plen >= 65) {
+                const uint8_t *host_nonce = pl;
+                const uint8_t *host_pk = pl + 32;
+                uint8_t slen = pl[64];
+                char salt[128] = {0};
+                if (slen > 0 && 65u + slen <= plen && slen < sizeof(salt)) {
+                    memcpy(salt, pl + 65, slen);
+                    salt[slen] = '\0';
+                }
+                uint8_t cli_sk[32], cli_pk[32], shared[32];
+                BCryptGenRandom(NULL, cli_sk, 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+                bd_x25519_pub(cli_pk, cli_sk);
+                bd_x25519(shared, cli_sk, host_pk);
+
+                uint8_t pin_proof[32], pass_proof[32];
+                memset(pass_proof, 0, 32);
+                compute_auth_proof(host_nonce, (const uint8_t *)g_vw.tgt.pin, strlen(g_vw.tgt.pin), pin_proof);
+                if (salt[0]) {
+                    char pmsg[280];
+                    int pn = snprintf(pmsg, sizeof(pmsg), "BDK-PASS-V1:%s:%s", salt, g_vw.tgt.pin);
+                    uint8_t pd[32];
+                    bd_sha256((const uint8_t *)pmsg, (size_t)pn, pd);
+                    char phex[65];
+                    for (int i = 0; i < 32; i++) snprintf(phex + i * 2, 3, "%02x", pd[i]);
+                    compute_auth_proof(host_nonce, (const uint8_t *)phex, 64, pass_proof);
+                }
+
+                uint8_t c2h[32], h2c[32];
+                derive_v2_keys(shared, host_nonce, pin_proof, c2h, h2c);
+                gcm_close(&g_vw.pend_pin);
+                g_vw.has_pend_pin = (gcm_init(&g_vw.pend_pin, c2h, h2c) == 0);
+                if (salt[0]) {
+                    derive_v2_keys(shared, host_nonce, pass_proof, c2h, h2c);
+                    gcm_close(&g_vw.pend_pass);
+                    g_vw.has_pend_pass = (gcm_init(&g_vw.pend_pass, c2h, h2c) == 0);
+                }
+
+                uint8_t proof_pl[96];
+                memcpy(proof_pl, cli_pk, 32);
+                memcpy(proof_pl + 32, pin_proof, 32);
+                memcpy(proof_pl + 64, pass_proof, 32);
+                vw_send_bdk(BD_KIND_AUTH_PROOF, 2, proof_pl, 96);
+            }
+            break;
+        case BD_KIND_AUTH_OK:
+            if ((flags & 1) == 0) {
+                g_vw.authed = 1;
+                vw_set_quality(1);
+                vw_send_ping();
+                if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+            }
+            break;
+        case BD_KIND_AUTH_REJECT:
+            snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Auth rejected (invalid PIN or locked)");
+            if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+            g_vw.running = 0;
+            break;
+        case BD_KIND_MONITOR_INFO:
+            if (plen >= 2) { g_vw.mon_count = pl[0]; g_vw.mon_active = pl[1]; }
+            break;
+        case BD_KIND_UDP_INFO:
+            if (plen >= 6) {
+                uint16_t uport = rd_u16le(pl);
+                uint32_t utok = rd_u32le(pl + 2);
+                vw_start_udp(uport, utok);
+            }
+            break;
+        case BD_KIND_CLIPBOARD:
+            if (plen > 0) vw_set_local_clipboard((const char *)pl, plen);
+            break;
+        case BD_KIND_PONG:
+            if (plen >= 8) {
+                uint64_t sent = 0;
+                for (int i = 0; i < 8; i++) sent |= ((uint64_t)pl[i]) << (i * 8);
+                uint64_t now = qpc_now_us();
+                uint64_t rtt_us = now > sent ? (now - sent) : 1000ULL;
+                g_vw.rtt_ms = (LONG)((rtt_us + 500ULL) / 1000ULL);
+                if (g_vw.rtt_ms < 1) g_vw.rtt_ms = 1;
+                if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+            }
+            break;
+        case BD_KIND_H264_FRAME:
+            if (plen >= 10) {
+                uint8_t ab[4];
+                wr_u32le(ab, seq);
+                vw_send_bdk(BD_KIND_FRAME_ACK, 0, ab, 4);
+                uint16_t fw = rd_u16le(pl);
+                uint16_t fh = rd_u16le(pl + 2);
+                int is_k = (pl[4] & 1) != 0;
+                uint32_t nl = rd_u32le(pl + 6);
+                if (10u + nl <= plen) vw_decode_and_present_h264(fw, fh, is_k, pl + 10, nl);
+            }
+            break;
+        default:
+            break;
+    }
+    if (dec_buf) free(dec_buf);
+}
+
+static DWORD WINAPI vw_ws_thread(LPVOID param) {
+    (void)param;
+    wchar_t whost[192] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, g_vw.tgt.host, -1, whost, 192);
+
+    g_vw.hSession = WinHttpOpen(L"BloodDesk-Native/3.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
+    if (!g_vw.hSession) goto fail;
+    WinHttpSetTimeouts(g_vw.hSession, 5000, 6000, 10000, 10000);
+    g_vw.hConnect = WinHttpConnect(g_vw.hSession, whost, g_vw.tgt.port, 0);
+    if (!g_vw.hConnect) goto fail;
+
+    HINTERNET hReq = WinHttpOpenRequest(g_vw.hConnect, L"GET", L"/ws", NULL,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, g_vw.tgt.tls ? WINHTTP_FLAG_SECURE : 0);
+    if (!hReq) goto fail;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
+    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) ||
+        !WinHttpReceiveResponse(hReq, NULL)) {
+        WinHttpCloseHandle(hReq);
+        goto fail;
+    }
+    HINTERNET hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+    WinHttpCloseHandle(hReq);
+    if (!hWs) goto fail;
+
+    EnterCriticalSection(&g_vw.tx_cs);
+    g_vw.hWs = hWs;
+    LeaveCriticalSection(&g_vw.tx_cs);
+
+    snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Authenticating (X25519 + AES-256-GCM)...");
+    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+
+    size_t cap = 524288;
+    uint8_t *msg = (uint8_t *)malloc(cap);
+    size_t mlen = 0;
+
+    while (g_vw.running && msg) {
+        if (mlen + 65536 > cap) {
+            if (cap >= 16 * 1024 * 1024) break;
+            cap *= 2;
+            uint8_t *nb = (uint8_t *)realloc(msg, cap);
+            if (!nb) break;
+            msg = nb;
+        }
+        DWORD got = 0;
+        WINHTTP_WEB_SOCKET_BUFFER_TYPE btype = WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE;
+        DWORD err = WinHttpWebSocketReceive(hWs, msg + mlen, (DWORD)(cap - mlen), &got, &btype);
+        if (err != ERROR_SUCCESS) break;
+        if (btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
+        mlen += got;
+        if (btype == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
+            vw_dispatch_bdk_frame(msg, mlen);
+            mlen = 0;
+        } else if (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
+            mlen = 0;
+        }
+    }
+    free(msg);
+    if (g_vw.running) {
+        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Disconnected from %s", g_vw.tgt.host);
+        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+    }
+    return 0;
+
+fail:
+    snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Could not connect to %s:%u", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+    return 0;
+}
+
+// ============================================================================
+// 6. GLOBAL KEYBOARD HOOK (Alt+Tab, Win, Ctrl+Esc -> Remote PC!) + FULLSCREEN
+// ============================================================================
+
+static void vw_toggle_fullscreen(void) {
+    HWND h = g_vw.hwnd;
+    if (!h) return;
+    if (!g_vw.fullscreen) {
+        g_vw.saved_style = (DWORD)GetWindowLongW(h, GWL_STYLE);
+        GetWindowRect(h, &g_vw.saved_rect);
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongW(h, GWL_STYLE, (LONG)((g_vw.saved_style & ~(WS_CAPTION | WS_THICKFRAME)) | WS_POPUP));
+        SetWindowPos(h, HWND_TOP,
+            mi.rcMonitor.left, mi.rcMonitor.top,
+            mi.rcMonitor.right - mi.rcMonitor.left,
+            mi.rcMonitor.bottom - mi.rcMonitor.top,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g_vw.fullscreen = 1;
+    } else {
+        SetWindowLongW(h, GWL_STYLE, (LONG)g_vw.saved_style);
+        SetWindowPos(h, NULL,
+            g_vw.saved_rect.left, g_vw.saved_rect.top,
+            g_vw.saved_rect.right - g_vw.saved_rect.left,
+            g_vw.saved_rect.bottom - g_vw.saved_rect.top,
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g_vw.fullscreen = 0;
+    }
+    PostMessageW(h, WM_BD_HUD_UPDATE, 0, 0);
+}
+
+static LRESULT CALLBACK vw_ll_kbd_proc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && g_vw.authed && g_vw.hwnd && GetForegroundWindow() == g_vw.hwnd) {
+        const KBDLLHOOKSTRUCT *ks = (const KBDLLHOOKSTRUCT *)lp;
+        int down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+        uint16_t vk = (uint16_t)ks->vkCode;
+        int ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        int alt  = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || ((ks->flags & LLKHF_ALTDOWN) != 0);
+
+        // Local viewer control chords (never swallowed!)
+        if (down && (vk == VK_F11 || (ctrl && alt && vk == VK_RETURN))) {
+            PostMessageW(g_vw.hwnd, WM_COMMAND, 9001, 0);
+            return 1;
+        }
+        if (down && ctrl && alt && vk == VK_HOME) {
+            g_vw.grab_keys = !g_vw.grab_keys;
+            if (!g_vw.grab_keys) vw_release_held_keys();
+            PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+            return 1;
+        }
+
+        // Intercept system-reserved shortcuts when global grab is active and route to remote PC
+        if (g_vw.grab_keys) {
+            int is_sys = (vk == VK_LWIN || vk == VK_RWIN) ||
+                         (alt && (vk == VK_TAB || vk == VK_F4 || vk == VK_ESCAPE || vk == VK_SPACE)) ||
+                         (ctrl && vk == VK_ESCAPE) ||
+                         (vk == VK_SNAPSHOT);
+            if (is_sys) {
+                vw_send_key(vk, down);
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(g_vw.kbd_hook, code, wp, lp);
+}
+
+static void vw_update_title(void) {
+    wchar_t title[256];
+    const wchar_t *tr = g_vw.udp_active ? L"UDP+FEC" : (g_vw.tgt.tls ? L"TLS 1.3" : L"WS");
+    const wchar_t *gr = g_vw.grab_keys ? L"Keys: Remote" : L"Keys: Local";
+    const wchar_t *gpu = g_vw.vid.gpu_ready ? L"D3D11" : L"SW";
+    wchar_t wh[128] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, g_vw.tgt.host, -1, wh, 128);
+    if (g_vw.authed) {
+        _snwprintf(title, 256, L"BloodDesk — %ls · %ld FPS · %ld ms · %ls · %ls · %ls (F11 Full · Ctrl+Alt+Home Grab)",
+            wh, g_vw.fps, g_vw.rtt_ms, tr, gpu, gr);
+    } else {
+        _snwprintf(title, 256, L"BloodDesk Viewer — %ls", wh);
+    }
+    SetWindowTextW(g_vw.hwnd, title);
+    if (g_vw.hud_hwnd && IsWindowVisible(g_vw.hud_hwnd)) InvalidateRect(g_vw.hud_hwnd, NULL, FALSE);
+}
+
+static void vw_map_mouse(int x, int y, uint16_t *rx, uint16_t *ry) {
+    RECT r = g_vw.vid.video_rc;
+    int rw = r.right - r.left, rh = r.bottom - r.top;
+    if (rw <= 0 || rh <= 0 || g_vw.fb_w == 0 || g_vw.fb_h == 0) {
+        *rx = 0; *ry = 0; return;
+    }
+    int cx = x - r.left; if (cx < 0) cx = 0; if (cx >= rw) cx = rw - 1;
+    int cy = y - r.top;  if (cy < 0) cy = 0; if (cy >= rh) cy = rh - 1;
+    *rx = (uint16_t)(((uint64_t)cx * g_vw.fb_w) / (uint64_t)rw);
+    *ry = (uint16_t)(((uint64_t)cy * g_vw.fb_h) / (uint64_t)rh);
+}
+
+// Slim auto-hiding 32px Obsidian Darkroom HUD overlay at top edge
+static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(14, 15, 20));
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(38, 40, 52));
+        HGDIOBJ op = SelectObject(hdc, pen);
+        MoveToEx(hdc, 0, rc.bottom - 1, NULL);
+        LineTo(hdc, rc.right, rc.bottom - 1);
+        SelectObject(hdc, op);
+        DeleteObject(pen);
+
+        SetBkMode(hdc, TRANSPARENT);
+        HGDIOBJ of = SelectObject(hdc, g_vw.f_mono);
+        // Live dot
+        HBRUSH dot = CreateSolidBrush(g_vw.authed ? RGB(34, 197, 94) : RGB(217, 20, 58));
+        HGDIOBJ ob = SelectObject(hdc, dot);
+        HPEN np = (HPEN)GetStockObject(NULL_PEN);
+        SelectObject(hdc, np);
+        Ellipse(hdc, 12, 12, 20, 20);
+        SelectObject(hdc, ob);
+        DeleteObject(dot);
+
+        wchar_t info[192];
+        _snwprintf(info, 192, L"%ld FPS · %ld ms · %.1f ms dec · %ls · %ls · E2EE",
+            g_vw.fps, g_vw.rtt_ms, (double)g_vw.avg_dec_us / 1000.0,
+            g_vw.udp_active ? L"UDP+FEC" : (g_vw.tgt.tls ? L"TLS 1.3" : L"WS"),
+            g_vw.vid.gpu_ready ? L"D3D11" : L"SW");
+        SetTextColor(hdc, RGB(238, 240, 245));
+        RECT tr = {28, 0, rc.right - 290, rc.bottom};
+        DrawTextW(hdc, info, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // Right-aligned compact tactile pills: [HD] [4G] [Mon] [Full] [Grab] [X]
+        const wchar_t *labels[6] = { L"HD", L"4G", L"Mon", g_vw.fullscreen ? L"Win" : L"Full",
+                                     g_vw.grab_keys ? L"Grab" : L"Free", L"×" };
+        int bw[6] = { 38, 38, 44, 46, 48, 32 };
+        int x = rc.right - 10;
+        SelectObject(hdc, g_vw.f_ui);
+        for (int i = 5; i >= 0; i--) {
+            x -= bw[i];
+            int active = (i == 0 && g_vw.quality == 1) || (i == 1 && g_vw.quality == 2) ||
+                         (i == 3 && g_vw.fullscreen) || (i == 4 && g_vw.grab_keys);
+            COLORREF fill = (i == 5) ? RGB(175, 22, 52) : (active ? RGB(217, 20, 58) : RGB(26, 28, 38));
+            HBRUSH br = CreateSolidBrush(fill);
+            RECT br_rc = { x, 5, x + bw[i], rc.bottom - 5 };
+            FillRect(hdc, &br_rc, br);
+            DeleteObject(br);
+            SetTextColor(hdc, RGB(245, 246, 250));
+            DrawTextW(hdc, labels[i], -1, &br_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            x -= 6;
+        }
+        SelectObject(hdc, of);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_LBUTTONUP) {
+        RECT rc; GetClientRect(hwnd, &rc);
+        int mx = GET_X_LPARAM(lp);
+        int bw[6] = { 38, 38, 44, 46, 48, 32 };
+        int x = rc.right - 10;
+        for (int i = 5; i >= 0; i--) {
+            x -= bw[i];
+            if (mx >= x && mx <= x + bw[i]) {
+                if (i == 0) vw_set_quality(1);
+                else if (i == 1) vw_set_quality(2);
+                else if (i == 2) { uint8_t m = 255; vw_send_bdk(BD_KIND_SWITCH_MONITOR, 0, &m, 1); }
+                else if (i == 3) vw_toggle_fullscreen();
+                else if (i == 4) { g_vw.grab_keys = !g_vw.grab_keys; if (!g_vw.grab_keys) vw_release_held_keys(); vw_update_title(); }
+                else if (i == 5) PostMessageW(g_vw.hwnd, WM_CLOSE, 0, 0);
+                InvalidateRect(hwnd, NULL, FALSE);
+                break;
+            }
+            x -= 6;
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT cr; GetClientRect(hwnd, &cr);
+            EnterCriticalSection(&g_vw.vid_cs);
+            if (!g_vw.vid.gpu_ready && g_vw.vid.has_bgra && g_vw.vid.bgra) {
+                HBRUSH bg = CreateSolidBrush(RGB(11, 12, 14));
+                FillRect(hdc, &cr, bg);
+                DeleteObject(bg);
+                RECT dst = compute_fit_rect(cr.right, cr.bottom, (int)g_vw.vid.bgra_w, (int)g_vw.vid.bgra_h);
+                g_vw.vid.video_rc = dst;
+                BITMAPINFO bmi;
+                memset(&bmi, 0, sizeof(bmi));
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = (LONG)g_vw.vid.bgra_w;
+                bmi.bmiHeader.biHeight = -(LONG)g_vw.vid.bgra_h;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                SetStretchBltMode(hdc, HALFTONE);
+                StretchDIBits(hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+                    0, 0, (int)g_vw.vid.bgra_w, (int)g_vw.vid.bgra_h, g_vw.vid.bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);
+            } else if (g_vw.frames_total == 0) {
+                HBRUSH bg = CreateSolidBrush(RGB(11, 12, 14));
+                FillRect(hdc, &cr, bg);
+                DeleteObject(bg);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, RGB(200, 204, 214));
+                HGDIOBJ of = SelectObject(hdc, g_vw.f_ui);
+                wchar_t wmsg[192] = {0};
+                MultiByteToWideChar(CP_UTF8, 0, g_vw.status_text, -1, wmsg, 192);
+                DrawTextW(hdc, wmsg, -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(hdc, of);
+            }
+            LeaveCriticalSection(&g_vw.vid_cs);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SIZE: {
+            int cw = LOWORD(lp), ch = HIWORD(lp);
+            if (g_vw.hud_hwnd && cw > 0) MoveWindow(g_vw.hud_hwnd, 0, 0, cw, 32, TRUE);
+            if (cw > 16 && ch > 16) {
+                EnterCriticalSection(&g_vw.vid_cs);
+                vp_resize_swapchain(&g_vw.vid, (uint32_t)cw, (uint32_t)ch);
+                LeaveCriticalSection(&g_vw.vid_cs);
+            }
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == 9001) { vw_toggle_fullscreen(); return 0; }
+            break;
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) vw_release_held_keys();
+            else vw_push_local_clipboard();
+            return 0;
+        case WM_MOUSEMOVE: {
+            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            if (y <= 6 && g_vw.hud_hwnd && !g_vw.hud_visible) {
+                g_vw.hud_visible = 1;
+                ShowWindow(g_vw.hud_hwnd, SW_SHOWNA);
+            }
+            if (y <= 36) g_vw.hud_hide_us = qpc_now_us() + 1800000ULL;
+            if (g_vw.authed && g_vw.fb_w > 0 && g_vw.fb_h > 0) {
+                uint16_t rx, ry;
+                vw_map_mouse(x, y, &rx, &ry);
+                uint8_t b[8];
+                wr_u16le(b, rx); wr_u16le(b + 2, ry);
+                wr_u16le(b + 4, (uint16_t)g_vw.fb_w); wr_u16le(b + 6, (uint16_t)g_vw.fb_h);
+                vw_send_bdk(BD_KIND_MOUSE_MOVE, 0, b, 8);
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
+            if (!g_vw.authed) return 0;
+            uint8_t btn = (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 1 :
+                          (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) ? 2 : 0;
+            uint8_t dn  = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) ? 1 : 0;
+            uint8_t b[2] = { btn, dn };
+            vw_send_bdk(BD_KIND_MOUSE_BUTTON, 0, b, 2);
+            return 0;
+        }
+        case WM_MOUSEWHEEL:
+            if (g_vw.authed) {
+                int16_t dy = (int16_t)GET_WHEEL_DELTA_WPARAM(wp);
+                uint8_t b[4];
+                wr_u16le(b, 0);
+                wr_u16le(b + 2, (uint16_t)dy);
+                vw_send_bdk(BD_KIND_MOUSE_WHEEL, 0, b, 4);
+            }
+            return 0;
+        case WM_KEYDOWN: case WM_SYSKEYDOWN:
+        case WM_KEYUP:   case WM_SYSKEYUP: {
+            if (!g_vw.authed) return 0;
+            int down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+            uint16_t vk = (uint16_t)wp;
+            if (down && vk == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) vw_push_local_clipboard();
+            vw_send_key(vk, down);
+            return 0;
+        }
+        case WM_BD_HUD_UPDATE:
+            vw_update_title();
+            return 0;
+        case WM_BD_STATUS:
+            vw_update_title();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case WM_TIMER:
+            if (wp == ID_TIMER_VIEW) {
+                uint64_t now = qpc_now_us();
+                if (g_vw.authed && now - g_vw.last_ping_us >= 2000000ULL) vw_send_ping();
+                if (g_vw.hud_visible && g_vw.hud_hwnd && g_vw.frames_total > 0 && now > g_vw.hud_hide_us) {
+                    g_vw.hud_visible = 0;
+                    ShowWindow(g_vw.hud_hwnd, SW_HIDE);
+                }
+            }
+            return 0;
+        case WM_DESTROY:
+            KillTimer(hwnd, ID_TIMER_VIEW);
+            g_vw.running = 0;
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI smoke_timer_thread(LPVOID param) {
+    (void)param;
+    Sleep((DWORD)g_vw.smoke_ms);
+    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_CLOSE, 0, 0);
+    return 0;
+}
+
+int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *pin, size_t pin_len) {
+    char tbuf[320] = {0}, pbuf[128] = {0};
+    if (target && target_len > 0) {
+        size_t n = target_len < sizeof(tbuf) - 1 ? target_len : sizeof(tbuf) - 1;
+        memcpy(tbuf, target, n);
+    }
+    if (pin && pin_len > 0) {
+        size_t n = pin_len < sizeof(pbuf) - 1 ? pin_len : sizeof(pbuf) - 1;
+        memcpy(pbuf, pin, n);
+    }
+
+    memset(&g_vw, 0, sizeof(g_vw));
+    g_fps_win_us = 0; g_fps_cnt = 0; g_dec_sum_us = 0; g_dec_cnt = 0;
+    g_vw.udp_sock = INVALID_SOCKET;
+    if (parse_viewer_target(tbuf, pbuf, &g_vw.tgt) != 0) {
+        fprintf(stderr, "[blooddesk] Invalid viewer target: %s\n", tbuf);
+        return -1;
+    }
+
+    const char *smoke_env = getenv("BDK_VIEWER_SMOKE_MS");
+    if (smoke_env && atoi(smoke_env) > 0) g_vw.smoke_ms = atoi(smoke_env);
+    const char *shot_env = getenv("BDK_VIEWER_SHOT");
+    if (shot_env && shot_env[0]) snprintf(g_vw.smoke_shot, sizeof(g_vw.smoke_shot), "%s", shot_env);
+    if (g_vw.smoke_ms == 0) {
+        DWORD pids[2];
+        if (GetConsoleProcessList(pids, 2) == 1) FreeConsole();
+    }
+
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    timeBeginPeriod(1);
+    SetProcessDPIAware();
+
+    InitializeCriticalSection(&g_vw.tx_cs);
+    InitializeCriticalSection(&g_vw.vid_cs);
+    g_vw.running = 1;
+    g_vw.grab_keys = 1;
+    g_vw.quality = 1;
+    g_vw.tx_pkt_seq = 1;
+    g_vw.mon_count = 1;
+    snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Connecting to %s:%u...", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+
+    g_vw.f_ui = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_vw.f_mono = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Consolas");
+
+    HINSTANCE hInst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = viewer_wndproc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    wc.lpszClassName = L"BloodDeskViewerWnd";
+    RegisterClassExW(&wc);
+
+    WNDCLASSEXW hwc;
+    memset(&hwc, 0, sizeof(hwc));
+    hwc.cbSize = sizeof(hwc);
+    hwc.lpfnWndProc = hud_wndproc;
+    hwc.hInstance = hInst;
+    hwc.hCursor = LoadCursorA(NULL, IDC_HAND);
+    hwc.lpszClassName = L"BloodDeskViewerHud";
+    RegisterClassExW(&hwc);
+
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    int ww = sw > 1440 ? 1280 : (sw * 85 / 100);
+    int wh = sh > 900 ? 740 : (sh * 82 / 100);
+    g_vw.hwnd = CreateWindowExW(0, wc.lpszClassName, L"BloodDesk Viewer",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        (sw - ww) / 2 > 0 ? (sw - ww) / 2 : 40,
+        (sh - wh) / 2 > 0 ? (sh - wh) / 2 : 40,
+        ww, wh, NULL, NULL, hInst, NULL);
+    if (!g_vw.hwnd) return -2;
+
+    BOOL dark = TRUE;
+    COLORREF cap = RGB(11, 12, 14), bdr = RGB(33, 35, 44), txt = RGB(155, 159, 171);
+    DwmSetWindowAttribute(g_vw.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    DwmSetWindowAttribute(g_vw.hwnd, DWMWA_CAPTION_COLOR, &cap, sizeof(cap));
+    DwmSetWindowAttribute(g_vw.hwnd, DWMWA_BORDER_COLOR, &bdr, sizeof(bdr));
+    DwmSetWindowAttribute(g_vw.hwnd, DWMWA_TEXT_COLOR, &txt, sizeof(txt));
+
+    g_vw.hud_hwnd = CreateWindowExW(0, hwc.lpszClassName, L"",
+        WS_CHILD, 0, 0, ww, 32, g_vw.hwnd, NULL, hInst, NULL);
+
+    RECT cr; GetClientRect(g_vw.hwnd, &cr);
+    vp_init_d3d(&g_vw.vid, g_vw.hwnd, (uint32_t)cr.right, (uint32_t)cr.bottom);
+
+    ShowWindow(g_vw.hwnd, SW_SHOW);
+    UpdateWindow(g_vw.hwnd);
+    SetTimer(g_vw.hwnd, ID_TIMER_VIEW, 200, NULL);
+
+    // Install global keyboard hook (disabled during automated smoke test so we don't intercept test host keys)
+    if (g_vw.smoke_ms == 0) {
+        g_vw.kbd_hook = SetWindowsHookExW(WH_KEYBOARD_LL, vw_ll_kbd_proc, hInst, 0);
+    }
+
+    g_vw.hRxThread = CreateThread(NULL, 0, vw_ws_thread, NULL, 0, NULL);
+    HANDLE hSmoke = NULL;
+    if (g_vw.smoke_ms > 0) hSmoke = CreateThread(NULL, 0, smoke_timer_thread, NULL, 0, NULL);
+
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+
+    g_vw.running = 0;
+    if (g_vw.kbd_hook) { UnhookWindowsHookEx(g_vw.kbd_hook); g_vw.kbd_hook = NULL; }
+    EnterCriticalSection(&g_vw.tx_cs);
+    if (g_vw.hWs) { WinHttpCloseHandle(g_vw.hWs); g_vw.hWs = NULL; }
+    LeaveCriticalSection(&g_vw.tx_cs);
+    if (g_vw.hConnect) { WinHttpCloseHandle(g_vw.hConnect); g_vw.hConnect = NULL; }
+    if (g_vw.hSession) { WinHttpCloseHandle(g_vw.hSession); g_vw.hSession = NULL; }
+    if (g_vw.udp_sock != INVALID_SOCKET) { closesocket(g_vw.udp_sock); g_vw.udp_sock = INVALID_SOCKET; }
+
+    if (g_vw.hRxThread) { WaitForSingleObject(g_vw.hRxThread, 2000); CloseHandle(g_vw.hRxThread); }
+    if (g_vw.hUdpThread) { WaitForSingleObject(g_vw.hUdpThread, 2000); CloseHandle(g_vw.hUdpThread); }
+    if (hSmoke) { WaitForSingleObject(hSmoke, 1000); CloseHandle(hSmoke); }
+
+    if (g_vw.smoke_ms > 0) {
+        printf("NATIVE_VIEWER_OK|frames=%ld|fps=%ld|rtt_ms=%ld|avg_dec_us=%ld|max_dec_us=%ld|gpu=%d|hwdec=%d|udp=%d|e2ee=%d|res=%ux%u\n",
+            g_vw.frames_total, g_vw.fps, g_vw.rtt_ms, g_vw.avg_dec_us, g_vw.max_dec_us,
+            g_vw.vid.gpu_ready, g_vw.vid.hw_dec_active, (int)g_vw.udp_active, (int)g_vw.e2ee_on, g_vw.fb_w, g_vw.fb_h);
+        fflush(stdout);
+    }
+
+    EnterCriticalSection(&g_vw.vid_cs);
+    vp_destroy_dec(&g_vw.vid);
+    vp_destroy_d3d(&g_vw.vid);
+    free(g_vw.vid.bgra);
+    if (g_vw.vid.mf_started) MFShutdown();
+    LeaveCriticalSection(&g_vw.vid_cs);
+
+    gcm_close(&g_vw.gcm);
+    gcm_close(&g_vw.pend_pin);
+    gcm_close(&g_vw.pend_pass);
+    DeleteObject(g_vw.f_ui);
+    DeleteObject(g_vw.f_mono);
+    DeleteCriticalSection(&g_vw.tx_cs);
+    DeleteCriticalSection(&g_vw.vid_cs);
+    timeEndPeriod(1);
+    WSACleanup();
+    return (g_vw.smoke_ms > 0 && g_vw.frames_total == 0) ? -3 : 0;
+}
+#endif

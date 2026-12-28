@@ -548,6 +548,14 @@ public final class RadialMenuView extends View {
             c.drawArc(tmpRect, -40f, 260f, false, iconPaint);
             c.drawLine(x + r * 0.54f, y - r * 0.44f, x + r * 0.78f, y - r * 0.10f, iconPaint);
             c.drawLine(x + r * 0.54f, y - r * 0.44f, x + r * 0.18f, y - r * 0.36f, iconPaint);
+        } else if ("SEND_FILE".equals(id)) {
+            // Upward upload arrow out of a crisp horizontal tray
+            c.drawLine(x, y + r * 0.32f, x, y - r * 0.78f, iconPaint);
+            c.drawLine(x, y - r * 0.78f, x - r * 0.44f, y - r * 0.34f, iconPaint);
+            c.drawLine(x, y - r * 0.78f, x + r * 0.44f, y - r * 0.34f, iconPaint);
+            c.drawLine(x - r * 0.78f, y + r * 0.28f, x - r * 0.78f, y + r * 0.72f, iconPaint);
+            c.drawLine(x - r * 0.78f, y + r * 0.72f, x + r * 0.78f, y + r * 0.72f, iconPaint);
+            c.drawLine(x + r * 0.78f, y + r * 0.72f, x + r * 0.78f, y + r * 0.28f, iconPaint);
         } else {
             // Crisp keycap / action outline for shortcuts, fit/fill, clipboard, monitors, FPS
             tmpRect.set(x - r * 0.72f, y - r * 0.52f, x + r * 0.72f, y + r * 0.52f);

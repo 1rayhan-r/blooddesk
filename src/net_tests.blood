@@ -91,19 +91,25 @@ test "bidirectional relay pair bridges bytes between two peer sockets" {
     }
 }
 
-test "BDP pacing window and BBR queueing-delay bitrate adaptation" {
+test "BDP pacing window, TCP queue-drain, and BBR queueing-delay bitrate adaptation" {
     // LAN (5ms @ 60fps) -> tight 4-frame window (halves bufferbloat); 240ms WAN @ 60fps -> 18 frames (>14.4 BDP).
     assert compute_bdp_window(5, 60) == 4
     assert compute_bdp_window(60, 60) == 7
     assert compute_bdp_window(240, 60) == 18
     assert compute_bdp_window(240, 120) == 28
 
-    // Clean 240ms fiber (queue_ms == 4ms) ramps bitrate UP instead of falsely choking!
-    assert adapt_h264_bitrate(4_000_000, 4, 1_000_000, 8_000_000) == 4_500_000
-    // Real bufferbloat (queue_ms == 90ms) backs off 20% to prevent freezes.
-    assert adapt_h264_bitrate(5_000_000, 90, 1_000_000, 8_000_000) == 4_000_000
-    // Steady zone (queue_ms == 40ms) holds bitrate stable.
-    assert adapt_h264_bitrate(5_000_000, 40, 1_000_000, 8_000_000) == 5_000_000
+    // Clean 240ms fiber keeps full BDP window; congested 4G TCP (queue_ms = 60ms) halves window to drain proxy buffer!
+    assert compute_effective_window(244, 240, 60, true) == 18
+    assert compute_effective_window(120, 60, 60, true) == 5
+    assert compute_effective_window(45, 5, 60, true) == 3
+    assert compute_effective_window(120, 60, 60, false) == 11
+
+    // Clean 240ms fiber (queue_ms == 4ms) ramps bitrate smoothly (+250k/tick) instead of falsely choking!
+    assert adapt_h264_bitrate(4_000_000, 4, 1_000_000, 8_000_000) == 4_250_000
+    // Real bufferbloat (queue_ms == 65ms) backs off 25% decisively to drain queues.
+    assert adapt_h264_bitrate(4_000_000, 65, 1_000_000, 8_000_000) == 3_000_000
+    // Steady zone (queue_ms == 30ms) holds bitrate completely flat (zero sawtooth).
+    assert adapt_h264_bitrate(4_000_000, 30, 1_000_000, 8_000_000) == 4_000_000
 }
 
 test "ws_origin_allowed rejects spoofed loopback prefixes and missing Host" {

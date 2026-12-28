@@ -55,7 +55,7 @@
 #define WM_UPD_READY    (WM_USER + 3)
 #define WM_UPD_DONE     (WM_USER + 4)
 
-#define BD_CUR_VERSION  "3.1.6"
+#define BD_CUR_VERSION  "3.2.0"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 // ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
@@ -1555,7 +1555,24 @@ static void open_remote_target(const char *raw_in) {
     }
 
     add_recent(raw_in);
-    ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+    // Launch native GPU viewer (`blooddesk view "<url>"`) for <5 ms PC-to-PC latency & global Alt+Tab/Win!
+    wchar_t exe[MAX_PATH], wurl[320], cmd[640];
+    int launched = 0;
+    if (GetModuleFileNameW(NULL, exe, MAX_PATH) > 0 &&
+        MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 320) > 0) {
+        _snwprintf(cmd, 640, L"\"%ls\" view \"%ls\"", exe, wurl);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        memset(&pi, 0, sizeof(pi));
+        si.cb = sizeof(si);
+        if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            launched = 1;
+        }
+    }
+    if (!launched) ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
     show_toast(L()->t_opening);
     InvalidateRect(g_app.hwnd, NULL, FALSE);
 }

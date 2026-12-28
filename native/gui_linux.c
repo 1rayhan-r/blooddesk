@@ -22,7 +22,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BD_LINUX_CUR_VER "3.1.6"
+#define BD_LINUX_CUR_VER "3.2.0"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 
 typedef unsigned long XID;
@@ -387,7 +387,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     int scr = fDefScr(dpy);
     Window root = fRoot(dpy, scr);
     Window win = fCreateWin(dpy, root, 120, 120, (unsigned int)W, (unsigned int)H, 0, 0x09090Bul, 0x09090Bul);
-    fStoreName(dpy, win, "BloodDesk v3.0 — Linux Desktop Host");
+    fStoreName(dpy, win, "BloodDesk v3.2 — Linux Desktop Host");
     fSelectInput(dpy, win, BD_EXPOSE_MASK | BD_BUTTON_MASK | BD_STRUCT_MASK);
 
     Atom wm_del = fIntern ? fIntern(dpy, "WM_DELETE_WINDOW", 0) : 0;
@@ -443,7 +443,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         // Header bar + crimson drop emblem
         fSetFg(dpy, gc, 0xD9143Aul); fFillRect(dpy, win, gc, 28, 20, 12, 24);
         fSetFg(dpy, gc, 0xFF3358ul); fFillRect(dpy, win, gc, 40, 24, 6, 16);
-        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 58, 37, "BloodDesk v3.0", 14);
+        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 58, 37, "BloodDesk v3.2", 14);
 
         // Live status badge
         fSetFg(dpy, gc, st.running ? 0x163826ul : 0x26141Aul);
