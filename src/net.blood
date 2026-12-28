@@ -461,7 +461,7 @@ pub fn run_host(
     } else {
         let banner = """
 ====================================================================
-  BloodDesk v1.2.0 LIVE (BDK1 · X25519+AES-256-GCM E2EE · 120 FPS)
+  BloodDesk v2.0.0 LIVE (BloodRTC WebRTC+ULPFEC · BDU1 RS-FEC · 120 FPS)
 --------------------------------------------------------------------
   Device ID   : $device_id_label (persistent)
   Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (DXGI->NV12 GPU H.264)
@@ -515,6 +515,8 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
                                 has_wan,
                                 sz.width,
                                 sz.height,
+                                lan_text,
+                                ts_ip,
                                 mut guard,
                             )
                         }
@@ -558,6 +560,8 @@ priv fn serve_ws_session(
     default_wan: bool,
     init_w: u32,
     init_h: u32,
+    lan_ip_str: str,
+    ts_ip_str: str,
     mut guard: AuthGuard,
 ) needs {
     std.sys.Net,
@@ -659,6 +663,7 @@ priv fn serve_ws_session(
     defer blooddesk.platform.DeskPlatform.udp_close()
 
     let gf = blooddesk.fec.Gf256.new()
+    let rtc = blooddesk.webrtc.WebRtcSession.new_inactive()
     let udp_active = false
     let udp_token: u32 = 0
     let udp_peer_ip: u32 = 0
@@ -1030,6 +1035,8 @@ priv fn serve_ws_session(
                                             need_sharpen = false
                                             if q == 0 {
                                                 h264_active = false
+                                                rtc.active = false
+                                                rtc.ready = false
                                                 force_keyframe_opt(mut enc_opt)
                                             } else {
                                                 h264_w = compute_h264_w(full_w, full_h, q)
@@ -1081,6 +1088,39 @@ priv fn serve_ws_session(
                                             force_h264_key = true
                                         }
                                     }
+                                    .WebRtcOffer => {
+                                        if sess.can_receive_frames() && pl.len > 0 {
+                                            let offer_s = std.text.from_utf8_slice(pl) ?? ""
+                                            let cands: Vec<str> = []
+                                            if !lan_ip_str.is_empty() && lan_ip_str != "127.0.0.1" {
+                                                cands.push(lan_ip_str.clone())
+                                            }
+                                            if !ts_ip_str.is_empty() && ts_ip_str != lan_ip_str {
+                                                cands.push(ts_ip_str.clone())
+                                            }
+                                            cands.push("127.0.0.1")
+                                            match rtc.init_from_offer(offer_s, cands) {
+                                                .Some(ans_sdp) => {
+                                                    udp_active = false
+                                                    udp_token = 0
+                                                    if quality == 0 { quality = 1 }
+                                                    if h264_bitrate > 5_500_000 { h264_bitrate = 5_500_000 }
+                                                    if !h264_active {
+                                                        h264_w = compute_h264_w(full_w, full_h, quality)
+                                                        h264_h = compute_h264_h(full_w, full_h, quality)
+                                                        h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                    }
+                                                    let ab = std.bytes.of_str(ans_sdp)
+                                                    if !send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .WebRtcAnswer, 0, ctrl_seq, ab.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out) {
+                                                        alive = false
+                                                        break
+                                                    }
+                                                    ctrl_seq += 1
+                                                }
+                                                .None => {}
+                                            }
+                                        }
+                                    }
                                     .FileOffer => {
                                         if sess.can_inject_input() {
                                             let offer = try blooddesk.proto.decode_file_offer(pl)
@@ -1123,8 +1163,27 @@ priv fn serve_ws_session(
             }
         }
 
-        // 1b. Drain incoming non-blocking UDP peer Hello / FrameAck / KeyReq datagrams (zero HoL!).
-        if alive && udp_token != 0 {
+        // 1b. Drain incoming non-blocking UDP datagrams: BloodRTC (STUN/DTLS/SRTCP) OR BDU1 native RS-FEC!
+        if alive && rtc.active {
+            let rtc_reads: u32 = 0
+            while rtc_reads < 64 {
+                let (un, uip, upt) = blooddesk.platform.DeskPlatform.udp_recv(mut udp_rx)
+                if un <= 0 { break }
+                rtc_reads += 1
+                last_rx_ns = std.perf.now_ns()
+                let was_ready = rtc.ready
+                rtc.on_udp_packet(udp_rx.view_of()[0..un.to_u64()], uip, upt)
+                if !was_ready && rtc.ready {
+                    force_h264_key = true
+                    h264_since_key = 0
+                }
+            }
+            rtc.tick()
+            if rtc.force_key {
+                force_h264_key = true
+                rtc.force_key = false
+            }
+        } else if alive && udp_token != 0 {
             let udp_reads: u32 = 0
             while udp_reads < 64 {
                 let (un, uip, upt) = blooddesk.platform.DeskPlatform.udp_recv(mut udp_rx)
@@ -1233,14 +1292,15 @@ priv fn serve_ws_session(
         let ack_timeout_ms: u64 = if min_rtt_ms + 180 > 300 { min_rtt_ms + 180 } else { 300 }
         let ack_timed_out = last_video_send_ns == 0 || (now_loop > last_video_send_ns && (now_loop - last_video_send_ns) >= ack_timeout_ms * 1_000_000)
         let due_for_frame = next_frame_ns == 0 || now_loop >= next_frame_ns
-        let can_send_video = due_for_frame && (in_flight < max_in_flight || ack_timed_out)
+        let can_send_video = due_for_frame && (rtc.ready || in_flight < max_in_flight || ack_timed_out)
         let sent_frame_this_tick = false
 
         if alive && sess.can_receive_frames() && can_send_video {
             let t0 = std.perf.now_ns()
             if h264_active && quality != 0 {
                 // Fast 1-pass direct DXGI BGRA -> NV12 -> GPU H.264 (zero 20 MB RGBA copy!).
-                let want_key = force_h264_key || h264_since_key >= 180
+                let key_int: u32 = if rtc.ready { 300 } else { 180 }
+                let want_key = force_h264_key || h264_since_key >= key_int
                 let (n1, f1) = blooddesk.platform.DeskPlatform.h264_capture_and_encode(
                     want_key,
                     h264_bitrate,
@@ -1264,35 +1324,39 @@ priv fn serve_ws_session(
                     }
                 }
                 if n_bytes > 0 {
-                    tile_payload.clear()
                     let nal_len = n_bytes.to_u64()
-                    tile_payload.push_u16_le(h264_w.to_u16())
-                    tile_payload.push_u16_le(h264_h.to_u16())
-                    tile_payload.push_byte(hflags)
-                    tile_payload.push_byte(0)
-                    tile_payload.push_u32_le(nal_len.to_u32())
-                    tile_payload.push_bytes(jpeg_scratch.view_of()[0..nal_len])
-
                     let vid_seq = sent_video_id + 1
                     let sent_via_udp = false
-                    if udp_active && udp_peer_port != 0 && (e2ee_ch is .Some(_)) {
-                        sent_via_udp = send_udp_fec_video(
-                            gf,
-                            udp_peer_ip,
-                            udp_peer_port,
-                            udp_token,
-                            hflags,
-                            vid_seq,
-                            udp_loss_permille,
-                            mut e2ee_ch,
-                            e2ee_aad.view_of(),
-                            tile_payload.view_of(),
-                            mut bdk_frame,
-                            mut enc_tmp,
-                            mut fec_parity,
-                            mut udp_pad,
-                            mut udp_pkt,
-                        )
+                    if rtc.ready {
+                        rtc.send_h264_frame(jpeg_scratch.view_of()[0..nal_len], (hflags & 1) != 0)
+                        sent_via_udp = true
+                    } else {
+                        tile_payload.clear()
+                        tile_payload.push_u16_le(h264_w.to_u16())
+                        tile_payload.push_u16_le(h264_h.to_u16())
+                        tile_payload.push_byte(hflags)
+                        tile_payload.push_byte(0)
+                        tile_payload.push_u32_le(nal_len.to_u32())
+                        tile_payload.push_bytes(jpeg_scratch.view_of()[0..nal_len])
+                        if udp_active && udp_peer_port != 0 && (e2ee_ch is .Some(_)) {
+                            sent_via_udp = send_udp_fec_video(
+                                gf,
+                                udp_peer_ip,
+                                udp_peer_port,
+                                udp_token,
+                                hflags,
+                                vid_seq,
+                                udp_loss_permille,
+                                mut e2ee_ch,
+                                e2ee_aad.view_of(),
+                                tile_payload.view_of(),
+                                mut bdk_frame,
+                                mut enc_tmp,
+                                mut fec_parity,
+                                mut udp_pad,
+                                mut udp_pkt,
+                            )
+                        }
                     }
                     if !sent_via_udp {
                         let ok = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .H264Frame, hflags, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
@@ -1463,7 +1527,12 @@ priv fn serve_ws_session(
     }
     if sess.can_receive_frames() {
         let _d: bool = try {
-            std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Viewer disconnected\n").view_of())?
+            let msg = if rtc.active {
+                "[blooddesk] Viewer disconnected (rtc rtcp_ok=${rtc.stat_rtcp_ok} rtcp_fail=${rtc.stat_rtcp_fail} nack_hit=${rtc.stat_nack_hit} nack_miss=${rtc.stat_nack_miss} pli=${rtc.stat_pli} fec_tx=${rtc.stat_fec_tx} max_fpkts=${rtc.stat_max_fpkts})\n"
+            } else {
+                "[blooddesk] Viewer disconnected\n"
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
             true
         } catch {
             std.sys.IoError { .. } => false

@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <dlfcn.h>
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -631,4 +632,53 @@ int32_t bd_udp_recv(uint8_t *dst, size_t cap, uint32_t *out_ip_be, uint16_t *out
     if (out_ip_be) *out_ip_be = from.sin_addr.s_addr;
     if (out_port)  *out_port  = ntohs(from.sin_port);
     return (int32_t)rc;
+}
+
+// ---- Ephemeral NIST P-256 ECDSA keypair + DER signing for BloodRTC DTLS 1.2 (runtime dlopen libcrypto) ----
+typedef void *(*fn_EC_KEY_new_by_curve_name)(int nid);
+typedef int (*fn_EC_KEY_generate_key)(void *key);
+typedef const void *(*fn_EC_KEY_get0_group)(const void *key);
+typedef const void *(*fn_EC_KEY_get0_public_key)(const void *key);
+typedef size_t (*fn_EC_POINT_point2oct)(const void *grp, const void *pt, int form, unsigned char *buf, size_t len, void *ctx);
+typedef int (*fn_ECDSA_sign)(int type, const unsigned char *dgst, int dlen, unsigned char *sig, unsigned int *siglen, void *eckey);
+
+static void *g_p256_ec = NULL;
+static fn_ECDSA_sign g_ecdsa_sign = NULL;
+static uint8_t g_p256_pub[65];
+static int g_p256_ready = 0;
+
+int32_t bd_p256_init(uint8_t *out_pub65, size_t cap) {
+    if (!out_pub65 || cap < 65u) return -1;
+    if (g_p256_ready) {
+        memcpy(out_pub65, g_p256_pub, 65u);
+        return 65;
+    }
+    void *lib = dlopen("libcrypto.so.3", RTLD_LAZY);
+    if (!lib) lib = dlopen("libcrypto.so.1.1", RTLD_LAZY);
+    if (!lib) lib = dlopen("libcrypto.dylib", RTLD_LAZY);
+    if (!lib) return -2;
+
+    fn_EC_KEY_new_by_curve_name f_new = (fn_EC_KEY_new_by_curve_name)dlsym(lib, "EC_KEY_new_by_curve_name");
+    fn_EC_KEY_generate_key f_gen = (fn_EC_KEY_generate_key)dlsym(lib, "EC_KEY_generate_key");
+    fn_EC_KEY_get0_group f_grp = (fn_EC_KEY_get0_group)dlsym(lib, "EC_KEY_get0_group");
+    fn_EC_KEY_get0_public_key f_pub = (fn_EC_KEY_get0_public_key)dlsym(lib, "EC_KEY_get0_public_key");
+    fn_EC_POINT_point2oct f_oct = (fn_EC_POINT_point2oct)dlsym(lib, "EC_POINT_point2oct");
+    g_ecdsa_sign = (fn_ECDSA_sign)dlsym(lib, "ECDSA_sign");
+    if (!f_new || !f_gen || !f_grp || !f_pub || !f_oct || !g_ecdsa_sign) return -3;
+
+    void *ec = f_new(415); // NID_X9_62_prime256v1 (NIST P-256)
+    if (!ec || !f_gen(ec)) return -4;
+    size_t n = f_oct(f_grp(ec), f_pub(ec), 4 /* POINT_CONVERSION_UNCOMPRESSED */, g_p256_pub, 65u, NULL);
+    if (n != 65u) return -5;
+    g_p256_ec = ec;
+    g_p256_ready = 1;
+    memcpy(out_pub65, g_p256_pub, 65u);
+    return 65;
+}
+
+int32_t bd_p256_sign(const uint8_t *hash32, size_t hash_len, uint8_t *der_out, size_t cap) {
+    if (!g_p256_ready || !g_p256_ec || !g_ecdsa_sign || !hash32 || hash_len != 32u || !der_out || cap < 80u) return -1;
+    unsigned int slen = (unsigned int)cap;
+    if (!g_ecdsa_sign(0, hash32, 32, der_out, &slen, g_p256_ec)) return -2;
+    return (int32_t)slen;
 }

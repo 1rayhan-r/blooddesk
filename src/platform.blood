@@ -90,6 +90,8 @@ extern service NativeHost {
     fn udp_send(dst_ip_be: u32, dst_port: u16, @ptr data: [u8], len: u64) -> i32 = "bd_udp_send"
     fn udp_recv(@ptr mut dst: [u8], cap: u64, @ptr mut out_ip: [u32], @ptr mut out_port: [u16]) -> i32 = "bd_udp_recv"
     fn udp_close() = "bd_udp_close"
+    fn p256_init(@ptr mut pub65: [u8], cap: u64) -> i32 = "bd_p256_init"
+    fn p256_sign(@ptr hash32: [u8], hash_len: u64, @ptr mut der_out: [u8], cap: u64) -> i32 = "bd_p256_sign"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -147,6 +149,8 @@ pub service DeskPlatform {
     fn udp_send(dst_ip_be: u32, dst_port: u16, data: [u8]) -> i32
     fn udp_recv(mut dst: Vec<u8>) -> (i32, u32, u16)
     fn udp_close()
+    fn p256_init(mut pub65: Vec<u8>) -> bool
+    fn p256_sign(hash32: [u8], mut der_out: Vec<u8>) -> i32
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -379,6 +383,23 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn udp_close() {
         NativeHost.udp_close()
+    }
+
+    fn p256_init(mut pub65: Vec<u8>) -> bool {
+        if pub65.len() != 65 {
+            pub65.clear()
+            pub65.resize_u8(65, 0)
+        }
+        NativeHost.p256_init(mut pub65.items.slice_mut(0, 65), 65) == 65
+    }
+
+    fn p256_sign(hash32: [u8], mut der_out: Vec<u8>) -> i32 {
+        if hash32.len != 32 { return -1 }
+        if der_out.len() < 80 {
+            der_out.clear()
+            der_out.resize_u8(80, 0)
+        }
+        NativeHost.p256_sign(hash32, 32, mut der_out.items.slice_mut(0, 80), 80)
     }
 }
 

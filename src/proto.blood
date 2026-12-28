@@ -35,6 +35,8 @@ pub enum PacketKind {
     MonitorInfo
     AudioFrame
     UdpInfo
+    WebRtcOffer
+    WebRtcAnswer
     MouseMove
     MouseButton
     MouseWheel
@@ -147,6 +149,8 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .MonitorInfo => 16
         .AudioFrame => 17
         .UdpInfo => 18
+        .WebRtcOffer => 19
+        .WebRtcAnswer => 33
         .MouseMove => 20
         .MouseButton => 21
         .MouseWheel => 22
@@ -190,6 +194,8 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         16 => .MonitorInfo
         17 => .AudioFrame
         18 => .UdpInfo
+        19 => .WebRtcOffer
+        33 => .WebRtcAnswer
         20 => .MouseMove
         21 => .MouseButton
         22 => .MouseWheel

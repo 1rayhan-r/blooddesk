@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <mmsystem.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -853,4 +854,68 @@ int32_t bd_udp_recv(uint8_t *dst, size_t cap, uint32_t *out_ip_be, uint16_t *out
     if (out_ip_be) *out_ip_be = from.sin_addr.s_addr;
     if (out_port)  *out_port  = ntohs(from.sin_port);
     return (int32_t)rc;
+}
+
+// ---- Ephemeral NIST P-256 ECDSA keypair + DER signing for BloodRTC DTLS 1.2 (Windows CNG, 0 deps) ----
+static BCRYPT_ALG_HANDLE g_p256_alg = NULL;
+static BCRYPT_KEY_HANDLE g_p256_key = NULL;
+static uint8_t           g_p256_pub[65];
+static int               g_p256_ready = 0;
+
+int32_t bd_p256_init(uint8_t *out_pub65, size_t cap) {
+    if (!out_pub65 || cap < 65u) return -1;
+    if (g_p256_ready) {
+        memcpy(out_pub65, g_p256_pub, 65u);
+        return 65;
+    }
+    if (!g_p256_alg) {
+        if (BCryptOpenAlgorithmProvider(&g_p256_alg, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0) != 0) return -2;
+    }
+    if (g_p256_key) { BCryptDestroyKey(g_p256_key); g_p256_key = NULL; }
+    if (BCryptGenerateKeyPair(g_p256_alg, &g_p256_key, 256, 0) != 0) return -3;
+    if (BCryptFinalizeKeyPair(g_p256_key, 0) != 0) {
+        BCryptDestroyKey(g_p256_key); g_p256_key = NULL;
+        return -4;
+    }
+    uint8_t blob[128];
+    ULONG cb = 0;
+    if (BCryptExportKey(g_p256_key, NULL, BCRYPT_ECCPUBLIC_BLOB, blob, sizeof(blob), &cb, 0) != 0 || cb < 72u) {
+        return -5;
+    }
+    g_p256_pub[0] = 0x04u;
+    memcpy(g_p256_pub + 1, blob + 8, 64u);
+    g_p256_ready = 1;
+    memcpy(out_pub65, g_p256_pub, 65u);
+    return 65;
+}
+
+static size_t der_encode_uint32b(const uint8_t in[32], uint8_t *out) {
+    size_t s = 0;
+    while (s < 31u && in[s] == 0u) s++;
+    int pad = (in[s] & 0x80u) != 0u ? 1 : 0;
+    size_t len = (32u - s) + (size_t)pad;
+    out[0] = 0x02u;
+    out[1] = (uint8_t)len;
+    size_t p = 2u;
+    if (pad) out[p++] = 0x00u;
+    memcpy(out + p, in + s, 32u - s);
+    return p + (32u - s);
+}
+
+int32_t bd_p256_sign(const uint8_t *hash32, size_t hash_len, uint8_t *der_out, size_t cap) {
+    if (!g_p256_ready || !g_p256_key || !hash32 || hash_len != 32u || !der_out || cap < 80u) return -1;
+    uint8_t raw[64];
+    ULONG cb = 0;
+    if (BCryptSignHash(g_p256_key, NULL, (PUCHAR)hash32, 32u, raw, sizeof(raw), &cb, 0) != 0 || cb != 64u) {
+        return -2;
+    }
+    uint8_t body[80];
+    size_t rlen = der_encode_uint32b(raw, body);
+    size_t slen = der_encode_uint32b(raw + 32, body + rlen);
+    size_t total = rlen + slen;
+    if (2u + total > cap) return -3;
+    der_out[0] = 0x30u;
+    der_out[1] = (uint8_t)total;
+    memcpy(der_out + 2, body, total);
+    return (int32_t)(2u + total);
 }

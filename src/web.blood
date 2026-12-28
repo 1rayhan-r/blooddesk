@@ -208,11 +208,12 @@ pub fn viewer_html(
     flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
     background: #06070a; overflow: hidden;
   }
-  canvas {
+  canvas, #rtcVideo {
     max-width: 100%; max-height: 100%; object-fit: contain;
     cursor: default; touch-action: none; outline: none; background: #06070a;
   }
-  canvas.scale-actual { max-width: none; max-height: none; }
+  canvas.scale-actual, #rtcVideo.scale-actual { max-width: none; max-height: none; }
+  #rtcVideo { display: none; }
   main.scroll-stage { overflow: auto; align-items: flex-start; justify-content: flex-start; }
   #kbTrap { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
 
@@ -444,6 +445,7 @@ pub fn viewer_html(
 
 <main id="stage">
   <canvas id="screen" tabindex="0" width="$screen_w" height="$screen_h"></canvas>
+  <video id="rtcVideo" tabindex="0" autoplay playsinline muted></video>
   <input id="kbTrap" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Entrada de teclado móvil" />
   <div id="overlay">
     <div class="card">
@@ -491,6 +493,7 @@ pub fn viewer_html(
 (() => {
   const stage = document.getElementById('stage');
   const canvas = document.getElementById('screen');
+  const rtcVideo = document.getElementById('rtcVideo');
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
   const overlay = document.getElementById('overlay');
   const dockWrap = document.getElementById('dockWrap');
@@ -550,20 +553,20 @@ pub fn viewer_html(
     document.getElementById('copyPairBtn').textContent = t.copyCode;
     document.querySelector('#qrDialog form button').textContent = t.close;
   }
-  document.getElementById('langBtn').onclick = () => {
-    curLang = LANG_LIST[(LANG_LIST.indexOf(curLang) + 1) % LANG_LIST.length];
-    localStorage.setItem('bdk_lang', curLang);
-    applyLang();
-  };
-  applyLang();
-
-  let ws = null, pingTimer = 0, toastTimer = 0;
+  let ws = null, pc = null, rtcActive = false, rtcPrevBytes = 0, pingTimer = 0, toastTimer = 0;
   let allowControl = true, actualScale = false, audioOn = false;
   let monCount = 1, activeMon = 0, nextXferId = 1;
   let challengeNonce = null, challengeSalt = '';
   let frames = 0, bytesRx = 0, lastStat = performance.now();
   let lastMoveSent = 0, decoding = false, pendingFrame = null;
   let qualMode = location.protocol === 'https:' ? 2 : 1;
+
+  document.getElementById('langBtn').onclick = () => {
+    curLang = LANG_LIST[(LANG_LIST.indexOf(curLang) + 1) % LANG_LIST.length];
+    localStorage.setItem('bdk_lang', curLang);
+    applyLang();
+  };
+  applyLang();
 
   // Compact pure-JS FIPS 180-4 SHA-256 (works on both HTTPS and plain HTTP LAN origins for zero-plaintext Challenge-Response!)
   function sha256Bytes(msg) {
@@ -750,6 +753,7 @@ pub fn viewer_html(
   scaleBtn.onclick = () => {
     actualScale = !actualScale;
     canvas.classList.toggle('scale-actual', actualScale);
+    rtcVideo.classList.toggle('scale-actual', actualScale);
     stage.classList.toggle('scroll-stage', actualScale);
     scaleBtn.textContent = actualScale ? '1:1' : T().fit;
   };
@@ -765,6 +769,8 @@ pub fn viewer_html(
       qualMode = Number(b.dataset.q);
       syncQualUI();
       sendPacket(26, new Uint8Array([qualMode]));
+      if (qualMode === 0) stopBloodRtc();
+      else if (!pc) startBloodRtc();
       closePop('viewPop');
       showToast([T().q0, T().q1, T().q2][qualMode]);
     };
@@ -917,6 +923,70 @@ pub fn viewer_html(
     const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, performance.now(), true); sendPacket(40, b);
   }
 
+  function stopBloodRtc() {
+    if (pc) { try { pc.close(); } catch {} pc = null; }
+    rtcActive = false;
+    rtcPrevBytes = 0;
+    rtcVideo.srcObject = null;
+    rtcVideo.style.display = 'none';
+    canvas.style.display = '';
+  }
+
+  async function startBloodRtc() {
+    if (typeof RTCPeerConnection === 'undefined' || qualMode === 0) return;
+    stopBloodRtc();
+    try {
+      const peer = new RTCPeerConnection({ iceServers: [] });
+      pc = peer;
+      peer.addTransceiver('video', { direction: 'recvonly' });
+      peer.ontrack = (ev) => {
+        if (pc !== peer) return;
+        const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+        rtcVideo.srcObject = stream;
+        rtcVideo.play().catch(() => {});
+        const activate = () => {
+          if (pc !== peer || rtcActive) return;
+          rtcActive = true;
+          canvas.style.display = 'none';
+          rtcVideo.style.display = 'block';
+          rtcVideo.focus();
+          if (rtcVideo.requestVideoFrameCallback) {
+            const onVf = () => {
+              if (!rtcActive || pc !== peer) return;
+              frames++;
+              const now = performance.now();
+              if (now - lastStat >= 1000) {
+                fpsEl.textContent = String(frames);
+                frames = 0; lastStat = now;
+                peer.getStats().then((st) => {
+                  st.forEach((r) => {
+                    if (r.type === 'inbound-rtp' && r.kind === 'video') {
+                      const d = Math.max(0, (r.bytesReceived || 0) - rtcPrevBytes);
+                      rtcPrevBytes = r.bytesReceived || 0;
+                      bwEl.textContent = String(Math.round(d / 1024));
+                    }
+                  });
+                }).catch(() => {});
+              }
+              rtcVideo.requestVideoFrameCallback(onVf);
+            };
+            rtcVideo.requestVideoFrameCallback(onVf);
+          }
+        };
+        rtcVideo.onloadeddata = activate;
+        rtcVideo.onplaying = activate;
+      };
+      peer.oniceconnectionstatechange = () => {
+        if (pc !== peer) return;
+        const st = peer.iceConnectionState;
+        if (st === 'failed' || st === 'closed') stopBloodRtc();
+      };
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+      if (pc === peer && offer.sdp) sendPacket(19, new TextEncoder().encode(offer.sdp));
+    } catch { stopBloodRtc(); }
+  }
+
   function connect() {
     errEl.textContent = '';
     if (ws && ws.readyState === 1 && challengeNonce) { sendChallengeAuth(); return; }
@@ -942,6 +1012,10 @@ pub fn viewer_html(
         dot.classList.remove('err'); dot.classList.add('live');
         canvas.focus(); sendPing();
         clearInterval(pingTimer); pingTimer = setInterval(sendPing, 2000);
+        startBloodRtc();
+      } else if (kind === 33 && plen > 0 && pc) {
+        const ansSdp = new TextDecoder().decode(new Uint8Array(ev.data, 16, plen));
+        pc.setRemoteDescription({ type: 'answer', sdp: ansSdp }).catch(() => { stopBloodRtc(); });
       } else if (kind === 6) {
         const msg = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
         errEl.textContent = msg === 'locked' ? T().locked : T().badPin;
@@ -972,6 +1046,7 @@ pub fn viewer_html(
     };
     ws.onclose = () => {
       clearInterval(pingTimer); dot.classList.remove('live');
+      stopBloodRtc();
       audioOn = false; audioBtn.classList.remove('on');
       dockWrap.classList.add('hidden-ui'); overlay.classList.remove('hidden');
     };
@@ -987,87 +1062,98 @@ pub fn viewer_html(
     connect();
   }
 
+  function activeSurf() { return rtcActive ? rtcVideo : canvas; }
+  function surfDims() {
+    if (rtcActive && rtcVideo.videoWidth > 0) return [rtcVideo.videoWidth, rtcVideo.videoHeight];
+    return [canvas.width, canvas.height];
+  }
   function mapCoords(e) {
-    const r = canvas.getBoundingClientRect();
+    const r = activeSurf().getBoundingClientRect();
+    const [w, h] = surfDims();
     return [
-      Math.max(0, Math.min(canvas.width - 1, Math.round((e.clientX - r.left) * canvas.width / r.width))),
-      Math.max(0, Math.min(canvas.height - 1, Math.round((e.clientY - r.top) * canvas.height / r.height)))
+      Math.max(0, Math.min(w - 1, Math.round((e.clientX - r.left) * w / r.width))),
+      Math.max(0, Math.min(h - 1, Math.round((e.clientY - r.top) * h / r.height))),
+      w, h
     ];
   }
-  canvas.addEventListener('mousemove', (e) => {
-    if (!allowControl) return;
-    const now = performance.now();
-    if (now - lastMoveSent < 10) return;
-    lastMoveSent = now;
-    const [x, y] = mapCoords(e);
-    const b = new Uint8Array(8), dv = new DataView(b.buffer);
-    dv.setUint16(0, x, true); dv.setUint16(2, y, true);
-    dv.setUint16(4, canvas.width, true); dv.setUint16(6, canvas.height, true);
-    sendPacket(20, b);
-  });
   function mapBtn(b) { return b === 2 ? 1 : (b === 1 ? 2 : 0); }
-  canvas.addEventListener('mousedown', (e) => { if (!allowControl) return; e.preventDefault(); canvas.focus(); sendPacket(21, new Uint8Array([mapBtn(e.button), 1])); });
-  canvas.addEventListener('mouseup', (e) => { if (!allowControl) return; e.preventDefault(); sendPacket(21, new Uint8Array([mapBtn(e.button), 0])); });
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-  canvas.addEventListener('wheel', (e) => {
-    if (!allowControl) return; e.preventDefault();
-    const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, e.deltaY > 0 ? -120 : 120, true); sendPacket(22, b);
-  }, { passive: false });
-  canvas.addEventListener('keydown', (e) => { if (!allowControl) return; e.preventDefault(); sendKey(e.keyCode || 0, true); });
-  canvas.addEventListener('keyup', (e) => { if (!allowControl) return; e.preventDefault(); sendKey(e.keyCode || 0, false); });
-
-  let tStart = 0, tMoved = false, tX = 0, tY = 0, t2X = 0, t2Y = 0, tPinch0 = 0, lpTimer = 0;
-  let webZoom = 1, webPanX = 0, webPanY = 0;
   function applyWebZoom() {
     if (webZoom <= 1.02) { webZoom = 1; webPanX = 0; webPanY = 0; }
-    canvas.style.transform = webZoom > 1 ? ('translate(' + webPanX + 'px,' + webPanY + 'px) scale(' + webZoom + ')') : '';
+    const tf = webZoom > 1 ? ('translate(' + webPanX + 'px,' + webPanY + 'px) scale(' + webZoom + ')') : '';
+    canvas.style.transform = tf;
+    rtcVideo.style.transform = tf;
   }
+  let tStart = 0, tMoved = false, tX = 0, tY = 0, t2X = 0, t2Y = 0, tPinch0 = 0, lpTimer = 0;
+  let webZoom = 1, webPanX = 0, webPanY = 0;
   document.getElementById('zInBtn').onclick = () => { webZoom = Math.min(5, +(webZoom * 1.4).toFixed(2)); applyWebZoom(); showToast('Zoom ' + webZoom.toFixed(1) + '×'); };
   document.getElementById('zOutBtn').onclick = () => { webZoom = Math.max(1, +(webZoom / 1.4).toFixed(2)); applyWebZoom(); showToast('Zoom ' + webZoom.toFixed(1) + '×'); };
   function sendMovePt(cx, cy) {
-    const r = canvas.getBoundingClientRect();
-    const x = Math.max(0, Math.min(canvas.width - 1, Math.round((cx - r.left) * canvas.width / r.width)));
-    const y = Math.max(0, Math.min(canvas.height - 1, Math.round((cy - r.top) * canvas.height / r.height)));
+    const r = activeSurf().getBoundingClientRect();
+    const [w, h] = surfDims();
+    const x = Math.max(0, Math.min(w - 1, Math.round((cx - r.left) * w / r.width)));
+    const y = Math.max(0, Math.min(h - 1, Math.round((cy - r.top) * h / r.height)));
     const b = new Uint8Array(8), dv = new DataView(b.buffer);
-    dv.setUint16(0, x, true); dv.setUint16(2, y, true); dv.setUint16(4, canvas.width, true); dv.setUint16(6, canvas.height, true);
+    dv.setUint16(0, x, true); dv.setUint16(2, y, true); dv.setUint16(4, w, true); dv.setUint16(6, h, true);
     sendPacket(20, b);
   }
-  canvas.addEventListener('touchstart', (e) => {
-    if (!allowControl) return; e.preventDefault(); clearTimeout(lpTimer);
-    if (e.touches.length === 1) {
-      const t = e.touches[0]; tStart = performance.now(); tMoved = false; tX = t.clientX; tY = t.clientY;
-      sendMovePt(t.clientX, t.clientY);
-      lpTimer = setTimeout(() => { if (!tMoved) { sendPacket(21, new Uint8Array([1, 1])); sendPacket(21, new Uint8Array([1, 0])); tMoved = true; } }, 450);
-    } else if (e.touches.length === 2) {
-      tMoved = true;
-      t2X = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
-      t2Y = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
-      tPinch0 = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-    }
-  }, { passive: false });
-  canvas.addEventListener('touchmove', (e) => {
-    if (!allowControl) return; e.preventDefault();
-    const now = performance.now();
-    if (e.touches.length === 1) {
-      const t = e.touches[0];
-      if (Math.hypot(t.clientX - tX, t.clientY - tY) > 8) { tMoved = true; clearTimeout(lpTimer); }
-      if (now - lastMoveSent >= 10) { lastMoveSent = now; sendMovePt(t.clientX, t.clientY); }
-    } else if (e.touches.length === 2) {
-      const mx = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
-      const my = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
-      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-      if (tPinch0 > 10 && Math.abs(d - tPinch0) > 6) { webZoom = Math.max(1, Math.min(5, webZoom * (d / tPinch0))); tPinch0 = d; applyWebZoom(); }
-      if (webZoom > 1.05) { webPanX += mx - t2X; webPanY += my - t2Y; t2X = mx; t2Y = my; applyWebZoom(); }
-      else if (Math.abs(my - t2Y) >= 12) {
-        const dy = my - t2Y; t2Y = my;
-        const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, dy > 0 ? 120 : -120, true); sendPacket(22, b);
+  for (const surf of [canvas, rtcVideo]) {
+    surf.addEventListener('mousemove', (e) => {
+      if (!allowControl) return;
+      const now = performance.now();
+      if (now - lastMoveSent < 10) return;
+      lastMoveSent = now;
+      const [x, y, w, h] = mapCoords(e);
+      const b = new Uint8Array(8), dv = new DataView(b.buffer);
+      dv.setUint16(0, x, true); dv.setUint16(2, y, true);
+      dv.setUint16(4, w, true); dv.setUint16(6, h, true);
+      sendPacket(20, b);
+    });
+    surf.addEventListener('mousedown', (e) => { if (!allowControl) return; e.preventDefault(); surf.focus(); sendPacket(21, new Uint8Array([mapBtn(e.button), 1])); });
+    surf.addEventListener('mouseup', (e) => { if (!allowControl) return; e.preventDefault(); sendPacket(21, new Uint8Array([mapBtn(e.button), 0])); });
+    surf.addEventListener('contextmenu', (e) => e.preventDefault());
+    surf.addEventListener('wheel', (e) => {
+      if (!allowControl) return; e.preventDefault();
+      const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, e.deltaY > 0 ? -120 : 120, true); sendPacket(22, b);
+    }, { passive: false });
+    surf.addEventListener('keydown', (e) => { if (!allowControl) return; e.preventDefault(); sendKey(e.keyCode || 0, true); });
+    surf.addEventListener('keyup', (e) => { if (!allowControl) return; e.preventDefault(); sendKey(e.keyCode || 0, false); });
+    surf.addEventListener('touchstart', (e) => {
+      if (!allowControl) return; e.preventDefault(); clearTimeout(lpTimer);
+      if (e.touches.length === 1) {
+        const t = e.touches[0]; tStart = performance.now(); tMoved = false; tX = t.clientX; tY = t.clientY;
+        sendMovePt(t.clientX, t.clientY);
+        lpTimer = setTimeout(() => { if (!tMoved) { sendPacket(21, new Uint8Array([1, 1])); sendPacket(21, new Uint8Array([1, 0])); tMoved = true; } }, 450);
+      } else if (e.touches.length === 2) {
+        tMoved = true;
+        t2X = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
+        t2Y = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
+        tPinch0 = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
       }
-    }
-  }, { passive: false });
-  canvas.addEventListener('touchend', () => {
-    clearTimeout(lpTimer);
-    if (allowControl && !tMoved && performance.now() - tStart < 450) { sendPacket(21, new Uint8Array([0, 1])); sendPacket(21, new Uint8Array([0, 0])); }
-  });
+    }, { passive: false });
+    surf.addEventListener('touchmove', (e) => {
+      if (!allowControl) return; e.preventDefault();
+      const now = performance.now();
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        if (Math.hypot(t.clientX - tX, t.clientY - tY) > 8) { tMoved = true; clearTimeout(lpTimer); }
+        if (now - lastMoveSent >= 10) { lastMoveSent = now; sendMovePt(t.clientX, t.clientY); }
+      } else if (e.touches.length === 2) {
+        const mx = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
+        const my = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
+        const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+        if (tPinch0 > 10 && Math.abs(d - tPinch0) > 6) { webZoom = Math.max(1, Math.min(5, webZoom * (d / tPinch0))); tPinch0 = d; applyWebZoom(); }
+        if (webZoom > 1.05) { webPanX += mx - t2X; webPanY += my - t2Y; t2X = mx; t2Y = my; applyWebZoom(); }
+        else if (Math.abs(my - t2Y) >= 12) {
+          const dy = my - t2Y; t2Y = my;
+          const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, dy > 0 ? 120 : -120, true); sendPacket(22, b);
+        }
+      }
+    }, { passive: false });
+    surf.addEventListener('touchend', () => {
+      clearTimeout(lpTimer);
+      if (allowControl && !tMoved && performance.now() - tStart < 450) { sendPacket(21, new Uint8Array([0, 1])); sendPacket(21, new Uint8Array([0, 0])); }
+    });
+  }
   kbTrap.addEventListener('keydown', (e) => {
     if (!allowControl) return;
     if (e.key === 'Backspace' || e.key === 'Enter') { const vk = e.key === 'Backspace' ? 8 : 13; sendKey(vk, true); sendKey(vk, false); }

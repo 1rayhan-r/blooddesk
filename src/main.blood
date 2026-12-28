@@ -170,20 +170,20 @@ priv fn print_info() needs {
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v1.3.0 (written in Blood · UDP+RS-FEC · Windows GUI + Linux + Android)
+BloodDesk v2.0.0 (written in Blood · BloodRTC WebRTC+ULPFEC · BDU1 RS-FEC)
   Device ID      : $id_str (persistent Ed25519 identity)
   Ed25519 PubKey : $pk_hex
   Unattended Auth: $has_pass
-  Wire Security  : X25519 + Challenge-Response + AES-256-GCM E2EE (ML-KEM-768 ready)
+  Wire Security  : DTLS 1.2 + SRTP-GCM (Browser) · X25519 + AES-256-GCM (Native)
   Display        : $mon
-  Wire Protocol  : BDK1 (16B header · 120 FPS GPU H.264 · Multi-Monitor · Audio · Files)
+  Wire Protocol  : BloodRTC (WebRTC + RED/ULPFEC + NACK) · BDU1 (UDP+RS-FEC) · BDK1 (16B)
 """
     std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v1.3.0 — 120 FPS, E2EE UDP+FEC remote desktop written in Blood
+BloodDesk v2.0.0 — 120 FPS WebRTC (BloodRTC+ULPFEC) & UDP+RS-FEC remote desktop in Blood
 
 USAGE:
   blooddesk [ui]
