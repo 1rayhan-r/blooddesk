@@ -612,6 +612,10 @@ public final class BdkClient {
                     statStart = now;
                 }
             }
+        } catch (java.net.UnknownHostException e) {
+            if (running && !userDisconnected) reason = "DNS not found: " + host;
+        } catch (java.net.SocketTimeoutException e) {
+            if (running && !userDisconnected) reason = "Timeout: " + host + ":" + port;
         } catch (Exception e) {
             if (running && !userDisconnected) {
                 reason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();

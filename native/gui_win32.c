@@ -45,7 +45,7 @@
 #define WM_UPD_READY    (WM_USER + 3)
 #define WM_UPD_DONE     (WM_USER + 4)
 
-#define BD_CUR_VERSION  "3.1.0"
+#define BD_CUR_VERSION  "3.1.1"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 // ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
@@ -1044,16 +1044,18 @@ static DWORD WINAPI wait_wan_dns_thread(LPVOID param) {
     snprintf(host, sizeof(host), "%s", g_app.wan_host);
     WSADATA wsa;
     int wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    int resolved = 0;
     Sleep(2000);
-    for (int i = 0; i < 18; i++) {
+    for (int i = 0; i < 30; i++) {
         if (wsa_ok && (dns_a_live(host, htonl(0x01010101u)) || dns_a_live(host, htonl(0x08080808u)))) {
+            resolved = 1;
             Sleep(1500);
             break;
         }
         Sleep(1000);
     }
     if (wsa_ok) WSACleanup();
-    if (IsWindow(target)) PostMessageW(target, WM_WAN_LIVE, 0, 0);
+    if (IsWindow(target)) PostMessageW(target, WM_WAN_LIVE, (WPARAM)resolved, 0);
     return 0;
 }
 
@@ -1816,8 +1818,15 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_WAN_LIVE:
             g_app.wan_connecting = 0;
-            g_app.wan_ready = 1;
-            start_host_process();
+            if (wp == 1) {
+                g_app.wan_ready = 1;
+                start_host_process();
+            } else {
+                // Keep host on working LAN / Tailscale QR instead of advertising an unresolved tunnel host.
+                g_app.wan_ready = 0;
+                g_app.wan_registered = 0;
+                g_app.wan_host[0] = '\0';
+            }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_UPD_READY:

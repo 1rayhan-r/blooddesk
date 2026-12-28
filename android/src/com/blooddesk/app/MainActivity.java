@@ -1788,7 +1788,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     public void onAuthReject(final String reason) {
         runOnUiThread(() -> {
             cancelReconnect();
-            disconnectToHome(I18n.t("PIN incorrecto o sesión bloqueada.", reason));
+            String base = I18n.t("PIN incorrecto o sesión bloqueada.", "Invalid PIN or session locked.");
+            String detail = (reason != null && !reason.isEmpty()) ? ("\n(" + reason + ")") : "";
+            disconnectToHome(base + detail);
         });
     }
 
@@ -1898,7 +1900,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                 };
                 uiHandler.postDelayed(pendingReconnectTask, delayMs);
             } else {
-                disconnectToHome(I18n.t("Conexión perdida. Comprueba BloodDesk en tu PC.", reason));
+                String base = I18n.t("Conexión perdida. Comprueba BloodDesk en tu PC.", "Connection lost. Check BloodDesk on your PC.");
+                String detail = (reason != null && !reason.isEmpty()) ? ("\n(" + reason + ")") : "";
+                disconnectToHome(base + detail);
             }
         });
     }
