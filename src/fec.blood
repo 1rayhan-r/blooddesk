@@ -23,6 +23,7 @@ pub const UDP_KIND_KEY_REQ: u8 = 3
 pub struct Gf256 {
     pub exp: [u8; 512]
     pub log: [u8; 256]
+    pub mul_tbl: Vec<u8>
 }
 
 pub fn Gf256.new() -> Gf256 {
@@ -40,14 +41,21 @@ pub fn Gf256.new() -> Gf256 {
         }
         exp[510] = exp[0]
         exp[511] = exp[1]
-        Gf256 { exp, log }
+        // Precompute full 256x256 GF(256) multiplication table once (64 KB) for zero inner table rebuilds.
+        let mul_tbl: Vec<u8> = Vec.filled<u8>(65_536, 0)
+        for a in 1..256 {
+            let la = log[a].to_u64()
+            let row = a * 256
+            for b in 1..256 {
+                mul_tbl[row + b] = exp[la + log[b].to_u64()]
+            }
+        }
+        Gf256 { exp, log, mul_tbl }
     }
 
-pub fn Gf256.mul(gf: Gf256, a: u8, b: u8) -> u8 {
-        if a == 0 || b == 0 { return 0 }
-        let idx = gf.log[a.to_u64()].to_u64() + gf.log[b.to_u64()].to_u64()
-        gf.exp[idx]
-    }
+priv fn gf_mul(gf: Gf256, a: u8, b: u8) -> u8 {
+    gf.mul_tbl[a.to_u64() * 256 + b.to_u64()]
+}
 
 pub fn Gf256.inv(gf: Gf256, a: u8) -> u8 {
         if a == 0 { return 0 }
@@ -73,15 +81,13 @@ pub fn Gf256.encode_parity(
         }
         if k == 0 || m == 0 || shard_len == 0 { return }
 
-        let mul_row: [u8; 256] = [0; 256]
+        let tbl = gf.mul_tbl.view_of()
         for p in 0..m {
             let pout_off = p * shard_len
             for i in 0..k {
                 let coeff = gf.inv(((k + p) ^ i).to_u8())
                 if coeff == 0 { continue }
-                for v in 0..256 {
-                    mul_row[v] = gf.mul(coeff, v.to_u8())
-                }
+                let row = coeff.to_u64() * 256
                 let src_off = i * shard_len
                 let avail = if src_off < src.len {
                     let rem = src.len - src_off
@@ -90,7 +96,7 @@ pub fn Gf256.encode_parity(
                     0
                 }
                 for b in 0..avail {
-                    parity_out[pout_off + b] = parity_out[pout_off + b] ^ mul_row[src[src_off + b].to_u64()]
+                    parity_out[pout_off + b] = parity_out[pout_off + b] ^ tbl[row + src[src_off + b].to_u64()]
                 }
             }
         }
@@ -173,8 +179,8 @@ priv fn rs_reconstruct(
             let scale = gf.inv(mat[col * k + col])
             if scale != 1 {
                 for j in 0..k {
-                    mat[col * k + j] = gf.mul(mat[col * k + j], scale)
-                    inv_m[col * k + j] = gf.mul(inv_m[col * k + j], scale)
+                    mat[col * k + j] = gf_mul(gf, mat[col * k + j], scale)
+                    inv_m[col * k + j] = gf_mul(gf, inv_m[col * k + j], scale)
                 }
             }
             for r in 0..k {
@@ -182,14 +188,14 @@ priv fn rs_reconstruct(
                 let factor = mat[r * k + col]
                 if factor == 0 { continue }
                 for j in 0..k {
-                    mat[r * k + j] = mat[r * k + j] ^ gf.mul(factor, mat[col * k + j])
-                    inv_m[r * k + j] = inv_m[r * k + j] ^ gf.mul(factor, inv_m[col * k + j])
+                    mat[r * k + j] = mat[r * k + j] ^ gf_mul(gf, factor, mat[col * k + j])
+                    inv_m[r * k + j] = inv_m[r * k + j] ^ gf_mul(gf, factor, inv_m[col * k + j])
                 }
             }
         }
 
         // Reconstruct each data shard: copy intact shards directly, linearly combine missing shards via `inv_m`.
-        let mul_row: [u8; 256] = [0; 256]
+        let tbl = gf.mul_tbl.view_of()
         for i in 0..k {
             let dst_off = i * shard_len
             if present[i] {
@@ -199,10 +205,10 @@ priv fn rs_reconstruct(
                 for r in 0..k {
                     let coeff = inv_m[i * k + r]
                     if coeff == 0 { continue }
-                    for v in 0..256 { mul_row[v] = gf.mul(coeff, v.to_u8()) }
+                    let row = coeff.to_u64() * 256
                     let src_off = pick[r] * shard_len
                     for b in 0..shard_len {
-                        out[dst_off + b] = out[dst_off + b] ^ mul_row[shards_flat[src_off + b].to_u64()]
+                        out[dst_off + b] = out[dst_off + b] ^ tbl[row + shards_flat[src_off + b].to_u64()]
                     }
                 }
             }

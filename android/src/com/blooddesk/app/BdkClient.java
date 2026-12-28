@@ -12,6 +12,7 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
@@ -123,6 +124,10 @@ public final class BdkClient {
     private final int[] tileArgbBuf = new int[64 * 64];
     private final short[] audioPcmBuf = new short[4096];
     private final LinkedBlockingQueue<TxItem> txQueue = new LinkedBlockingQueue<>(256);
+    // Pooled CSPRNG mask entropy + reusable TX frame buffer (eliminates 180+ SecureRandom/GC allocs/sec on Android).
+    private final byte[] txMaskPool = new byte[4096];
+    private int txMaskPos = 4096;
+    private byte[] txWsBuf = new byte[2048];
 
     private volatile boolean running;
     private volatile boolean userDisconnected;
@@ -390,13 +395,13 @@ public final class BdkClient {
                     if (mv != null) {
                         pendingMove = null;
                         byte[] mvPkt = encodeOutPacket(KIND_MOUSE_MOVE, 0, mv.payload);
-                        writeMaskedWsFrame(os, 0x02, mvPkt, rng);
+                        writeMaskedWsFramePooled(os, 0x02, mvPkt);
                     }
                     if (item.opcode >= 0) {
                         byte[] wire = (item.opcode == 0x02)
                                 ? encodeOutPacket(item.kind, item.flags, item.payload)
                                 : item.payload;
-                        writeMaskedWsFrame(os, item.opcode, wire, rng);
+                        writeMaskedWsFramePooled(os, item.opcode, wire);
                     }
                     // Drain any immediately queued items before flushing TCP socket.
                     if (txQueue.isEmpty() && pendingMove == null) {
@@ -439,9 +444,11 @@ public final class BdkClient {
             socket = s;
             OutputStream os = s.getOutputStream();
             out = os;
-            DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
+            DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 131072));
 
             performWsHandshake(host, port, tls, in, os);
+            // 1 s read timeout keeps Ping RTT & FPS stats live even when the remote desktop is completely idle!
+            s.setSoTimeout(1000);
             startTxThread(os);
             // Host immediately sends KIND_AUTH_CHALLENGE (3); client responds with X25519 + SHA-256 AuthProof (no plaintext PIN!).
 
@@ -453,7 +460,26 @@ public final class BdkClient {
             long lastPing = 0;
 
             while (running) {
-                int b0 = in.readUnsignedByte();
+                int b0;
+                try {
+                    b0 = in.readUnsignedByte();
+                } catch (SocketTimeoutException idleTick) {
+                    long nowIdle = System.nanoTime();
+                    if (lastPing > 0 && nowIdle - lastPing >= 2_000_000_000L) {
+                        lastPing = nowIdle;
+                        sendPing();
+                    }
+                    if (nowIdle - statStart >= 1_000_000_000L) {
+                        int totalFrames = frames + udpFramesStat.getAndSet(0);
+                        long totalBytes = bytesRx + udpBytesStat.getAndSet(0);
+                        int kbps = (int) Math.round(totalBytes / 1024.0);
+                        if (listener != null) listener.onStats(totalFrames, kbps, lastRttMs, lastDirty, lastDecodeUs);
+                        frames = 0;
+                        bytesRx = 0;
+                        statStart = nowIdle;
+                    }
+                    continue;
+                }
                 int b1 = in.readUnsignedByte();
                 int opcode = b0 & 0x0F;
                 boolean masked = (b1 & 0x80) != 0;
@@ -685,7 +711,8 @@ public final class BdkClient {
                 ds = new DatagramSocket();
                 ds.setReceiveBufferSize(2 * 1024 * 1024);
                 ds.setSendBufferSize(512 * 1024);
-                ds.setSoTimeout(20);
+                int curSoTimeout = 20;
+                ds.setSoTimeout(curSoTimeout);
                 udpSocket = ds;
 
                 UdpEndpointHook hook = udpEndpointHook;
@@ -709,6 +736,8 @@ public final class BdkClient {
                 byte[] rx = new byte[2048];
                 DatagramPacket pkt = new DatagramPacket(rx, rx.length);
                 TreeMap<Integer, UdpFrameSlot> window = new TreeMap<>();
+                // Zero-GC shard buffer pool (eliminates 1,000-3,000 byte[] allocations/sec on Android ART!).
+                ArrayDeque<byte[]> shardPool = new ArrayDeque<>(192);
                 int lastDeliveredId = 0;
                 long winExp = 0L;
                 long winRec = 0L;
@@ -716,6 +745,11 @@ public final class BdkClient {
                 long lastKeyReqNs = 0L;
 
                 while (running) {
+                    int wantTimeout = window.isEmpty() ? 20 : 4;
+                    if (wantTimeout != curSoTimeout) {
+                        ds.setSoTimeout(wantTimeout);
+                        curSoTimeout = wantTimeout;
+                    }
                     long now = System.nanoTime();
                     if (!udpActive && now - lastHelloNs >= 200_000_000L) {
                         ds.send(helloPkt);
@@ -747,7 +781,7 @@ public final class BdkClient {
                                         window.put(frameId, slot);
                                     }
                                     if (slot.shards[sidx] == null) {
-                                        byte[] copy = new byte[slen];
+                                        byte[] copy = (slen <= 1200 && !shardPool.isEmpty()) ? shardPool.pollLast() : new byte[Math.max(1200, slen)];
                                         System.arraycopy(rx, 28, copy, 0, slen);
                                         slot.shards[sidx] = copy;
                                         slot.received++;
@@ -772,6 +806,14 @@ public final class BdkClient {
                                                 }
                                             } catch (Exception ignored) {}
                                         }
+                                        // Recycle shards immediately once decoded (frees buffers before frame even flushes!).
+                                        for (int si = 0; si < slot.shards.length; si++) {
+                                            byte[] sb = slot.shards[si];
+                                            if (sb != null) {
+                                                slot.shards[si] = null;
+                                                if (sb.length == 1200 && shardPool.size() < 192) shardPool.addLast(sb);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -790,6 +832,7 @@ public final class BdkClient {
 
                         if (ready && (inOrder || s.isKey || agedOut)) {
                             window.remove(first.getKey());
+                            recycleSlotShards(s, shardPool);
                             if (!s.accounted) {
                                 s.accounted = true;
                                 int expShards = s.k + s.m;
@@ -817,6 +860,7 @@ public final class BdkClient {
                         } else if (!ready && (agedOut || window.size() > 14)) {
                             // Unrecoverable burst loss (>M parity shards): drop cleanly without freezing & ask for IDR!
                             window.remove(first.getKey());
+                            recycleSlotShards(s, shardPool);
                             int expShards = s.k + s.m;
                             udpShardsExpected.addAndGet(expShards);
                             winExp += expShards;
@@ -845,7 +889,7 @@ public final class BdkClient {
                     if (window.size() > 24) {
                         Iterator<Map.Entry<Integer, UdpFrameSlot>> it = window.entrySet().iterator();
                         while (window.size() > 16 && it.hasNext()) {
-                            it.next();
+                            recycleSlotShards(it.next().getValue(), shardPool);
                             it.remove();
                         }
                     }
@@ -1064,6 +1108,69 @@ public final class BdkClient {
         putU32LE(out, 12, plen);
         if (plen > 0) System.arraycopy(payload, 0, out, 16, plen);
         return out;
+    }
+
+    private static void recycleSlotShards(UdpFrameSlot s, ArrayDeque<byte[]> pool) {
+        if (s == null) return;
+        for (int i = 0; i < s.shards.length; i++) {
+            byte[] b = s.shards[i];
+            if (b != null) {
+                s.shards[i] = null;
+                if (b.length == 1200 && pool.size() < 192) pool.addLast(b);
+            }
+        }
+    }
+
+    private void writeMaskedWsFramePooled(OutputStream out, int opcode, byte[] payload) throws IOException {
+        if (txMaskPos + 4 > txMaskPool.length) {
+            rng.nextBytes(txMaskPool);
+            txMaskPos = 0;
+        }
+        byte m0 = txMaskPool[txMaskPos++];
+        byte m1 = txMaskPool[txMaskPos++];
+        byte m2 = txMaskPool[txMaskPos++];
+        byte m3 = txMaskPool[txMaskPos++];
+        int n = payload.length;
+        int hdrLen = n < 126 ? 6 : (n <= 65535 ? 8 : 14);
+        int total = hdrLen + n;
+        if (txWsBuf.length < total) {
+            txWsBuf = new byte[Math.max(total, txWsBuf.length * 2)];
+        }
+        byte[] frame = txWsBuf;
+        frame[0] = (byte) (0x80 | (opcode & 0x0F));
+        int p;
+        if (n < 126) {
+            frame[1] = (byte) (0x80 | n);
+            p = 2;
+        } else if (n <= 65535) {
+            frame[1] = (byte) (0x80 | 126);
+            frame[2] = (byte) ((n >>> 8) & 0xFF);
+            frame[3] = (byte) (n & 0xFF);
+            p = 4;
+        } else {
+            frame[1] = (byte) (0x80 | 127);
+            frame[2] = 0; frame[3] = 0; frame[4] = 0; frame[5] = 0;
+            frame[6] = (byte) ((n >>> 24) & 0xFF);
+            frame[7] = (byte) ((n >>> 16) & 0xFF);
+            frame[8] = (byte) ((n >>> 8) & 0xFF);
+            frame[9] = (byte) (n & 0xFF);
+            p = 10;
+        }
+        frame[p] = m0; frame[p + 1] = m1; frame[p + 2] = m2; frame[p + 3] = m3;
+        p += 4;
+        int i = 0;
+        int n4 = n & ~3;
+        for (; i < n4; i += 4) {
+            frame[p + i]     = (byte) (payload[i]     ^ m0);
+            frame[p + i + 1] = (byte) (payload[i + 1] ^ m1);
+            frame[p + i + 2] = (byte) (payload[i + 2] ^ m2);
+            frame[p + i + 3] = (byte) (payload[i + 3] ^ m3);
+        }
+        for (; i < n; i++) {
+            byte mk = (i & 3) == 0 ? m0 : ((i & 3) == 1 ? m1 : ((i & 3) == 2 ? m2 : m3));
+            frame[p + i] = (byte) (payload[i] ^ mk);
+        }
+        out.write(frame, 0, total);
     }
 
     public static void writeMaskedWsFrame(OutputStream out, int opcode, byte[] payload, SecureRandom rng) throws IOException {

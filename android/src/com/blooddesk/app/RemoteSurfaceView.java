@@ -421,7 +421,8 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         MediaCodec codec = h264Codec;
         if (codec == null) return;
         try {
-            int inIdx = codec.dequeueInputBuffer(12_000L);
+            // Never drop IDR keyframes due to brief decoder contention; keep P-frames snappy so RX never stalls.
+            int inIdx = codec.dequeueInputBuffer(isKey ? 25_000L : 8_000L);
             if (inIdx >= 0) {
                 ByteBuffer inBuf = codec.getInputBuffer(inIdx);
                 if (inBuf != null && inBuf.capacity() >= len) {

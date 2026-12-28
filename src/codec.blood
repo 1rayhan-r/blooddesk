@@ -184,15 +184,17 @@ priv fn tile_unchanged(
     true
 }
 
-/// Copies one dirty tile into `prev_frame` and simultaneously checks if all pixels are solid.
-priv fn update_prev_and_check_solid(
+/// Copies one dirty tile into `prev_frame`, packs into `tile_buf` (when `quant_mask == 0xff`), and checks solid in one pass.
+priv fn update_prev_pack_and_check_solid(
     rgba: [u8],
     mut prev: Vec<u8>,
+    mut tile_buf: Vec<u8>,
     stride_bytes: u64,
     x0: u64,
     y0: u64,
     tw: u64,
     th: u64,
+    quant_mask: u8,
 ) -> bool {
     let p0 = y0 * stride_bytes + x0 * 4
     let r0 = rgba[p0]
@@ -201,17 +203,22 @@ priv fn update_prev_and_check_solid(
     let a0 = rgba[p0 + 3]
     let solid = true
     let row_bytes = tw * 4
+    let pack_direct = quant_mask == 0xff
+    if pack_direct { tile_buf.clear() }
     for dy in 0..th {
         let base = (y0 + dy) * stride_bytes + x0 * 4
+        let row = rgba[base..(base + row_bytes)]
         let prev_row = prev.items.slice_mut(base, base + row_bytes)
         for i in 0..row_bytes {
-            let v = rgba[base + i]
-            prev_row[i] = v
+            prev_row[i] = row[i]
+        }
+        if pack_direct {
+            tile_buf.push_bytes(row)
         }
         if solid {
             for dx in 0..tw {
-                let q = base + dx * 4
-                if rgba[q] != r0 || rgba[q + 1] != g0 || rgba[q + 2] != b0 || rgba[q + 3] != a0 {
+                let q = dx * 4
+                if row[q] != r0 || row[q + 1] != g0 || row[q + 2] != b0 || row[q + 3] != a0 {
                     solid = false
                     break
                 }
@@ -321,7 +328,7 @@ pub fn TileEncoder.encode_frame(
             if !is_key && tile_unchanged(rgba, enc.prev_frame.view_of(), stride, x0, y0, tw, th) {
                 continue
             }
-            let solid = update_prev_and_check_solid(rgba, mut enc.prev_frame, stride, x0, y0, tw, th)
+            let solid = update_prev_pack_and_check_solid(rgba, mut enc.prev_frame, mut enc.tile_buf, stride, x0, y0, tw, th, enc.quant_mask)
             dirty_tiles += 1
             let tile_raw_bytes = tw * th * 4
             raw_dirty_bytes += tile_raw_bytes
@@ -344,7 +351,9 @@ pub fn TileEncoder.encode_frame(
                 continue
             }
 
-            pack_tile_rgba(rgba, stride, x0, y0, tw, th, enc.quant_mask, mut enc.tile_buf)
+            if enc.quant_mask != 0xff {
+                pack_tile_rgba(rgba, stride, x0, y0, tw, th, enc.quant_mask, mut enc.tile_buf)
+            }
             match enc.mode {
                 .Raw => {
                     out.push_byte(TileEncoding.Raw.to_u8())
@@ -643,7 +652,7 @@ pub fn TileEncoder.encode_jpeg_delta(
             if tile_unchanged(rgba, enc.prev_frame.view_of(), stride, x0, y0, tw, th) {
                 continue
             }
-            let _ = update_prev_and_check_solid(rgba, mut enc.prev_frame, stride, x0, y0, tw, th)
+            let _ = update_prev_pack_and_check_solid(rgba, mut enc.prev_frame, mut enc.tile_buf, stride, x0, y0, tw, th, 0)
             dirty_tiles += 1
             if tx < row_min { row_min = tx }
             if tx + 1 > row_max { row_max = tx + 1 }

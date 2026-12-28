@@ -5,7 +5,7 @@ test "Cauchy GF(256) Reed-Solomon recovers random and burst shard drops bit-for-
     // Verify GF(256) inverse identity across all non-zero field elements.
     for a in 1..256 {
         let inv = gf.inv(a.to_u8())
-        assert gf.mul(a.to_u8(), inv) == 1
+        assert gf_mul(gf, a.to_u8(), inv) == 1
     }
 
     // Build a 13,500-byte synthetic encrypted H.264 frame (k=12 shards of 1180 B, m=4 parity shards).

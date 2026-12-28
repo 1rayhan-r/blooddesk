@@ -492,7 +492,7 @@ pub fn run_host(cfg: HostConfig) needs {
         let hdr_tag = if allow_hdr { " + HDR10" } else { "" }
         let banner = """
 ====================================================================
-  BloodDesk v3.1.4 LIVE (BloodRTC H.265/H.264${hdr_tag} + TWCC + FlexFEC-03 · 120 FPS)
+  BloodDesk v3.1.5 LIVE (BloodRTC H.265/H.264${hdr_tag} + TWCC + FlexFEC-03 · 120 FPS)
 --------------------------------------------------------------------
   Device ID   : $device_id_label (persistent)
   Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (GPU H.265/H.264${hdr_tag})
@@ -692,7 +692,7 @@ priv fn handle_bloodhttp_request(
             return
         }
         let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
-        let body = "{\"version\":\"3.1.4\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let body = "{\"version\":\"3.1.5\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
         let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
         let _ = send_bytes_quiet(fd, std.bytes.of_str(r200).view_of())
         return
@@ -901,7 +901,7 @@ priv fn serve_ws_session(
     let tile_payload = std.bytes.Bytes.with_capacity(65_536)
     let bdk_frame = std.bytes.Bytes.with_capacity(65_536)
     let ws_out = std.bytes.Bytes.with_capacity(65_536)
-    let rx_chunk = std.bytes.Bytes.with_capacity(4096)
+    let rx_chunk = std.bytes.Bytes.with_capacity(16_384)
     let fb: Vec<u8> = []
     let fb_half: Vec<u8> = []
     let enc_opt: Option<blooddesk.codec.TileEncoder> = .None
@@ -1019,6 +1019,7 @@ priv fn serve_ws_session(
     let next_frame_ns: u64 = 0
     let need_sharpen = false
     let ws_buf: Vec<u8> = []
+    let ws_off: u64 = 0
     let alive = true
 
     while alive {
@@ -1027,7 +1028,7 @@ priv fn serve_ws_session(
         let draining = true
         while alive && draining {
             rx_chunk.clear()
-            let r_res = try std.sys.Net.recv_upto(client, mut rx_chunk, 4096)
+            let r_res = try std.sys.Net.recv_upto(client, mut rx_chunk, 16_384)
             match r_res {
                 .Ok(got) => {
                     if got == 0 {
@@ -1036,12 +1037,13 @@ priv fn serve_ws_session(
                         draining = false
                     } else {
                         let buf_cap: u64 = if sess.can_receive_frames() { MAX_AUTH_WS_BUF } else { MAX_PREAUTH_WS_BUF }
-                        if rx_chunk.len() > buf_cap || ws_buf.len() > buf_cap - rx_chunk.len() {
+                        let buffered = ws_buf.len() - ws_off
+                        if rx_chunk.len() > buf_cap || buffered > buf_cap - rx_chunk.len() {
                             alive = false
                             draining = false
                         } else {
                             ws_buf.push_bytes(rx_chunk.view_of())
-                            if got < 4096 { draining = false }
+                            if got < 16_384 { draining = false }
                         }
                     }
                 }
@@ -1056,22 +1058,22 @@ priv fn serve_ws_session(
             }
         }
         if !alive { break }
-        if ws_buf.len() >= 2 {
-            while ws_buf.len() >= 2 {
+        if ws_buf.len() >= ws_off + 2 {
+            while ws_buf.len() >= ws_off + 2 {
                 let max_frame_len: u64 = if sess.can_receive_frames() { 1_048_576 } else { MAX_PREAUTH_WS_BUF }
-                let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of(), max_frame_len)
+                let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of()[ws_off..ws_buf.len()], max_frame_len)
                 match move parsed {
                     .Ok(frame) => {
                         last_rx_ns = std.perf.now_ns()
-                        let rest = ws_buf.slice(frame.consumed, ws_buf.len())
-                        ws_buf = move rest
+                        ws_off += frame.consumed
                         if frame.opcode == blooddesk.web.OP_CLOSE {
                             alive = false
                             break
                         } else if frame.opcode == blooddesk.web.OP_PING {
                             ws_out.clear()
                             blooddesk.web.ws_encode_server_frame(mut ws_out, blooddesk.web.OP_PONG, frame.payload.view_of())
-                            if !send_bytes_quiet(client, ws_out.view_of()) { alive = false; break }
+                            let pong_ok: bool = try { send_bytes_all(client, ws_out)?; true } catch { std.sys.IoError { .. } => false }
+                            if !pong_ok { alive = false; break }
                         } else if frame.opcode == blooddesk.web.OP_BINARY {
                             let outer = try blooddesk.proto.decode_frame_view(frame.payload.view_of())
                             if outer is .Ok((ohdr, opl)) {
@@ -1609,6 +1611,15 @@ priv fn serve_ws_session(
                     }
                 }
             }
+            // Zero-alloc reset when buffer fully drained; compact only if partial frame remains.
+            if ws_off >= ws_buf.len() {
+                ws_buf.clear()
+                ws_off = 0
+            } else if ws_off > 0 {
+                let rest = ws_buf.slice(ws_off, ws_buf.len())
+                ws_buf = move rest
+                ws_off = 0
+            }
         }
 
         // 1a. Throttled non-blocking BloodHTTP accept (every 200 ms -> avoids hot-loop syscall storm during 60/120 FPS video!).
@@ -1975,20 +1986,20 @@ priv fn serve_ws_session(
             }
         }
 
-        // Precision 1-2 ms polling slices: instant input/ACK handling while locking video cadence to exact target_fps!
+        // Sub-millisecond active polling slices: halves input/Ping jitter while keeping idle CPU near 0%!
         let now_end = std.perf.now_ns()
         let sleep_ns: u64 = if had_input && !sent_frame_this_tick {
-            1_000_000
+            500_000
         } else if !due_for_frame && next_frame_ns > now_end {
             let rem = next_frame_ns - now_end
-            if rem > 2_000_000 { 2_000_000 } else { rem }
+            if rem > 1_000_000 { 1_000_000 } else { rem }
         } else if !can_send_video {
             1_000_000
         } else if !sent_frame_this_tick {
             if last_video_send_ns > 0 && now_end > last_video_send_ns + 100_000_000 { 4_000_000 } else { 1_000_000 }
         } else if next_frame_ns > now_end {
             let rem = next_frame_ns - now_end
-            if rem > 2_000_000 { 2_000_000 } else { rem }
+            if rem > 1_000_000 { 1_000_000 } else { rem }
         } else {
             0
         }

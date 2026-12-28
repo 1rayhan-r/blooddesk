@@ -8,6 +8,7 @@ package com.blooddesk.app;
 public final class BdkFec {
     private static final int[] EXP = new int[512];
     private static final int[] LOG = new int[256];
+    private static final byte[][] MUL_TBL = new byte[256][256];
 
     static {
         int x = 1;
@@ -20,6 +21,13 @@ public final class BdkFec {
         }
         EXP[510] = EXP[0];
         EXP[511] = EXP[1];
+        for (int a = 1; a < 256; a++) {
+            int la = LOG[a];
+            byte[] row = MUL_TBL[a];
+            for (int b = 1; b < 256; b++) {
+                row[b] = (byte) EXP[la + LOG[b]];
+            }
+        }
     }
 
     public static int gfMul(int a, int b) {
@@ -35,13 +43,12 @@ public final class BdkFec {
     /** Encodes M Cauchy parity shards (used for offline self-tests). */
     public static byte[][] encodeParity(byte[] src, int k, int m, int shardLen) {
         byte[][] parity = new byte[m][shardLen];
-        byte[] mulRow = new byte[256];
         for (int p = 0; p < m; p++) {
             byte[] pout = parity[p];
             for (int i = 0; i < k; i++) {
                 int coeff = gfInv((k + p) ^ i);
                 if (coeff == 0) continue;
-                for (int v = 0; v < 256; v++) mulRow[v] = (byte) gfMul(coeff, v);
+                byte[] mulRow = MUL_TBL[coeff];
                 int off = i * shardLen;
                 int avail = Math.max(0, Math.min(shardLen, src.length - off));
                 for (int b = 0; b < avail; b++) {
@@ -124,7 +131,6 @@ public final class BdkFec {
             }
         }
 
-        byte[] mulRow = new byte[256];
         for (int i = 0; i < k; i++) {
             int dstOff = i * shardLen;
             int cp = Math.min(shardLen, totalLen - dstOff);
@@ -135,7 +141,7 @@ public final class BdkFec {
                 for (int r = 0; r < k; r++) {
                     int coeff = inv[i * k + r];
                     if (coeff == 0) continue;
-                    for (int v = 0; v < 256; v++) mulRow[v] = (byte) gfMul(coeff, v);
+                    byte[] mulRow = MUL_TBL[coeff];
                     byte[] srcShard = shards[pick[r]];
                     for (int b = 0; b < cp; b++) {
                         out[dstOff + b] ^= mulRow[srcShard[b] & 0xFF];
