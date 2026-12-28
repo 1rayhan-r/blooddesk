@@ -90,3 +90,18 @@ test "bidirectional relay pair bridges bytes between two peer sockets" {
         assert rx_a.to_str()? == "KEY-W-FROM-MOBILE"
     }
 }
+
+test "BDP pacing window and BBR queueing-delay bitrate adaptation" {
+    // LAN (5ms @ 60fps) -> minimum 8 frames; 240ms intercontinental WAN @ 60fps -> 19 frames (>14.4 BDP).
+    assert compute_bdp_window(5, 60) == 8
+    assert compute_bdp_window(60, 60) == 8
+    assert compute_bdp_window(240, 60) == 19
+    assert compute_bdp_window(240, 120) == 28
+
+    // Clean 240ms fiber (queue_ms == 4ms) ramps bitrate UP instead of falsely choking!
+    assert adapt_h264_bitrate(4_000_000, 4, 1_000_000, 8_000_000) == 4_500_000
+    // Real bufferbloat (queue_ms == 90ms) backs off 20% to prevent freezes.
+    assert adapt_h264_bitrate(5_000_000, 90, 1_000_000, 8_000_000) == 4_000_000
+    // Steady zone (queue_ms == 40ms) holds bitrate stable.
+    assert adapt_h264_bitrate(5_000_000, 40, 1_000_000, 8_000_000) == 5_000_000
+}

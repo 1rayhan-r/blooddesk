@@ -75,6 +75,10 @@ void bd_h264_close(void) {
     if (g_nv12_cur)  { free(g_nv12_cur);  g_nv12_cur = NULL; }
     if (g_nv12_prev) { free(g_nv12_prev); g_nv12_prev = NULL; }
     g_nv12_cap = 0;
+    if (g_mf_started) {
+        MFShutdown();
+        g_mf_started = 0;
+    }
 }
 
 // Branchless BT.601 studio-swing RGB->YUV (mathematical output stays strictly in [16..240] for 0..255 inputs -> auto-vectorizes).
@@ -344,20 +348,6 @@ int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps)
         g_mf_started = 1;
     }
 
-    size_t nv12_sz = (size_t)w * (size_t)h * 3u / 2u;
-    if (nv12_sz > g_nv12_cap) {
-        uint8_t *c = (uint8_t *)realloc(g_nv12_cur, nv12_sz);
-        uint8_t *p = (uint8_t *)realloc(g_nv12_prev, nv12_sz);
-        if (!c || !p) {
-            if (c) g_nv12_cur = c;
-            if (p) g_nv12_prev = p;
-            return -3;
-        }
-        g_nv12_cur = c;
-        g_nv12_prev = p;
-        g_nv12_cap = nv12_sz;
-    }
-
     MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, MFVideoFormat_H264 };
     IMFActivate **acts = NULL;
     UINT32 count = 0;
@@ -488,6 +478,18 @@ int32_t bd_h264_encode_rgba(
     }
 
     size_t nv12_sz = (size_t)g_enc_w * (size_t)g_enc_h * 3u / 2u;
+    if (nv12_sz > g_nv12_cap) {
+        uint8_t *c = (uint8_t *)realloc(g_nv12_cur, nv12_sz);
+        uint8_t *p = (uint8_t *)realloc(g_nv12_prev, nv12_sz);
+        if (!c || !p) {
+            if (c) g_nv12_cur = c;
+            if (p) g_nv12_prev = p;
+            return -3;
+        }
+        g_nv12_cur = c;
+        g_nv12_prev = p;
+        g_nv12_cap = nv12_sz;
+    }
     rgba_to_nv12(rgba, src_w, src_h, g_nv12_cur, g_enc_w, g_enc_h);
 
     if (!force_key && g_has_prev && memcmp(g_nv12_cur, g_nv12_prev, nv12_sz) == 0) {

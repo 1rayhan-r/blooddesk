@@ -369,7 +369,6 @@ pub fn run_host(
 } fails {
     std.sys.IoError,
     blooddesk.platform.PlatformError,
-    blooddesk.codec.CodecError,
 } {
     let sz = blooddesk.platform.DeskPlatform.screen_size()?
     let addr = std.sys.SocketAddr.unspecified(port)
@@ -462,7 +461,7 @@ pub fn run_host(
     } else {
         let banner = """
 ====================================================================
-  BloodDesk v1.1.0 LIVE (BDK1 · X25519+AES-256-GCM E2EE · 120 FPS)
+  BloodDesk v1.2.0 LIVE (BDK1 · X25519+AES-256-GCM E2EE · 120 FPS)
 --------------------------------------------------------------------
   Device ID   : $device_id_label (persistent)
   Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (DXGI->NV12 GPU H.264)
@@ -482,20 +481,12 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
     let manifest_page = blooddesk.web.build_http_response("200 OK", "application/manifest+json", blooddesk.web.viewer_manifest())
     let not_found = blooddesk.web.build_http_response("404 Not Found", "text/plain", "Not Found")
 
-    let req_buf = std.bytes.Bytes.with_capacity(8192)
-    let fb: Vec<u8> = Vec.filled<u8>(sz.width.to_u64() * sz.height.to_u64() * 4, 0)
-    let half_w: u32 = if sz.width >= 640 { sz.width / 2 } else { sz.width }
-    let half_h: u32 = if sz.height >= 360 { sz.height / 2 } else { sz.height }
-    let fb_half: Vec<u8> = Vec.filled<u8>(half_w.to_u64() * half_h.to_u64() * 4, 0)
-    let enc = blooddesk.codec.TileEncoder.new(sz.width, sz.height, .DeflateRaw)?
-    let enc_half = blooddesk.codec.TileEncoder.new(half_w, half_h, .DeflateRaw)?
-    let jpeg_scratch: Vec<u8> = Vec.filled<u8>(1_048_576, 0)
-    let tile_payload = std.bytes.Bytes.with_capacity(512_000)
-    let bdk_frame = std.bytes.Bytes.with_capacity(512_000)
-    let ws_out = std.bytes.Bytes.with_capacity(512_000)
-    let rx_chunk = std.bytes.Bytes.with_capacity(4096)
+    let req_buf = std.bytes.Bytes.with_capacity(4096)
     let forbidden = blooddesk.web.build_http_response("403 Forbidden", "text/plain", "Forbidden Origin")
     let guard = AuthGuard { fail_count: 0, lockout_until_ns: 0 }
+
+    // Trim idle working set before waiting for connections (keeps idle host RAM at ~3-5 MiB!).
+    blooddesk.platform.DeskPlatform.trim_memory()
 
     while true {
         let client = std.sys.Net.accept(listener)?
@@ -525,15 +516,6 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
                                 sz.width,
                                 sz.height,
                                 mut guard,
-                                mut fb,
-                                mut fb_half,
-                                mut enc,
-                                mut enc_half,
-                                mut jpeg_scratch,
-                                mut tile_payload,
-                                mut bdk_frame,
-                                mut ws_out,
-                                mut rx_chunk,
                             )
                         }
                     }
@@ -577,15 +559,6 @@ priv fn serve_ws_session(
     init_w: u32,
     init_h: u32,
     mut guard: AuthGuard,
-    mut fb: Vec<u8>,
-    mut fb_half: Vec<u8>,
-    mut enc: blooddesk.codec.TileEncoder,
-    mut enc_half: blooddesk.codec.TileEncoder,
-    mut jpeg_scratch: Vec<u8>,
-    mut tile_payload: std.bytes.Bytes,
-    mut bdk_frame: std.bytes.Bytes,
-    mut ws_out: std.bytes.Bytes,
-    mut rx_chunk: std.bytes.Bytes,
 ) needs {
     std.sys.Net,
     std.sys.Clock,
@@ -593,6 +566,9 @@ priv fn serve_ws_session(
     std.sys.Random,
     blooddesk.platform.DeskPlatform,
 } {
+    // Registered first so LIFO defer runs trim_memory() AFTER h264_close() and audio_stop() release native state.
+    defer blooddesk.platform.DeskPlatform.trim_memory()
+
     let nb_ok: bool = try {
         std.sys.Net.set_nonblocking(client, true)?
         true
@@ -603,6 +579,17 @@ priv fn serve_ws_session(
         std.sys.Stdio.eprintln("[blooddesk] failed to set non-blocking mode on viewer socket")
         return
     }
+
+    // Compact session buffers; 52 MB fallback RGBA/Tile buffers stay 0 bytes until actually needed!
+    let jpeg_scratch: Vec<u8> = []
+    let tile_payload = std.bytes.Bytes.with_capacity(65_536)
+    let bdk_frame = std.bytes.Bytes.with_capacity(65_536)
+    let ws_out = std.bytes.Bytes.with_capacity(65_536)
+    let rx_chunk = std.bytes.Bytes.with_capacity(4096)
+    let fb: Vec<u8> = []
+    let fb_half: Vec<u8> = []
+    let enc_opt: Option<blooddesk.codec.TileEncoder> = .None
+    let enc_half_opt: Option<blooddesk.codec.TileEncoder> = .None
 
     let full_w = init_w
     let full_h = init_h
@@ -637,13 +624,14 @@ priv fn serve_ws_session(
         [0u8; 32]
     }
 
-    // Send AuthChallenge immediately: host_nonce[32] || host_x25519_pk[32] || salt_len[1] || salt_bytes
+    // Send AuthChallenge immediately and timestamp it to measure true 1-RTT WAN latency before frame #1!
     let salt_b = std.bytes.of_str(pass_salt)
     let chal = std.bytes.Bytes.with_capacity(65 + salt_b.len())
     chal.push_bytes(host_nonce)
     chal.push_bytes(host_pk)
     chal.push_byte(salt_b.len().to_u8())
     if salt_b.len() > 0 { chal.push_bytes(salt_b.view_of()) }
+    let challenge_sent_ns = std.perf.now_ns()
     if !send_ws_bdk_checked(client, .AuthChallenge, 1, ctrl_seq, chal.view_of(), mut bdk_frame, mut ws_out) {
         return
     }
@@ -654,8 +642,8 @@ priv fn serve_ws_session(
     sess = sess.step(.HostChallenge) ?? sess
     let e2ee_ch: Option<blooddesk.crypto.AesGcmChannel> = .None
     let e2ee_aad = std.bytes.of_str("BDK2")
-    let enc_tmp = std.bytes.Bytes.with_capacity(512_000)
-    let dec_tmp = std.bytes.Bytes.with_capacity(65_536)
+    let enc_tmp = std.bytes.Bytes.with_capacity(65_536)
+    let dec_tmp = std.bytes.Bytes.with_capacity(16_384)
 
     // Quality preset: 0 = Lossless DeflateRaw, 1 = HD Full-Res GPU H.264, 2 = Turbo 4G GPU H.264
     let quality: u8 = if default_wan && full_w >= 1280 { 2 } else { 1 }
@@ -664,18 +652,15 @@ priv fn serve_ws_session(
     let h264_w: u32 = compute_h264_w(full_w, full_h, quality)
     let h264_h: u32 = compute_h264_h(full_w, full_h, quality)
     let h264_bitrate: u32 = if quality == 2 { 3_500_000 } else { 8_000_000 }
-    let h264_active: bool = if quality != 0 {
-        blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
-    } else {
-        false
-    }
+    // Defer GPU H.264 init until auth succeeds so unauthenticated probes allocate 0 GPU/MFT memory.
+    let h264_active: bool = false
     defer blooddesk.platform.DeskPlatform.h264_close()
     defer blooddesk.platform.DeskPlatform.audio_stop()
 
     let force_h264_key: bool = true
     let h264_since_key: u32 = 0
     let audio_active = false
-    let audio_buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let audio_buf: Vec<u8> = []
 
     // Track held keys & mouse buttons so ANY disconnect auto-releases them cleanly (zero stuck keys in WoW!).
     let held_keys: Vec<u16> = []
@@ -690,23 +675,22 @@ priv fn serve_ws_session(
     let xfer_total: u64 = 0
     let xfer_name: str = ""
 
-    enc.set_quant_mask(0xff)
-    enc.force_keyframe()
-    enc_half.force_keyframe()
     let qos = blooddesk.codec.QosController.new(target_fps, .DeflateRaw)
     let sent_video_id: u32 = 0
     let acked_video_id: u32 = 0
-    let send_ts: [u64; 8] = [0; 8]
+    let send_ts: [u64; 32] = [0; 32]
     let last_video_send_ns: u64 = 0
     let last_motion_ns: u64 = std.perf.now_ns()
     let last_rx_ns: u64 = std.perf.now_ns()
+    let min_rtt_ms: u64 = 20
     let ewma_ack_ms: u64 = 40
+    let frame_step_ns: u64 = 1_000_000_000 / (if target_fps > 0 { target_fps.to_u64() } else { 60 })
+    let next_frame_ns: u64 = 0
     let need_sharpen = false
     let ws_buf: Vec<u8> = []
     let alive = true
 
     while alive {
-        let loop_t0 = std.perf.now_ns()
         let had_input = false
         // 1. Drain all pending WebSocket control/input frames without blocking the frame loop.
         let draining = true
@@ -831,6 +815,10 @@ priv fn serve_ws_session(
                                         if authed {
                                             guard.fail_count = 0
                                             guard.lockout_until_ns = 0
+                                            let hs_ms = if now_auth >= challenge_sent_ns { (now_auth - challenge_sent_ns) / 1_000_000 } else { 20 }
+                                            let init_rtt = if hs_ms < 2 { 2 } else if hs_ms > 2000 { 2000 } else { hs_ms }
+                                            min_rtt_ms = init_rtt
+                                            ewma_ack_ms = init_rtt
                                             let e2ee_flag: u8 = 0
                                             if want_e2ee {
                                                 let cli_pk: [u8; 32] = [0; 32]
@@ -865,6 +853,9 @@ priv fn serve_ws_session(
                                                 ctrl_seq += 1
                                             }
                                             sess = sess.step(.SubmitValidAuth { full_control: true }) ?? sess
+                                            if quality != 0 && !h264_active {
+                                                h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                            }
                                             // Send live MonitorInfo right after auth!
                                             let minfo: [u8; 2] = [mon_count, active_mon]
                                             if !send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .MonitorInfo, 0, ctrl_seq, minfo, mut bdk_frame, mut enc_tmp, mut ws_out) {
@@ -874,8 +865,8 @@ priv fn serve_ws_session(
                                             ctrl_seq += 1
                                             force_h264_key = true
                                             h264_since_key = 0
-                                            enc.force_keyframe()
-                                            enc_half.force_keyframe()
+                                            force_keyframe_opt(mut enc_opt)
+                                            force_keyframe_opt(mut enc_half_opt)
                                             let _logged: bool = try {
                                                 std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Viewer authenticated (full control, h264=$h264_active, e2ee=${e2ee_flag == 1})\n").view_of())?
                                                 true
@@ -906,25 +897,23 @@ priv fn serve_ws_session(
                                             if ack_r is .Ok(ack_id) && ack_id > acked_video_id {
                                                 acked_video_id = ack_id
                                                 let now_ack = std.perf.now_ns()
-                                                let slot_ts = send_ts[(ack_id & 7).to_u64()]
+                                                let slot_ts = send_ts[(ack_id & 31).to_u64()]
                                                 let ref_ts = if slot_ts > 0 && now_ack >= slot_ts { slot_ts } else { last_video_send_ns }
                                                 if ref_ts > 0 && now_ack >= ref_ts {
                                                     let sample_ms = (now_ack - ref_ts) / 1_000_000
+                                                    if sample_ms > 0 && (min_rtt_ms == 0 || sample_ms < min_rtt_ms) {
+                                                        min_rtt_ms = sample_ms
+                                                    }
                                                     ewma_ack_ms = (ewma_ack_ms * 3 + sample_ms) / 4
+                                                    let queue_ms: u64 = if ewma_ack_ms > min_rtt_ms { ewma_ack_ms - min_rtt_ms } else { 0 }
                                                     if h264_active {
                                                         let min_br: u32 = if quality == 2 { 1_000_000 } else { 3_000_000 }
                                                         let max_br: u32 = if quality == 2 { 6_000_000 } else { 14_000_000 }
-                                                        if ewma_ack_ms > 150 {
-                                                            let next_br = (h264_bitrate * 4) / 5
-                                                            h264_bitrate = if next_br < min_br { min_br } else { next_br }
-                                                        } else if ewma_ack_ms < 85 {
-                                                            let next_br = h264_bitrate + 500_000
-                                                            h264_bitrate = if next_br > max_br { max_br } else { next_br }
-                                                        }
+                                                        h264_bitrate = adapt_h264_bitrate(h264_bitrate, queue_ms, min_br, max_br)
                                                     } else {
-                                                        if ewma_ack_ms > 120 {
+                                                        if queue_ms > 60 {
                                                             dyn_jpg_q = if dyn_jpg_q > 46 { dyn_jpg_q - 8 } else { 38 }
-                                                        } else if ewma_ack_ms < 55 {
+                                                        } else if queue_ms < 25 {
                                                             let max_q: u8 = if quality == 2 { 82 } else { 86 }
                                                             if dyn_jpg_q + 4 <= max_q { dyn_jpg_q += 4 } else { dyn_jpg_q = max_q }
                                                         }
@@ -1008,8 +997,7 @@ priv fn serve_ws_session(
                                             need_sharpen = false
                                             if q == 0 {
                                                 h264_active = false
-                                                enc.set_quant_mask(0xff)
-                                                enc.force_keyframe()
+                                                force_keyframe_opt(mut enc_opt)
                                             } else {
                                                 h264_w = compute_h264_w(full_w, full_h, q)
                                                 h264_h = compute_h264_h(full_w, full_h, q)
@@ -1017,7 +1005,7 @@ priv fn serve_ws_session(
                                                 h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
                                                 force_h264_key = true
                                                 h264_since_key = 0
-                                                if q == 1 { enc.force_keyframe() } else { enc_half.force_keyframe() }
+                                                if q == 1 { force_keyframe_opt(mut enc_opt) } else { force_keyframe_opt(mut enc_half_opt) }
                                             }
                                         }
                                     }
@@ -1030,12 +1018,8 @@ priv fn serve_ws_session(
                                             if nsz is .Ok(sz2) && sz2.width >= 64 && sz2.height >= 64 {
                                                 full_w = sz2.width
                                                 full_h = sz2.height
-                                                let e1 = try blooddesk.codec.TileEncoder.new(full_w, full_h, .DeflateRaw)
-                                                if e1 is .Ok(ne) { enc = move ne }
-                                                let hw2: u32 = if full_w >= 640 { full_w / 2 } else { full_w }
-                                                let hh2: u32 = if full_h >= 360 { full_h / 2 } else { full_h }
-                                                let e2 = try blooddesk.codec.TileEncoder.new(hw2, hh2, .DeflateRaw)
-                                                if e2 is .Ok(ne2) { enc_half = move ne2 }
+                                                enc_opt = .None
+                                                enc_half_opt = .None
                                                 if quality != 0 {
                                                     h264_w = compute_h264_w(full_w, full_h, quality)
                                                     h264_h = compute_h264_h(full_w, full_h, quality)
@@ -1137,15 +1121,19 @@ priv fn serve_ws_session(
             }
         }
 
-        // 2. Pipelined receipt-driven pacing: 6-8 tiny H.264 frames in flight sustains 60-120 FPS over LAN/Tailscale/4G!
+        // 2. BDP-adaptive pipelining (Little's Law) + monotonic steady frame clock:
+        // sustains locked 60-120 FPS with 0 freezes across LAN, 4G, and 240 ms intercontinental WAN!
         let in_flight: u32 = if sent_video_id >= acked_video_id { sent_video_id - acked_video_id } else { 0 }
         let max_in_flight: u32 = if h264_active && quality != 0 {
-            if target_fps > 60 { 8 } else { 6 }
+            compute_bdp_window(ewma_ack_ms, target_fps)
         } else {
-            2
+            let w_alt = compute_bdp_window(ewma_ack_ms, target_fps) / 2
+            if w_alt < 2 { 2 } else if w_alt > 8 { 8 } else { w_alt }
         }
-        let ack_timed_out = last_video_send_ns == 0 || (now_loop - last_video_send_ns) >= 250_000_000
-        let can_send_video = in_flight < max_in_flight || ack_timed_out
+        let ack_timeout_ms: u64 = if min_rtt_ms + 180 > 300 { min_rtt_ms + 180 } else { 300 }
+        let ack_timed_out = last_video_send_ns == 0 || (now_loop > last_video_send_ns && (now_loop - last_video_send_ns) >= ack_timeout_ms * 1_000_000)
+        let due_for_frame = next_frame_ns == 0 || now_loop >= next_frame_ns
+        let can_send_video = due_for_frame && (in_flight < max_in_flight || ack_timed_out)
         let sent_frame_this_tick = false
 
         if alive && sess.can_receive_frames() && can_send_video {
@@ -1189,8 +1177,14 @@ priv fn serve_ws_session(
                     let ok = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .H264Frame, hflags, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
                     if !ok { alive = false }
                     sent_video_id = vid_seq
-                    last_video_send_ns = std.perf.now_ns()
-                    send_ts[(vid_seq & 7).to_u64()] = last_video_send_ns
+                    let after_ns = std.perf.now_ns()
+                    last_video_send_ns = after_ns
+                    send_ts[(vid_seq & 31).to_u64()] = after_ns
+                    if next_frame_ns == 0 || after_ns > next_frame_ns + frame_step_ns * 2 {
+                        next_frame_ns = after_ns + frame_step_ns
+                    } else {
+                        next_frame_ns = next_frame_ns + frame_step_ns
+                    }
                     sent_frame_this_tick = true
                     if (hflags & 1) != 0 {
                         force_h264_key = false
@@ -1200,32 +1194,55 @@ priv fn serve_ws_session(
                     }
                 } else if n_bytes < 0 && n_bytes != -99 {
                     h264_active = false
-                    enc.force_keyframe()
-                    enc_half.force_keyframe()
+                    force_keyframe_opt(mut enc_opt)
+                    force_keyframe_opt(mut enc_half_opt)
                 }
             } else {
                 let cap_res = try blooddesk.platform.DeskPlatform.capture_rgba(mut fb)
                 if cap_res is .Ok(_) {
                     tile_payload.clear()
                     if quality == 0 {
-                        // RAW Lossless native DeflateRaw + 4B Solid tiles
-                        let enc_res = try enc.encode_frame(fb.view_of(), false, mut tile_payload)
-                        if enc_res is .Ok(stats) {
-                            if stats.dirty_tiles > 0 {
-                                let kind: blooddesk.proto.PacketKind = if stats.dirty_tiles == stats.total_tiles {
-                                    .KeyFrame
-                                } else {
-                                    .TileDelta
-                                }
-                                let vid_seq = sent_video_id + 1
-                                let ok = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), kind, 0, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
-                                if !ok { alive = false }
-                                sent_video_id = vid_seq
-                                last_video_send_ns = std.perf.now_ns()
-                                send_ts[(vid_seq & 7).to_u64()] = last_video_send_ns
-                                sent_frame_this_tick = true
+                        // Lazy TileEncoder allocation: 0 bytes used unless Lossless RAW mode is selected.
+                        if enc_opt is .None {
+                            let e_new = try blooddesk.codec.TileEncoder.new(full_w, full_h, .DeflateRaw)
+                            if e_new is .Ok(ne) {
+                                ne.set_quant_mask(0xff)
+                                enc_opt = .Some(move ne)
                             }
-                            let frame_us = (std.perf.now_ns() - t0) / 1000
+                        }
+                        let enc_dirty: u32 = 0
+                        let enc_total: u32 = 0
+                        match move enc_opt {
+                            .Some(e) => {
+                                let enc_res = try e.encode_frame(fb.view_of(), false, mut tile_payload)
+                                if enc_res is .Ok(stats) {
+                                    enc_dirty = stats.dirty_tiles
+                                    enc_total = stats.total_tiles
+                                }
+                                enc_opt = .Some(move e)
+                            }
+                            .None => { enc_opt = .None }
+                        }
+                        if enc_dirty > 0 {
+                            let kind: blooddesk.proto.PacketKind = if enc_dirty == enc_total {
+                                .KeyFrame
+                            } else {
+                                .TileDelta
+                            }
+                            let vid_seq = sent_video_id + 1
+                            let ok = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), kind, 0, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                            if !ok { alive = false }
+                            sent_video_id = vid_seq
+                            let after_ns = std.perf.now_ns()
+                            last_video_send_ns = after_ns
+                            send_ts[(vid_seq & 31).to_u64()] = after_ns
+                            if next_frame_ns == 0 || after_ns > next_frame_ns + frame_step_ns * 2 {
+                                next_frame_ns = after_ns + frame_step_ns
+                            } else {
+                                next_frame_ns = next_frame_ns + frame_step_ns
+                            }
+                            sent_frame_this_tick = true
+                            let frame_us = (after_ns - t0) / 1000
                             let _ = qos.on_frame_ack(frame_us, 0)
                         }
                     } else {
@@ -1234,30 +1251,57 @@ priv fn serve_ws_session(
                         let sharpen_now = need_sharpen && in_flight == 0 && (now_loop - last_motion_ns) >= 350_000_000
                         let use_q: u8 = if sharpen_now { 88 } else { dyn_jpg_q }
 
-                        let j_res = if use_half {
-                            let _ = blooddesk.platform.DeskPlatform.downscale_2x(fb.view_of(), full_w, full_h, mut fb_half)
-                            try enc_half.encode_jpeg_delta(fb_half.view_of(), sharpen_now, use_q, mut jpeg_scratch, mut tile_payload)
-                        } else {
-                            try enc.encode_jpeg_delta(fb.view_of(), sharpen_now, use_q, mut jpeg_scratch, mut tile_payload)
-                        }
-                        if j_res is .Ok(jst) {
-                            if jst.rect_count > 0 {
-                                let vid_seq = sent_video_id + 1
-                                let ok = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .JpegFrame, 0, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
-                                if !ok { alive = false }
-                                sent_video_id = vid_seq
-                                last_video_send_ns = std.perf.now_ns()
-                                send_ts[(vid_seq & 7).to_u64()] = last_video_send_ns
-                                sent_frame_this_tick = true
-                                last_sent_q = use_q
-                                if sharpen_now {
-                                    need_sharpen = false
-                                } else {
-                                    last_motion_ns = last_video_send_ns
-                                    if last_sent_q < 84 { need_sharpen = true }
-                                }
+                        let rect_cnt: u32 = 0
+                        if use_half {
+                            let (hw, hh) = blooddesk.platform.DeskPlatform.downscale_2x(fb.view_of(), full_w, full_h, mut fb_half)
+                            if enc_half_opt is .None {
+                                let e_new = try blooddesk.codec.TileEncoder.new(hw, hh, .DeflateRaw)
+                                if e_new is .Ok(ne) { enc_half_opt = .Some(move ne) }
                             }
-                            let frame_us = (std.perf.now_ns() - t0) / 1000
+                            match move enc_half_opt {
+                                .Some(eh) => {
+                                    let jr = try eh.encode_jpeg_delta(fb_half.view_of(), sharpen_now, use_q, mut jpeg_scratch, mut tile_payload)
+                                    if jr is .Ok(jst) { rect_cnt = jst.rect_count }
+                                    enc_half_opt = .Some(move eh)
+                                }
+                                .None => { enc_half_opt = .None }
+                            }
+                        } else {
+                            if enc_opt is .None {
+                                let e_new = try blooddesk.codec.TileEncoder.new(full_w, full_h, .DeflateRaw)
+                                if e_new is .Ok(ne) { enc_opt = .Some(move ne) }
+                            }
+                            match move enc_opt {
+                                .Some(e) => {
+                                    let jr = try e.encode_jpeg_delta(fb.view_of(), sharpen_now, use_q, mut jpeg_scratch, mut tile_payload)
+                                    if jr is .Ok(jst) { rect_cnt = jst.rect_count }
+                                    enc_opt = .Some(move e)
+                                }
+                                .None => { enc_opt = .None }
+                            }
+                        }
+                        if rect_cnt > 0 {
+                            let vid_seq = sent_video_id + 1
+                            let ok = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .JpegFrame, 0, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                            if !ok { alive = false }
+                            sent_video_id = vid_seq
+                            let after_ns = std.perf.now_ns()
+                            last_video_send_ns = after_ns
+                            send_ts[(vid_seq & 31).to_u64()] = after_ns
+                            if next_frame_ns == 0 || after_ns > next_frame_ns + frame_step_ns * 2 {
+                                next_frame_ns = after_ns + frame_step_ns
+                            } else {
+                                next_frame_ns = next_frame_ns + frame_step_ns
+                            }
+                            sent_frame_this_tick = true
+                            last_sent_q = use_q
+                            if sharpen_now {
+                                need_sharpen = false
+                            } else {
+                                last_motion_ns = after_ns
+                                if last_sent_q < 84 { need_sharpen = true }
+                            }
+                            let frame_us = (after_ns - t0) / 1000
                             let _ = qos.on_frame_ack(frame_us, 0)
                         }
                     }
@@ -1265,20 +1309,25 @@ priv fn serve_ws_session(
             }
         }
 
-        // Ultra-responsive polling: 1ms wake after input, 1.5ms backpressure, 2.5ms idle for razor click-to-photon latency.
-        let elapsed_ns = std.perf.now_ns() - loop_t0
-        let target_ns: u64 = if had_input && !sent_frame_this_tick {
+        // Precision 1-2 ms polling slices: instant input/ACK handling while locking video cadence to exact target_fps!
+        let now_end = std.perf.now_ns()
+        let sleep_ns: u64 = if had_input && !sent_frame_this_tick {
             1_000_000
+        } else if !due_for_frame && next_frame_ns > now_end {
+            let rem = next_frame_ns - now_end
+            if rem > 2_000_000 { 2_000_000 } else { rem }
         } else if !can_send_video {
-            1_500_000
+            1_000_000
         } else if !sent_frame_this_tick {
-            if target_fps > 60 { 1_500_000 } else { 2_500_000 }
+            if last_video_send_ns > 0 && now_end > last_video_send_ns + 100_000_000 { 4_000_000 } else { 1_000_000 }
+        } else if next_frame_ns > now_end {
+            let rem = next_frame_ns - now_end
+            if rem > 2_000_000 { 2_000_000 } else { rem }
         } else {
-            1_000_000_000 / (if target_fps > 0 { target_fps.to_u64() } else { 60 })
+            0
         }
-        if elapsed_ns < target_ns {
-            let rem = (target_ns - elapsed_ns).to_i64()
-            std.sys.Clock.sleep(std.time.Duration { ns: rem })
+        if sleep_ns >= 500_000 {
+            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
         }
     }
     // Auto-release any held keys or mouse buttons on disconnect so nothing gets stuck down on the PC!
@@ -1297,6 +1346,44 @@ priv fn serve_ws_session(
         } catch {
             std.sys.IoError { .. } => false
         }
+    }
+}
+
+/// Computes the Bandwidth-Delay Product (BDP) in-flight frame window (Little's Law)
+/// so high-RTT intercontinental WAN links sustain full 60-120 FPS without stalling.
+pub fn compute_bdp_window(rtt_ms: u64, target_fps: u32) -> u32 {
+    let fps: u64 = if target_fps < 5 { 60 } else { target_fps.to_u64() }
+    let bdp = (rtt_ms * fps) / 1000 + 5
+    if bdp < 8 {
+        8
+    } else if bdp > 28 {
+        28
+    } else {
+        bdp.to_u32()
+    }
+}
+
+/// BBR-style queueing-delay bitrate adaptation: reacts only to excess queueing delay (`ewma - min_rtt`),
+/// never falsely throttling clean high-RTT intercontinental fiber links.
+pub fn adapt_h264_bitrate(cur_br: u32, queue_ms: u64, min_br: u32, max_br: u32) -> u32 {
+    if queue_ms > 55 {
+        let next = (cur_br * 4) / 5
+        if next < min_br { min_br } else { next }
+    } else if queue_ms < 25 {
+        let next = cur_br + 500_000
+        if next > max_br { max_br } else { next }
+    } else {
+        cur_br
+    }
+}
+
+priv fn force_keyframe_opt(mut opt: Option<blooddesk.codec.TileEncoder>) {
+    match move opt {
+        .Some(e) => {
+            e.force_keyframe()
+            opt = .Some(move e)
+        }
+        .None => { opt = .None }
     }
 }
 

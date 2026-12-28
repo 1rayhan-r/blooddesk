@@ -424,15 +424,21 @@ int32_t bd_win_dxgi_read_bgra(
     return rc >= 0 ? 1 : rc;
 }
 
-static int ensure_dib(HDC screen_dc, int w, int h) {
-    if (g_mem_dc && g_dib && g_bits && g_cached_w == w && g_cached_h == h) return 1;
+static void gdi_shutdown(void) {
     if (g_mem_dc) {
         if (g_old_bmp) { SelectObject(g_mem_dc, g_old_bmp); g_old_bmp = NULL; }
         DeleteDC(g_mem_dc);
         g_mem_dc = NULL;
     }
     if (g_dib) { DeleteObject(g_dib); g_dib = NULL; }
-    g_bits = NULL; g_cached_w = 0; g_cached_h = 0;
+    g_bits = NULL;
+    g_cached_w = 0;
+    g_cached_h = 0;
+}
+
+static int ensure_dib(HDC screen_dc, int w, int h) {
+    if (g_mem_dc && g_dib && g_bits && g_cached_w == w && g_cached_h == h) return 1;
+    gdi_shutdown();
 
     g_mem_dc = CreateCompatibleDC(screen_dc);
     if (!g_mem_dc) return 0;
@@ -757,4 +763,13 @@ int32_t bd_win_file_write_chunk(
     size_t wr = (data && data_len > 0) ? fwrite(data, 1, data_len, f) : 0;
     fclose(f);
     return (wr == data_len) ? (int32_t)wr : -4;
+}
+
+// Releases idle DXGI/GDI capture textures and asks Windows to trim the working set down to bare minimum RSS.
+void bd_win_trim_memory(void) {
+    dxgi_shutdown();
+    g_dxgi_tried = 0;
+    g_cur_saved = 0;
+    gdi_shutdown();
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }

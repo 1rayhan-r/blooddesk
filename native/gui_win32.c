@@ -1599,6 +1599,10 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) {
+                SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+                return 0;
+            }
             layout_edit_controls();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
@@ -1744,6 +1748,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
     layout_edit_controls();
     ShowWindow(g_app.hwnd, SW_SHOW);
     UpdateWindow(g_app.hwnd);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 
     start_host_process();
     start_internet_default();

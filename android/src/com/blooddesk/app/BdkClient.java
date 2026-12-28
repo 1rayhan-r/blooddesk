@@ -373,8 +373,8 @@ public final class BdkClient {
         try {
             Socket raw = new Socket();
             raw.setTcpNoDelay(true);
-            raw.setReceiveBufferSize(512 * 1024);
-            raw.setSendBufferSize(128 * 1024);
+            raw.setReceiveBufferSize(1024 * 1024);
+            raw.setSendBufferSize(256 * 1024);
             raw.connect(new InetSocketAddress(host, port), tls ? 8000 : 5000);
             Socket s = raw;
             if (tls) {

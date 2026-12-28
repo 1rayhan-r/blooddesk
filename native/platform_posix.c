@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 static void bd_posix_config_path(const char *name, char out[512]) {
     const char *xdg = getenv("XDG_CONFIG_HOME");
@@ -497,6 +500,13 @@ int32_t bd_gui_run(int32_t auto_wan) {
     return -1;
 }
 
+void bd_win_trim_memory(void) {
+    shm_teardown();
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
 #else
 
 int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
@@ -542,5 +552,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
     (void)auto_wan;
     return -1;
 }
+
+void bd_win_trim_memory(void) {}
 
 #endif

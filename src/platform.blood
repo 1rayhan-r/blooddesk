@@ -85,6 +85,7 @@ extern service NativeHost {
     fn audio_start() -> i32 = "bd_audio_start"
     fn audio_read_adpcm(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_audio_read_adpcm"
     fn audio_stop() = "bd_audio_stop"
+    fn trim_memory() = "bd_win_trim_memory"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -137,6 +138,7 @@ pub service DeskPlatform {
     fn audio_start() -> bool
     fn audio_read_adpcm(mut dst: Vec<u8>) -> i32
     fn audio_stop()
+    fn trim_memory()
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -344,6 +346,10 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn audio_stop() {
         NativeHost.audio_stop()
+    }
+
+    fn trim_memory() {
+        NativeHost.trim_memory()
     }
 }
 
