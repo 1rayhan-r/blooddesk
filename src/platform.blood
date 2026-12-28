@@ -51,6 +51,7 @@ extern service NativeHost {
     ) -> i32 = "bd_rgba_downscale_2x"
     fn h264_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> i32 = "bd_h264_init"
     fn hevc_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> i32 = "bd_hevc_init"
+    fn hevc_init_hdr(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> i32 = "bd_hevc_init_hdr"
     fn h264_encode_rgba(
         @ptr rgba: [u8],
         src_w: u32,
@@ -83,6 +84,14 @@ extern service NativeHost {
         @ptr data: [u8],
         data_len: u64,
     ) -> i32 = "bd_win_file_write_chunk"
+    fn file_read_chunk(
+        @ptr name: [u8],
+        name_len: u64,
+        offset: u64,
+        @ptr mut out_buf: [u8],
+        out_cap: u64,
+    ) -> i32 = "bd_win_file_read_chunk"
+    fn file_size(@ptr name: [u8], name_len: u64) -> i64 = "bd_win_file_size"
     fn audio_start() -> i32 = "bd_audio_start"
     fn audio_read_adpcm(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_audio_read_adpcm"
     fn audio_stop() = "bd_audio_stop"
@@ -91,11 +100,16 @@ extern service NativeHost {
     fn udp_send(dst_ip_be: u32, dst_port: u16, @ptr data: [u8], len: u64) -> i32 = "bd_udp_send"
     fn udp_recv(@ptr mut dst: [u8], cap: u64, @ptr mut out_ip: [u32], @ptr mut out_port: [u16]) -> i32 = "bd_udp_recv"
     fn udp_close() = "bd_udp_close"
+    fn udp_wol(@ptr mac6: [u8], bcast_ip_be: u32, port: u16) -> i32 = "bd_udp_wol"
     fn p256_init(@ptr mut pub65: [u8], cap: u64) -> i32 = "bd_p256_init"
     fn p256_sign(@ptr hash32: [u8], hash_len: u64, @ptr mut der_out: [u8], cap: u64) -> i32 = "bd_p256_sign"
     fn display_list(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_display_list"
     fn display_set_mode(mon_idx: i32, w: u32, h: u32, hz: u32) -> i32 = "bd_display_set_mode"
     fn display_vdd_manage(action: i32, w: u32, h: u32, hz: u32) -> i32 = "bd_display_vdd_manage"
+    fn display_match(action: i32, mon_idx: i32, req_w: u32, req_h: u32) -> i32 = "bd_display_match"
+    fn service_manage(action: i32) -> i32 = "bd_service_manage"
+    fn service_run() -> i32 = "bd_service_run"
+    fn send_sas() -> i32 = "bd_send_sas"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -124,6 +138,7 @@ pub service DeskPlatform {
     fn downscale_2x(src: [u8], src_w: u32, src_h: u32, mut dst: Vec<u8>) -> (u32, u32)
     fn h264_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool
     fn hevc_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool
+    fn hevc_init_hdr(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool
     fn h264_encode_rgba(
         rgba: [u8],
         src_w: u32,
@@ -146,6 +161,8 @@ pub service DeskPlatform {
     fn set_monitor(idx: u8) -> u8
     fn clipboard_seq() -> u32
     fn file_write_chunk(filename: str, offset: u64, data: [u8]) -> i32
+    fn file_read_chunk(filename: str, offset: u64, mut out_buf: Vec<u8>) -> i32
+    fn file_size(filename: str) -> i64
     fn audio_start() -> bool
     fn audio_read_adpcm(mut dst: Vec<u8>) -> i32
     fn audio_stop()
@@ -154,11 +171,16 @@ pub service DeskPlatform {
     fn udp_send(dst_ip_be: u32, dst_port: u16, data: [u8]) -> i32
     fn udp_recv(mut dst: Vec<u8>) -> (i32, u32, u16)
     fn udp_close()
+    fn udp_wol(mac6: [u8; 6], bcast_ip_be: u32, port: u16) -> bool
     fn p256_init(mut pub65: Vec<u8>) -> bool
     fn p256_sign(hash32: [u8], mut der_out: Vec<u8>) -> i32
     fn display_list() -> str
     fn display_set_mode(mon_idx: i32, w: u32, h: u32, hz: u32) -> i32
     fn display_vdd_manage(action: i32, w: u32, h: u32, hz: u32) -> i32
+    fn display_match(action: i32, mon_idx: i32, req_w: u32, req_h: u32) -> i32
+    fn service_manage(action: i32) -> i32
+    fn service_run() -> i32
+    fn send_sas() -> bool
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -268,6 +290,10 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         NativeHost.hevc_init(w, h, fps, bitrate_bps) == 0
     }
 
+    fn hevc_init_hdr(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool {
+        NativeHost.hevc_init_hdr(w, h, fps, bitrate_bps) == 0
+    }
+
     fn h264_encode_rgba(
         rgba: [u8],
         src_w: u32,
@@ -358,6 +384,18 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         NativeHost.file_write_chunk(nb.view_of(), nb.len(), offset, data, data.len)
     }
 
+    fn file_read_chunk(filename: str, offset: u64, mut out_buf: Vec<u8>) -> i32 {
+        let nb = std.bytes.of_str(filename)
+        let cap = out_buf.len()
+        if cap == 0 { return -1 }
+        NativeHost.file_read_chunk(nb.view_of(), nb.len(), offset, mut out_buf.items.slice_mut(0, cap), cap)
+    }
+
+    fn file_size(filename: str) -> i64 {
+        let nb = std.bytes.of_str(filename)
+        NativeHost.file_size(nb.view_of(), nb.len())
+    }
+
     fn audio_start() -> bool {
         NativeHost.audio_start() == 0
     }
@@ -397,6 +435,10 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         NativeHost.udp_close()
     }
 
+    fn udp_wol(mac6: [u8; 6], bcast_ip_be: u32, port: u16) -> bool {
+        NativeHost.udp_wol(mac6, bcast_ip_be, port) == 0
+    }
+
     fn p256_init(mut pub65: Vec<u8>) -> bool {
         if pub65.len() != 65 {
             pub65.clear()
@@ -427,6 +469,22 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn display_vdd_manage(action: i32, w: u32, h: u32, hz: u32) -> i32 {
         NativeHost.display_vdd_manage(action, w, h, hz)
+    }
+
+    fn display_match(action: i32, mon_idx: i32, req_w: u32, req_h: u32) -> i32 {
+        NativeHost.display_match(action, mon_idx, req_w, req_h)
+    }
+
+    fn service_manage(action: i32) -> i32 {
+        NativeHost.service_manage(action)
+    }
+
+    fn service_run() -> i32 {
+        NativeHost.service_run()
+    }
+
+    fn send_sas() -> bool {
+        NativeHost.send_sas() == 0
     }
 }
 

@@ -3,7 +3,9 @@
 // builds cleanly on any Linux distro or CI without X11 dev headers, and delivers zero-copy MIT-SHM
 // screen capture + full keyboard/gaming scancode injection when DISPLAY is active.
 
-#define _POSIX_C_SOURCE 200809L
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -14,6 +16,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <dlfcn.h>
 #if defined(__linux__) && defined(__GLIBC__)
@@ -86,13 +89,8 @@ int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
     return res;
 }
 
-int32_t bd_win_file_write_chunk(
-    const uint8_t *name, size_t name_len,
-    uint64_t offset,
-    const uint8_t *data, size_t data_len
-) {
-    const uint64_t max_file = 64ull * 1024ull * 1024ull;
-    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
+static int sanitize_posix_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
+    if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
     char clean[128];
     size_t clen = 0;
     for (size_t i = 0; i < name_len && clen < 110; i++) {
@@ -110,20 +108,94 @@ int32_t bd_win_file_write_chunk(
     else { clean[clen] = '\0'; }
 
     const char *home = getenv("HOME");
-    char dl[384], dir[448], full[600];
+    char dl[384], dir[448];
     snprintf(dl, sizeof(dl), "%s/Downloads", (home && home[0]) ? home : ".");
     mkdir(dl, 0755);
     snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
     mkdir(dir, 0755);
-    snprintf(full, sizeof(full), "%s/%s", dir, clean);
+    snprintf(full, full_cap, "%s/%s", dir, clean);
+    return 1;
+}
 
-    FILE *f = fopen(full, offset == 0 ? "wb" : "r+b");
-    if (!f && offset > 0) f = fopen(full, "wb");
-    if (!f) return -2;
-    if (offset > 0 && fseek(f, (long)offset, SEEK_SET) != 0) { fclose(f); return -3; }
-    size_t wr = (data && data_len > 0) ? fwrite(data, 1, data_len, f) : 0;
-    fclose(f);
+static FILE    *g_wr_f = NULL;
+static char     g_wr_path[600] = {0};
+static uint64_t g_wr_pos = 0;
+
+int32_t bd_win_file_write_chunk(
+    const uint8_t *name, size_t name_len,
+    uint64_t offset,
+    const uint8_t *data, size_t data_len
+) {
+    if (offset == UINT64_MAX) {
+        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = '\0'; g_wr_pos = 0; }
+        return 0;
+    }
+    const uint64_t max_file = 4ull * 1024ull * 1024ull * 1024ull;
+    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
+    char full[600];
+    if (!sanitize_posix_download(name, name_len, full, sizeof(full))) return -1;
+
+    if (!g_wr_f || offset == 0 || strcmp(full, g_wr_path) != 0) {
+        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; }
+        g_wr_f = fopen(full, offset == 0 ? "wb" : "r+b");
+        if (!g_wr_f && offset > 0) g_wr_f = fopen(full, "wb");
+        if (!g_wr_f) { g_wr_path[0] = '\0'; return -2; }
+        setvbuf(g_wr_f, NULL, _IOFBF, 1024 * 1024);
+        strncpy(g_wr_path, full, sizeof(g_wr_path) - 1);
+        g_wr_path[sizeof(g_wr_path) - 1] = '\0';
+        g_wr_pos = 0;
+    }
+    if (offset != g_wr_pos) {
+        if (fseeko(g_wr_f, (off_t)offset, SEEK_SET) != 0) { fclose(g_wr_f); g_wr_f = NULL; return -3; }
+        g_wr_pos = offset;
+    }
+    size_t wr = (data && data_len > 0) ? fwrite(data, 1, data_len, g_wr_f) : 0;
+    g_wr_pos += wr;
     return (wr == data_len) ? (int32_t)wr : -4;
+}
+
+int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
+    if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = '\0'; g_wr_pos = 0; }
+    char full[600];
+    if (!sanitize_posix_download(name, name_len, full, sizeof(full))) return -1;
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    return (int64_t)st.st_size;
+}
+
+static FILE    *g_rd_f = NULL;
+static char     g_rd_path[600] = {0};
+static uint64_t g_rd_pos = 0;
+
+int32_t bd_win_file_read_chunk(
+    const uint8_t *name, size_t name_len,
+    uint64_t offset,
+    uint8_t *out_buf, size_t out_cap
+) {
+    if (offset == UINT64_MAX) {
+        if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; g_rd_path[0] = '\0'; g_rd_pos = 0; }
+        return 0;
+    }
+    if (!out_buf || out_cap == 0) return -1;
+    char full[600];
+    if (!sanitize_posix_download(name, name_len, full, sizeof(full))) return -1;
+    if (!g_rd_f || strcmp(full, g_rd_path) != 0) {
+        if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; }
+        g_rd_f = fopen(full, "rb");
+        if (!g_rd_f) { g_rd_path[0] = '\0'; return -2; }
+        setvbuf(g_rd_f, NULL, _IOFBF, 1024 * 1024);
+        strncpy(g_rd_path, full, sizeof(g_rd_path) - 1);
+        g_rd_path[sizeof(g_rd_path) - 1] = '\0';
+        g_rd_pos = 0;
+    }
+    if (offset != g_rd_pos) {
+        if (fseeko(g_rd_f, (off_t)offset, SEEK_SET) != 0) { fclose(g_rd_f); g_rd_f = NULL; return -3; }
+        g_rd_pos = offset;
+    }
+    size_t rd = fread(out_buf, 1, out_cap, g_rd_f);
+    g_rd_pos += rd;
+    if (rd < out_cap) { fclose(g_rd_f); g_rd_f = NULL; g_rd_path[0] = '\0'; g_rd_pos = 0; }
+    return (int32_t)rd;
 }
 
 int32_t bd_win_monitor_count(void) { return 1; }
@@ -137,6 +209,11 @@ void bd_audio_stop(void) {}
 #include <dlfcn.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
+#include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <linux/uinput.h>
+#include <signal.h>
+extern int32_t bd_linux_gui_run(int32_t auto_wan);
 
 typedef void Display;
 typedef void Visual;
@@ -326,21 +403,143 @@ static int ensure_x11(void) {
     return 1;
 }
 
-int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
-    if (!ensure_x11()) {
-        if (out_w) *out_w = 0;
-        if (out_h) *out_h = 0;
+// ---- Linux Wayland (grim wlroots screencopy) + uinput virtual input device ----
+static int g_uinput_fd = -1;
+static int g_uinput_tried = 0;
+
+static int is_wayland_session(void) {
+    const char *wd = getenv("WAYLAND_DISPLAY");
+    const char *st = getenv("XDG_SESSION_TYPE");
+    return (wd && wd[0]) || (st && strcmp(st, "wayland") == 0);
+}
+
+static int ensure_uinput(void) {
+    if (g_uinput_tried) return g_uinput_fd >= 0;
+    g_uinput_tried = 1;
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return 0;
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    ioctl(fd, UI_SET_EVBIT, EV_ABS);
+    ioctl(fd, UI_SET_EVBIT, EV_REL);
+    ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
+    ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
+    ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
+    ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE);
+    for (int k = 1; k < 248; k++) ioctl(fd, UI_SET_KEYBIT, k);
+    ioctl(fd, UI_SET_ABSBIT, ABS_X);
+    ioctl(fd, UI_SET_ABSBIT, ABS_Y);
+
+    struct uinput_abs_setup ax, ay;
+    memset(&ax, 0, sizeof(ax)); memset(&ay, 0, sizeof(ay));
+    ax.code = ABS_X; ax.absinfo.minimum = 0; ax.absinfo.maximum = 65535;
+    ay.code = ABS_Y; ay.absinfo.minimum = 0; ay.absinfo.maximum = 65535;
+    ioctl(fd, UI_ABS_SETUP, &ax);
+    ioctl(fd, UI_ABS_SETUP, &ay);
+
+    struct uinput_setup us;
+    memset(&us, 0, sizeof(us));
+    us.id.bustype = BUS_USB;
+    us.id.vendor = 0x1d6b;
+    us.id.product = 0xbd01;
+    strncpy(us.name, "BloodDesk Virtual Input", UINPUT_MAX_NAME_SIZE - 1);
+    if (ioctl(fd, UI_DEV_SETUP, &us) != 0 || ioctl(fd, UI_DEV_CREATE) != 0) {
+        close(fd);
+        return 0;
+    }
+    g_uinput_fd = fd;
+    return 1;
+}
+
+static void uinput_emit(uint16_t type, uint16_t code, int32_t val) {
+    if (g_uinput_fd < 0) return;
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type; ev.code = code; ev.value = val;
+    ssize_t w1 = write(g_uinput_fd, &ev, sizeof(ev)); (void)w1;
+    ev.type = EV_SYN; ev.code = SYN_REPORT; ev.value = 0;
+    ssize_t w2 = write(g_uinput_fd, &ev, sizeof(ev)); (void)w2;
+}
+
+static uint16_t vk_to_linux_key(uint16_t vk) {
+    static const uint16_t letters[26] = {
+        KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J, KEY_K, KEY_L, KEY_M,
+        KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T, KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z
+    };
+    if (vk >= 'A' && vk <= 'Z') return letters[vk - 'A'];
+    if (vk >= '1' && vk <= '9') return (uint16_t)(KEY_1 + (vk - '1'));
+    if (vk == '0') return KEY_0;
+    if (vk >= 0x70 && vk <= 0x79) return (uint16_t)(KEY_F1 + (vk - 0x70));
+    switch (vk) {
+        case 0x08: return KEY_BACKSPACE; case 0x09: return KEY_TAB; case 0x0D: return KEY_ENTER;
+        case 0x10: case 0xA0: return KEY_LEFTSHIFT; case 0xA1: return KEY_RIGHTSHIFT;
+        case 0x11: case 0xA2: return KEY_LEFTCTRL; case 0xA3: return KEY_RIGHTCTRL;
+        case 0x12: case 0xA4: return KEY_LEFTALT; case 0xA5: return KEY_RIGHTALT;
+        case 0x1B: return KEY_ESC; case 0x20: return KEY_SPACE;
+        case 0x21: return KEY_PAGEUP; case 0x22: return KEY_PAGEDOWN;
+        case 0x23: return KEY_END; case 0x24: return KEY_HOME;
+        case 0x25: return KEY_LEFT; case 0x26: return KEY_UP; case 0x27: return KEY_RIGHT; case 0x28: return KEY_DOWN;
+        case 0x2D: return KEY_INSERT; case 0x2E: return KEY_DELETE;
+        case 0x5B: return KEY_LEFTMETA; case 0x5C: return KEY_RIGHTMETA;
+        case 0x7A: return KEY_F11; case 0x7B: return KEY_F12;
+        default: return 0;
+    }
+}
+
+static int capture_wayland_grim_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
+    FILE *p = popen("grim -t ppm - 2>/dev/null", "r");
+    if (!p) return -1;
+    char hdr[64] = {0};
+    int w = 0, h = 0, maxv = 0;
+    if (fscanf(p, "%63s %d %d %d", hdr, &w, &h, &maxv) != 4 || strcmp(hdr, "P6") != 0 || w <= 0 || h <= 0) {
+        pclose(p);
         return -1;
     }
-    int w = g_dw(g_dpy, g_scr);
-    int h = g_dh(g_dpy, g_scr);
-    if (w <= 0 || h <= 0) return -1;
+    fgetc(p);
+    size_t need = (size_t)w * (size_t)h * 4u;
     if (out_w) *out_w = (uint32_t)w;
     if (out_h) *out_h = (uint32_t)h;
-    return 0;
+    if (!dst || dst_cap < need) { pclose(p); return -2; }
+    size_t rgb_len = (size_t)w * (size_t)h * 3u;
+    uint8_t *rgb = (uint8_t *)malloc(rgb_len);
+    if (!rgb) { pclose(p); return -3; }
+    size_t got = fread(rgb, 1, rgb_len, p);
+    pclose(p);
+    if (got != rgb_len) { free(rgb); return -4; }
+    for (size_t i = 0, o = 0; i < rgb_len; i += 3, o += 4) {
+        dst[o] = rgb[i]; dst[o + 1] = rgb[i + 1]; dst[o + 2] = rgb[i + 2]; dst[o + 3] = 255u;
+    }
+    free(rgb);
+    return (int)need;
+}
+
+int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
+    if (ensure_x11()) {
+        int w = g_dw(g_dpy, g_scr);
+        int h = g_dh(g_dpy, g_scr);
+        if (w > 0 && h > 0) {
+            if (out_w) *out_w = (uint32_t)w;
+            if (out_h) *out_h = (uint32_t)h;
+            return 0;
+        }
+    }
+    if (is_wayland_session()) {
+        FILE *p = popen("grim -t ppm - 2>/dev/null", "r");
+        if (p) {
+            char hdr[32] = {0}; int w = 0, h = 0, mv = 0;
+            int ok = (fscanf(p, "%31s %d %d %d", hdr, &w, &h, &mv) == 4 && w > 0 && h > 0);
+            pclose(p);
+            if (ok) { if (out_w) *out_w = (uint32_t)w; if (out_h) *out_h = (uint32_t)h; return 0; }
+        }
+    }
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    return -1;
 }
 
 int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
+    if (is_wayland_session() && !ensure_x11()) {
+        return capture_wayland_grim_rgba(dst, dst_cap, out_w, out_h);
+    }
     if (!ensure_x11()) return -1;
     int w = g_dw(g_dpy, g_scr);
     int h = g_dh(g_dpy, g_scr);
@@ -349,7 +548,6 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
     if (out_h) *out_h = (uint32_t)h;
     if (!dst || dst_cap < need || w <= 0 || h <= 0) return -2;
 
-    // Fast path: zero-socket-copy MIT-SHM capture + 64-bit SWAR swizzle.
     if (ensure_shm_image(w, h) && g_shm_get(g_dpy, g_root, g_shm_img, 0, 0, ~0UL)) {
         for (int y = 0; y < h; y++) {
             const uint8_t *srow = (const uint8_t *)g_shm_img->data + (size_t)y * (size_t)g_shm_img->bytes_per_line;
@@ -369,7 +567,13 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
 }
 
 int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
-    (void)w; (void)h;
+    if (is_wayland_session() && ensure_uinput() && w > 0 && h > 0) {
+        int32_t ax = (int32_t)(((uint64_t)x * 65535u) / (uint64_t)(w > 1 ? w - 1 : 1));
+        int32_t ay = (int32_t)(((uint64_t)y * 65535u) / (uint64_t)(h > 1 ? h - 1 : 1));
+        uinput_emit(EV_ABS, ABS_X, ax);
+        uinput_emit(EV_ABS, ABS_Y, ay);
+        return 0;
+    }
     if (!ensure_x11() || !g_warp || !g_flush) return -1;
     g_warp(g_dpy, 0, g_root, 0, 0, 0, 0, (int)x, (int)y);
     g_flush(g_dpy);
@@ -377,6 +581,11 @@ int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
 }
 
 int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
+    if (is_wayland_session() && ensure_uinput()) {
+        uint16_t code = (button == 0) ? BTN_LEFT : (button == 1 ? BTN_RIGHT : BTN_MIDDLE);
+        uinput_emit(EV_KEY, code, down ? 1 : 0);
+        return 0;
+    }
     if (!ensure_x11() || !g_btn || !g_flush) return -1;
     unsigned int xbtn = (button == 0) ? 1u : (button == 1 ? 3u : 2u);
     g_btn(g_dpy, xbtn, down ? 1 : 0, 0);
@@ -385,6 +594,10 @@ int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
 }
 
 int32_t bd_win_mouse_wheel(int16_t delta_y) {
+    if (is_wayland_session() && ensure_uinput()) {
+        uinput_emit(EV_REL, REL_WHEEL, delta_y > 0 ? 1 : -1);
+        return 0;
+    }
     if (!ensure_x11() || !g_btn || !g_flush) return -1;
     unsigned int xbtn = delta_y > 0 ? 4u : 5u;
     g_btn(g_dpy, xbtn, 1, 0);
@@ -438,6 +651,10 @@ static unsigned long vk_to_keysym(uint16_t vk) {
 }
 
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
+    if (is_wayland_session() && ensure_uinput()) {
+        uint16_t lk = vk_to_linux_key(vk);
+        if (lk != 0) { uinput_emit(EV_KEY, lk, down ? 1 : 0); return 0; }
+    }
     if (!ensure_x11() || !g_key || !g_ks2kc || !g_flush) return -1;
     unsigned long ks = vk_to_keysym(vk);
     if (ks == 0) return -1;
@@ -476,14 +693,102 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     return n == len ? 0 : -2;
 }
 
+// ---- Linux Hardware VA-API / NVENC / x264 zero-header pipe encoder ----
+static pid_t    g_ff_pid   = 0;
+static int      g_ff_in    = -1;
+static int      g_ff_out   = -1;
+static uint32_t g_ff_w     = 0;
+static uint32_t g_ff_h     = 0;
+static int      g_ff_hevc  = 0;
+
+void bd_h264_close(void) {
+    if (g_ff_in >= 0) { close(g_ff_in); g_ff_in = -1; }
+    if (g_ff_out >= 0) { close(g_ff_out); g_ff_out = -1; }
+    if (g_ff_pid > 0) {
+        kill(g_ff_pid, SIGTERM);
+        int st = 0;
+        waitpid(g_ff_pid, &st, 0);
+        g_ff_pid = 0;
+    }
+    g_ff_w = 0; g_ff_h = 0; g_ff_hevc = 0;
+}
+
+static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    w &= ~1u; h &= ~1u;
+    if (w < 64u || h < 64u) return -1;
+    if (system("command -v ffmpeg >/dev/null 2>&1") != 0) return -1;
+    bd_h264_close();
+
+    int has_vaapi = (access("/dev/dri/renderD128", R_OK | W_OK) == 0);
+    int in_p[2], out_p[2];
+    if (pipe(in_p) != 0) return -2;
+    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return -2; }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        return -3;
+    }
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+
+        char sz[32], fr[16], br[24], cmd[512];
+        snprintf(sz, sizeof(sz), "%ux%u", w, h);
+        snprintf(fr, sizeof(fr), "%u", fps ? fps : 60u);
+        snprintf(br, sizeof(br), "%uk", (bitrate_bps / 1000u) ? (bitrate_bps / 1000u) : 4000u);
+
+        if (is_hevc && has_vaapi) {
+            const char *vf = is_hdr10 ? "format=p010,hwupload" : "format=nv12,hwupload";
+            snprintf(cmd, sizeof(cmd),
+                "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
+                "-vaapi_device /dev/dri/renderD128 -vf '%s' -c:v hevc_vaapi -b:v %s -bf 0 -g %u -f hevc pipe:1",
+                sz, fr, vf, br, (fps ? fps : 60u) * 2u);
+        } else if (has_vaapi && !is_hevc) {
+            snprintf(cmd, sizeof(cmd),
+                "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
+                "-vaapi_device /dev/dri/renderD128 -vf 'format=nv12,hwupload' -c:v h264_vaapi -b:v %s -bf 0 -g %u -f h264 pipe:1",
+                sz, fr, br, (fps ? fps : 60u) * 2u);
+        } else if (is_hevc) {
+            snprintf(cmd, sizeof(cmd),
+                "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
+                "-c:v libx265 -preset ultrafast -tune zerolatency -pix_fmt %s -b:v %s -f hevc pipe:1",
+                sz, fr, is_hdr10 ? "yuv420p10le" : "yuv420p", br);
+        } else {
+            snprintf(cmd, sizeof(cmd),
+                "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
+                "-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -b:v %s -bf 0 -g %u -f h264 pipe:1",
+                sz, fr, br, (fps ? fps : 60u) * 2u);
+        }
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+    int fl = fcntl(out_p[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(out_p[0], F_SETFL, fl | O_NONBLOCK);
+    g_ff_pid = pid;
+    g_ff_in = in_p[1];
+    g_ff_out = out_p[0];
+    g_ff_w = w;
+    g_ff_h = h;
+    g_ff_hevc = is_hevc;
+    return 0;
+}
+
 int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
-    (void)w; (void)h; (void)fps; (void)bitrate_bps;
-    return -1;
+    return start_linux_video_pipe(0, 0, w, h, fps, bitrate_bps);
 }
 
 int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
-    (void)w; (void)h; (void)fps; (void)bitrate_bps;
-    return -1;
+    return start_linux_video_pipe(1, 0, w, h, fps, bitrate_bps);
+}
+
+int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    return start_linux_video_pipe(1, 1, w, h, fps, bitrate_bps);
 }
 
 int32_t bd_h264_encode_rgba(
@@ -491,10 +796,41 @@ int32_t bd_h264_encode_rgba(
     int32_t force_key, uint32_t bitrate_bps,
     uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
 ) {
-    (void)rgba; (void)src_w; (void)src_h; (void)force_key; (void)bitrate_bps;
-    (void)out_buf; (void)out_cap;
+    (void)force_key; (void)bitrate_bps;
     if (out_flags) *out_flags = 0;
-    return -1;
+    if (g_ff_in < 0 || g_ff_out < 0 || !rgba || !out_buf || src_w != g_ff_w || src_h != g_ff_h) return -1;
+    size_t frame_bytes = (size_t)src_w * (size_t)src_h * 4u;
+    size_t written = 0;
+    while (written < frame_bytes) {
+        ssize_t w = write(g_ff_in, rgba + written, frame_bytes - written);
+        if (w <= 0) { if (errno == EINTR) continue; bd_h264_close(); return -2; }
+        written += (size_t)w;
+    }
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(g_ff_out, &rfds);
+    struct timeval tv = { 0, 16000 };
+    if (select(g_ff_out + 1, &rfds, NULL, NULL, &tv) <= 0) return 0;
+    size_t got = 0;
+    while (got < out_cap) {
+        ssize_t r = read(g_ff_out, out_buf + got, out_cap - got);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (got >= 5 && out_flags) {
+        for (size_t i = 0; i + 4 < got; i++) {
+            if (out_buf[i] == 0 && out_buf[i+1] == 0 && out_buf[i+2] == 1) {
+                uint8_t nt = g_ff_hevc ? ((out_buf[i+3] >> 1) & 0x3Fu) : (out_buf[i+3] & 0x1Fu);
+                if ((!g_ff_hevc && nt == 5) || (g_ff_hevc && (nt == 19 || nt == 20 || nt == 21))) {
+                    *out_flags = 1u;
+                    break;
+                }
+            }
+        }
+    }
+    return (int32_t)got;
 }
 
 int32_t bd_h264_capture_and_encode(
@@ -505,11 +841,8 @@ int32_t bd_h264_capture_and_encode(
     return -99;
 }
 
-void bd_h264_close(void) {}
-
 int32_t bd_gui_run(int32_t auto_wan) {
-    (void)auto_wan;
-    return -1;
+    return bd_linux_gui_run(auto_wan);
 }
 
 void bd_win_trim_memory(void) {
@@ -540,6 +873,8 @@ int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) { (void)utf16;(void)dow
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) { (void)dst;(void)dst_cap; return -1; }
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) { (void)src;(void)len; return -1; }
 int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { (void)w;(void)h;(void)fps;(void)bitrate_bps; return -1; }
+int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { (void)w;(void)h;(void)fps;(void)bitrate_bps; return -1; }
+int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { (void)w;(void)h;(void)fps;(void)bitrate_bps; return -1; }
 int32_t bd_h264_encode_rgba(
     const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
     int32_t force_key, uint32_t bitrate_bps,
@@ -640,6 +975,25 @@ int32_t bd_udp_recv(uint8_t *dst, size_t cap, uint32_t *out_ip_be, uint16_t *out
     return (int32_t)rc;
 }
 
+int32_t bd_udp_wol(const uint8_t *mac6, uint32_t bcast_ip_be, uint16_t port) {
+    if (!mac6) return -1;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -2;
+    int bcast = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
+    uint8_t magic[102];
+    memset(magic, 0xFF, 6);
+    for (int i = 0; i < 16; i++) memcpy(magic + 6 + i * 6, mac6, 6);
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = bcast_ip_be ? bcast_ip_be : htonl(INADDR_BROADCAST);
+    dst.sin_port = htons(port ? port : 9u);
+    ssize_t n = sendto(fd, magic, sizeof(magic), 0, (struct sockaddr *)&dst, sizeof(dst));
+    close(fd);
+    return n == (ssize_t)sizeof(magic) ? 0 : -3;
+}
+
 // ---- Ephemeral NIST P-256 ECDSA keypair + DER signing for BloodRTC DTLS 1.2 (runtime dlopen libcrypto) ----
 typedef void *(*fn_EC_KEY_new_by_curve_name)(int nid);
 typedef int (*fn_EC_KEY_generate_key)(void *key);
@@ -693,16 +1047,55 @@ int32_t bd_display_list(uint8_t *dst, size_t cap) {
     if (!dst || cap < 32u) return -1;
     uint32_t w = 0, h = 0;
     if (bd_win_screen_size(&w, &h) != 0) return 0;
-    int n = snprintf((char *)dst, cap, "0|DISPLAY0|%u|%u|60|1|0|X11\n", w, h);
+    const char *be = getenv("WAYLAND_DISPLAY") ? "Wayland" : "X11";
+    int n = snprintf((char *)dst, cap, "0|DISPLAY0|%u|%u|60|1|0|%s\n", w, h, be);
     return n > 0 ? n : 0;
 }
 
 int32_t bd_display_set_mode(int32_t mon_idx, uint32_t width, uint32_t height, uint32_t hz) {
-    (void)mon_idx; (void)width; (void)height; (void)hz;
-    return -1;
+    (void)mon_idx;
+    if (width < 640u || height < 480u) return -1;
+    char cmd[256];
+    if (getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
+        snprintf(cmd, sizeof(cmd), "hyprctl keyword monitor ',%ux%u@%u,auto,1' >/dev/null 2>&1", width, height, hz ? hz : 60u);
+        return system(cmd) == 0 ? 0 : -2;
+    }
+    snprintf(cmd, sizeof(cmd), "xrandr --size %ux%u >/dev/null 2>&1", width, height);
+    return system(cmd) == 0 ? 0 : -2;
 }
 
 int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, uint32_t hz) {
-    (void)action; (void)width; (void)height; (void)hz;
+    (void)width; (void)height; (void)hz;
+    if (getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
+        if (action == 0) return 1;
+        if (action == 1) return system("hyprctl output create headless >/dev/null 2>&1") == 0 ? 1 : -2;
+        if (action == 2) return system("hyprctl output remove HEADLESS-1 >/dev/null 2>&1") == 0 ? 1 : -2;
+    }
+    if (getenv("SWAYSOCK")) {
+        if (action == 0) return 1;
+        if (action == 1) return system("swaymsg create_output >/dev/null 2>&1") == 0 ? 1 : -2;
+        if (action == 2) return system("swaymsg output HEADLESS-1 unplug >/dev/null 2>&1") == 0 ? 1 : -2;
+    }
     return 0;
 }
+
+int32_t bd_display_match(int32_t action, int32_t mon_idx, uint32_t req_w, uint32_t req_h) {
+    if (action == 0) return 0;
+    return bd_display_set_mode(mon_idx, req_w, req_h, 60u);
+}
+
+int32_t bd_service_manage(int32_t action) {
+    if (action == 0) {
+        return system("systemctl --user is-active --quiet blooddesk-host.service 2>/dev/null") == 0 ? 2 : 0;
+    }
+    if (action == 1) {
+        return system("systemctl --user enable --now blooddesk-host.service >/dev/null 2>&1") == 0 ? 0 : -1;
+    }
+    if (action == 2) {
+        return system("systemctl --user disable --now blooddesk-host.service >/dev/null 2>&1") == 0 ? 0 : -1;
+    }
+    return -1;
+}
+
+int32_t bd_service_run(void) { return -1; }
+int32_t bd_send_sas(void) { return -1; }

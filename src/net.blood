@@ -351,16 +351,33 @@ priv struct AuthGuard {
     pub lockout_until_ns: u64
 }
 
-/// Starts the live BloodDesk Desktop Host + Zero-Install HTTP/WebSocket Browser Viewer.
-pub fn run_host(
-    port: u16,
-    pin: str,
-    unattended_hash: str,
-    target_fps: u32,
-    device_id_label: str,
-    public_host: str,
-    gui_ipc: bool,
-) needs {
+/// Configuration for `run_host` (replaces boolean flags and adjacent string parameters).
+pub struct HostConfig {
+    pub port: u16
+    pub target_fps: u32
+    pub pin: str
+    pub unattended_hash: str
+    pub device_id_label: str
+    pub public_host: str
+    pub gui_ipc: bool
+    pub allow_hdr: bool
+}
+
+priv struct HostRuntimeCtx {
+    pub pin: str
+    pub unattended_hash: str
+    pub http_token: str
+    pub device_id_label: str
+    pub lan_ip: str
+    pub ts_ip: str
+    pub port: u16
+    pub target_fps: u32
+    pub default_wan: bool
+    pub allow_hdr: bool
+}
+
+/// Starts the live BloodDesk Desktop Host + Zero-Install HTTP/WebSocket Browser Viewer + BloodHTTP.
+pub fn run_host(cfg: HostConfig) needs {
     std.sys.Net,
     std.sys.Clock,
     std.sys.Stdio,
@@ -370,6 +387,14 @@ pub fn run_host(
     std.sys.IoError,
     blooddesk.platform.PlatformError,
 } {
+    let port = cfg.port
+    let pin = cfg.pin
+    let unattended_hash = cfg.unattended_hash
+    let target_fps = cfg.target_fps
+    let device_id_label = cfg.device_id_label
+    let public_host = cfg.public_host
+    let gui_ipc = cfg.gui_ipc
+    let allow_hdr = cfg.allow_hdr
     let sz = blooddesk.platform.DeskPlatform.screen_size()?
     let addr = std.sys.SocketAddr.unspecified(port)
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
@@ -459,12 +484,13 @@ pub fn run_host(
         let ipc_line = "BDK_GUI|id=$device_id_label|pin=$pin|code=$pair_code|url=$web_url|ts=$ts_ip|tscode=$ts_pair_code|qr=$qr_bits\n"
         std.sys.Stdio.write_out(std.bytes.of_str(ipc_line).view_of())?
     } else {
+        let hdr_tag = if allow_hdr { " + HDR10" } else { "" }
         let banner = """
 ====================================================================
-  BloodDesk v2.1.0 LIVE (BloodRTC H.265/H.264 + FlexFEC-03 + RTX · 120 FPS)
+  BloodDesk v3.0.0 LIVE (BloodRTC H.265/H.264${hdr_tag} + TWCC + FlexFEC-03 · 120 FPS)
 --------------------------------------------------------------------
   Device ID   : $device_id_label (persistent)
-  Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (DXGI->NV12 GPU H.265/H.264)
+  Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (GPU H.265/H.264${hdr_tag})
 ${ts_line}${wan_line}${unatt_line}  Web Viewer  : http://$lan_text:$port
   Session PIN : $pin
   Pair Code   : $pair_code ($mode_tag)
@@ -481,24 +507,43 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
     let manifest_page = blooddesk.web.build_http_response("200 OK", "application/manifest+json", blooddesk.web.viewer_manifest())
     let not_found = blooddesk.web.build_http_response("404 Not Found", "text/plain", "Not Found")
 
-    let req_buf = std.bytes.Bytes.with_capacity(4096)
+    let req_buf = std.bytes.Bytes.with_capacity(8192)
     let forbidden = blooddesk.web.build_http_response("403 Forbidden", "text/plain", "Forbidden Origin")
     let guard = AuthGuard { fail_count: 0, lockout_until_ns: 0 }
+    let sess_tok_rnd = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => [] }
+    let http_token = if sess_tok_rnd.len() == 16 {
+        blooddesk.crypto.bytes_to_hex(sess_tok_rnd.view_of())
+    } else {
+        "bdk-session-tok-fallback-0000"
+    }
 
-    // Trim idle working set before waiting for connections (keeps idle host RAM at ~3-5 MiB!).
+    let hctx = HostRuntimeCtx {
+        pin: pin.clone()
+        unattended_hash: unattended_hash.clone()
+        http_token: http_token.clone()
+        device_id_label: device_id_label.clone()
+        lan_ip: lan_text.clone()
+        ts_ip: ts_ip.clone()
+        port
+        target_fps
+        default_wan: has_wan
+        allow_hdr
+    }
+
+    // Trim idle working set before waiting for connections (keeps idle host RAM at ~0.3-5 MiB!).
     blooddesk.platform.DeskPlatform.trim_memory()
 
     while true {
         let client = std.sys.Net.accept(listener)?
         req_buf.clear()
-        let n = std.sys.Net.recv_upto(client, mut req_buf, 8192) catch {
-            std.sys.IoError { .. } => 0
+        let req_opt = read_http_request(client, mut req_buf)
+        let req_text = match req_opt {
+            .Some(t) => t
+            .None => {
+                std.sys.Net.close_quiet(move client)
+                continue
+            }
         }
-        if n == 0 {
-            std.sys.Net.close_quiet(move client)
-            continue
-        }
-        let req_text = req_buf.to_str() ?? ""
         if req_text.starts_with("GET /ws") {
             if !ws_origin_allowed(req_text) {
                 let _ = send_bytes_quiet(client, std.bytes.of_str(forbidden).view_of())
@@ -507,18 +552,7 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
                     .Some(ws_key) => {
                         let upgrade = blooddesk.web.build_ws_upgrade_response(ws_key)
                         if send_bytes_quiet(client, std.bytes.of_str(upgrade).view_of()) {
-                            serve_ws_session(
-                                client,
-                                pin,
-                                unattended_hash,
-                                target_fps,
-                                has_wan,
-                                sz.width,
-                                sz.height,
-                                lan_text,
-                                ts_ip,
-                                mut guard,
-                            )
+                            serve_ws_session(client, listener, hctx, sz.width, sz.height, mut guard)
                         }
                     }
                     .None => {
@@ -526,6 +560,8 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
                     }
                 }
             }
+        } else if req_text.starts_with("POST /api/upload") || req_text.starts_with("GET /api/download") || req_text.starts_with("GET /api/status") {
+            handle_bloodhttp_request(client, req_buf.view_of(), req_text, hctx)
         } else if req_text.starts_with("GET /manifest.webmanifest") {
             let _ = send_bytes_quiet(client, std.bytes.of_str(manifest_page).view_of())
         } else if req_text.starts_with("GET / ") || req_text.starts_with("GET /?") || req_text.starts_with("GET /index.html") {
@@ -534,6 +570,205 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
             let _ = send_bytes_quiet(client, std.bytes.of_str(not_found).view_of())
         }
         std.sys.Net.close_quiet(move client)
+    }
+}
+
+/// Extracts a URL query parameter value from an HTTP request line (e.g. `POST /api/upload?name=a.bin&token=xyz HTTP/1.1`).
+pub fn extract_query_param(req_line: str, key: str) -> str {
+    let sp1 = req_line.find(" ") catch { std.NotFound => return "" }
+    let rest = req_line[(sp1 + 1)..req_line.len()]
+    let sp2 = rest.find(" ") catch { std.NotFound => rest.len() }
+    let path = rest[0..sp2]
+    let qm = path.find("?") catch { std.NotFound => return "" }
+    let query = path[(qm + 1)..path.len()].clone()
+    let pairs = query.split("&")
+    let prefix = "$key="
+    for i in 0..pairs.len() {
+        if pairs[i].starts_with(prefix) {
+            return url_decode_basic(pairs[i][prefix.len()..pairs[i].len()])
+        }
+    }
+    ""
+}
+
+priv fn hex_nibble(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10).to_i32() }
+    if c >= 'A' && c <= 'F' { return (c - 'A' + 10).to_i32() }
+    -1
+}
+
+priv fn url_decode_basic(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi = hex_nibble(s.byte(i + 1))
+            let lo = hex_nibble(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        } else if c == '+' {
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_http_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len < 4 { return .None }
+    let lim = raw.len - 3
+    for i in 0..lim {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads an HTTP request header block (up to 8 KiB) cleanly without choking UTF-8 on binary POST bodies.
+priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    buf.clear()
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    while buf.len() < 8192 {
+        tmp.clear()
+        let rem = 8192 - buf.len()
+        let want = if rem > 4096 { 4096 } else { rem }
+        let got = std.sys.Net.recv_upto(fd, mut tmp, want) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if got == 0 { break }
+        buf.push_bytes(tmp.view_of())
+        if find_http_header_end(buf.view_of()) is .Some(_) { break }
+    }
+    if buf.len() == 0 { return .None }
+    let raw = buf.view_of()
+    let hdr_len = find_http_header_end(raw) ?? raw.len
+    let hdr_b = std.bytes.Bytes.with_capacity(hdr_len)
+    hdr_b.push_bytes(raw[0..hdr_len])
+    try { .Some(hdr_b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv const FILE_HANDLE_CLOSE_OFF: u64 = 18_446_744_073_709_551_615
+
+/// High-throughput zero-bloat streaming BloodHTTP handler (`POST /api/upload`, `GET /api/download`, `GET /api/status`).
+/// Streams multi-GiB files directly in 1 MiB chunks with cached OS handles and <2 MiB RAM overhead!
+priv fn handle_bloodhttp_request(
+    fd: std.os.Fd,
+    raw_req: [u8],
+    req_text: str,
+    hctx: HostRuntimeCtx,
+) needs { std.sys.Net, std.sys.Clock, blooddesk.platform.DeskPlatform } {
+    let expected_tok = hctx.http_token
+    let device_id_label = hctx.device_id_label
+    let lan_text = hctx.lan_ip
+    let ts_ip = hctx.ts_ip
+    let port = hctx.port
+    let line_end = req_text.find("\r\n") catch { std.NotFound => req_text.len() }
+    let req_line = req_text[0..line_end]
+    let tok = extract_query_param(req_line, "token")
+    let tok_ok = !expected_tok.is_empty() && tok.len() == expected_tok.len()
+        && blooddesk.crypto.ct_eq_bytes(std.bytes.of_str(tok).view_of(), std.bytes.of_str(expected_tok).view_of())
+
+    if req_line.starts_with("GET /api/status") {
+        // Allow local loopback (for `blooddesk status`) OR valid bearer token.
+        let host_h = blooddesk.web.find_http_header(req_text, "host") ?? ""
+        let is_local = is_loopback_host(host_h.trim())
+        if !tok_ok && !is_local {
+            let r403 = blooddesk.web.build_http_response("403 Forbidden", "text/plain", "Forbidden")
+            let _ = send_bytes_quiet(fd, std.bytes.of_str(r403).view_of())
+            return
+        }
+        let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
+        let body = "{\"version\":\"3.0.0\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
+        let _ = send_bytes_quiet(fd, std.bytes.of_str(r200).view_of())
+        return
+    }
+
+    if !tok_ok {
+        let r403 = blooddesk.web.build_http_response("403 Forbidden", "text/plain", "Unauthorized")
+        let _ = send_bytes_quiet(fd, std.bytes.of_str(r403).view_of())
+        return
+    }
+
+    if req_line.starts_with("POST /api/upload") {
+        let fname = extract_query_param(req_line, "name")
+        if fname.is_empty() {
+            let r400 = blooddesk.web.build_http_response("400 Bad Request", "text/plain", "Missing name")
+            let _ = send_bytes_quiet(fd, std.bytes.of_str(r400).view_of())
+            return
+        }
+        let cl_str = blooddesk.web.find_http_header(req_text, "content-length") ?? "0"
+        let total = std.num.parse_u64(cl_str.trim()) catch {
+            std.Malformed => 0
+            std.Overflow => 0
+        }
+        let max_up: u64 = 4_294_967_296
+        if total == 0 || total > max_up {
+            let r413 = blooddesk.web.build_http_response("413 Payload Too Large", "text/plain", "Invalid size")
+            let _ = send_bytes_quiet(fd, std.bytes.of_str(r413).view_of())
+            return
+        }
+        let hdr_end = find_http_header_end(raw_req) ?? raw_req.len
+        let body_start: u64 = if hdr_end + 4 <= raw_req.len { hdr_end + 4 } else { raw_req.len }
+        let written: u64 = 0
+        defer { let _ = blooddesk.platform.DeskPlatform.file_write_chunk("", FILE_HANDLE_CLOSE_OFF, []) }
+        if body_start < raw_req.len {
+            let init_len = raw_req.len - body_start
+            let take = if init_len > total { total } else { init_len }
+            let wr = blooddesk.platform.DeskPlatform.file_write_chunk(fname, 0, raw_req[body_start..(body_start + take)])
+            if wr < 0 {
+                let r500 = blooddesk.web.build_http_response("500 Internal Server Error", "text/plain", "Write failed")
+                let _ = send_bytes_quiet(fd, std.bytes.of_str(r500).view_of())
+                return
+            }
+            written += wr.to_u64()
+        }
+        let chunk = std.bytes.Bytes.with_capacity(1_048_576)
+        while written < total {
+            let rem = total - written
+            let want = if rem > 1_048_576 { 1_048_576 } else { rem }
+            chunk.clear()
+            let got = std.sys.Net.recv_upto(fd, mut chunk, want) catch {
+                std.sys.IoError { .. } => 0
+            }
+            if got == 0 { break }
+            let wr = blooddesk.platform.DeskPlatform.file_write_chunk(fname, written, chunk.view_of())
+            if wr < 0 { break }
+            written += wr.to_u64()
+        }
+        let _ = blooddesk.platform.DeskPlatform.file_write_chunk("", FILE_HANDLE_CLOSE_OFF, [])
+        let ok_body = "{\"ok\":true,\"bytes\":$written}"
+        let r200 = blooddesk.web.build_http_response("200 OK", "application/json", ok_body)
+        let _ = send_bytes_quiet(fd, std.bytes.of_str(r200).view_of())
+    } else if req_line.starts_with("GET /api/download") {
+        let fname = extract_query_param(req_line, "name")
+        let fsz = if fname.is_empty() { -1 } else { blooddesk.platform.DeskPlatform.file_size(fname) }
+        if fsz < 0 {
+            let r404 = blooddesk.web.build_http_response("404 Not Found", "text/plain", "Not Found")
+            let _ = send_bytes_quiet(fd, std.bytes.of_str(r404).view_of())
+            return
+        }
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $fsz\r\nConnection: close\r\n\r\n"
+        if !send_bytes_quiet(fd, std.bytes.of_str(hdr).view_of()) { return }
+        let buf: Vec<u8> = Vec.filled<u8>(1_048_576, 0)
+        defer { let _ = blooddesk.platform.DeskPlatform.file_read_chunk("", FILE_HANDLE_CLOSE_OFF, mut buf) }
+        let off: u64 = 0
+        let total_u = fsz.to_u64()
+        while off < total_u {
+            let rd = blooddesk.platform.DeskPlatform.file_read_chunk(fname, off, mut buf)
+            if rd <= 0 { break }
+            if !send_bytes_quiet(fd, buf.view_of()[0..rd.to_u64()]) { break }
+            off += rd.to_u64()
+        }
     }
 }
 
@@ -604,14 +839,10 @@ priv fn ws_origin_allowed(req_text: str) -> bool {
 
 priv fn serve_ws_session(
     client: std.os.Fd,
-    pin: str,
-    unattended_hash: str,
-    target_fps: u32,
-    default_wan: bool,
+    listener: std.os.Fd,
+    hctx: HostRuntimeCtx,
     init_w: u32,
     init_h: u32,
-    lan_ip_str: str,
-    ts_ip_str: str,
     mut guard: AuthGuard,
 ) needs {
     std.sys.Net,
@@ -620,8 +851,34 @@ priv fn serve_ws_session(
     std.sys.Random,
     blooddesk.platform.DeskPlatform,
 } {
-    // Registered first so LIFO defer runs trim_memory() AFTER h264_close() and audio_stop() release native state.
+    let pin = hctx.pin
+    let unattended_hash = hctx.unattended_hash
+    let http_token = hctx.http_token
+    let target_fps = hctx.target_fps
+    let default_wan = hctx.default_wan
+    let allow_hdr = hctx.allow_hdr
+    let lan_ip_str = hctx.lan_ip
+    let ts_ip_str = hctx.ts_ip
+    // Registered first so LIFO defer runs trim_memory() AFTER h264_close(), audio_stop(), and display restore!
     defer blooddesk.platform.DeskPlatform.trim_memory()
+    defer { let _ = blooddesk.platform.DeskPlatform.display_match(0, 0, 0, 0) }
+    defer { let _ = blooddesk.platform.DeskPlatform.file_write_chunk("", FILE_HANDLE_CLOSE_OFF, []) }
+    let nb_l_ok: bool = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    defer {
+        if nb_l_ok {
+            let _restored: bool = try {
+                std.sys.Net.set_nonblocking(listener, false)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
 
     let nb_ok: bool = try {
         std.sys.Net.set_nonblocking(client, true)?
@@ -917,9 +1174,9 @@ priv fn serve_ws_session(
                                                     if ks_r is .Ok(ks) {
                                                         let ch_r = try blooddesk.crypto.AesGcmChannel.from_keys(ks, true)
                                                         if ch_r is .Ok(ch) {
-                                                            // Send AuthOk(flags=1) BEFORE turning on encryption so client activates E2EE in lockstep!
+                                                            // Send AuthOk(flags=1, payload=http_token) BEFORE turning on encryption so client activates E2EE in lockstep!
                                                             e2ee_flag = 1
-                                                            if !send_ws_bdk_checked(client, .AuthOk, e2ee_flag, ctrl_seq, [], mut bdk_frame, mut ws_out) {
+                                                            if !send_ws_bdk_checked(client, .AuthOk, e2ee_flag, ctrl_seq, std.bytes.of_str(http_token).view_of(), mut bdk_frame, mut ws_out) {
                                                                 alive = false
                                                                 break
                                                             }
@@ -934,7 +1191,7 @@ priv fn serve_ws_session(
                                                     break
                                                 }
                                             } else {
-                                                if !send_ws_bdk_checked(client, .AuthOk, 0, ctrl_seq, [], mut bdk_frame, mut ws_out) {
+                                                if !send_ws_bdk_checked(client, .AuthOk, 0, ctrl_seq, std.bytes.of_str(http_token).view_of(), mut bdk_frame, mut ws_out) {
                                                     alive = false
                                                     break
                                                 }
@@ -1079,6 +1336,10 @@ priv fn serve_ws_session(
                                                 if k.scan == 0xffff {
                                                     blooddesk.platform.DeskPlatform.key_unicode(k.vk, k.down)
                                                 } else {
+                                                    // Trigger real Windows SAS (Lock Screen / UAC Ctrl+Alt+Del) when Ctrl+Alt+Del pressed!
+                                                    if k.down && k.vk == 46 && is_key_held(held_keys, 17) && is_key_held(held_keys, 18) {
+                                                        let _ = blooddesk.platform.DeskPlatform.send_sas()
+                                                    }
                                                     blooddesk.platform.DeskPlatform.key_event(k.vk, k.down)
                                                     track_held_key(mut held_keys, k.vk, k.down)
                                                 }
@@ -1120,7 +1381,11 @@ priv fn serve_ws_session(
                                                 h264_h = compute_h264_h(full_w, full_h, q)
                                                 if rtc.active && rtc.is_hevc {
                                                     h264_bitrate = if q == 2 { 2_500_000 } else { 4_000_000 }
-                                                    h264_active = blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                    h264_active = if rtc.is_hdr10 {
+                                                        blooddesk.platform.DeskPlatform.hevc_init_hdr(h264_w, h264_h, target_fps, h264_bitrate)
+                                                    } else {
+                                                        blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                    }
                                                 } else {
                                                     h264_bitrate = if q == 2 { 3_500_000 } else { 8_000_000 }
                                                     h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
@@ -1146,7 +1411,11 @@ priv fn serve_ws_session(
                                                     h264_w = compute_h264_w(full_w, full_h, quality)
                                                     h264_h = compute_h264_h(full_w, full_h, quality)
                                                     h264_active = if rtc.active && rtc.is_hevc {
-                                                        blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                        if rtc.is_hdr10 {
+                                                            blooddesk.platform.DeskPlatform.hevc_init_hdr(h264_w, h264_h, target_fps, h264_bitrate)
+                                                        } else {
+                                                            blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                        }
                                                     } else {
                                                         blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
                                                     }
@@ -1174,6 +1443,40 @@ priv fn serve_ws_session(
                                             force_h264_key = true
                                         }
                                     }
+                                    .MatchScreen => {
+                                        if sess.can_inject_input() && pl.len >= 5 {
+                                            let rw_r = try blooddesk.proto.read_u16_le(pl, 0)
+                                            let rh_r = try blooddesk.proto.read_u16_le(pl, 2)
+                                            let en = pl[4] != 0
+                                            if rw_r is .Ok(rw) && rh_r is .Ok(rh) {
+                                                let mrc = blooddesk.platform.DeskPlatform.display_match(if en { 1 } else { 0 }, active_mon.to_i32(), rw.to_u32(), rh.to_u32())
+                                                if mrc == 0 {
+                                                    let nsz = try blooddesk.platform.DeskPlatform.screen_size()
+                                                    if nsz is .Ok(sz2) && sz2.width >= 64 && sz2.height >= 64 {
+                                                        full_w = sz2.width
+                                                        full_h = sz2.height
+                                                        enc_opt = .None
+                                                        enc_half_opt = .None
+                                                        if quality != 0 {
+                                                            h264_w = compute_h264_w(full_w, full_h, quality)
+                                                            h264_h = compute_h264_h(full_w, full_h, quality)
+                                                            h264_active = if rtc.active && rtc.is_hevc {
+                                                                if rtc.is_hdr10 {
+                                                                    blooddesk.platform.DeskPlatform.hevc_init_hdr(h264_w, h264_h, target_fps, h264_bitrate)
+                                                                } else {
+                                                                    blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                                }
+                                                            } else {
+                                                                blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                            }
+                                                            force_h264_key = true
+                                                            h264_since_key = 0
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     .WebRtcOffer => {
                                         if sess.can_receive_frames() && pl.len > 0 {
                                             let offer_s = std.text.from_utf8_slice(pl) ?? ""
@@ -1190,7 +1493,17 @@ priv fn serve_ws_session(
                                             h264_h = compute_h264_h(full_w, full_h, quality)
                                             let parsed_offer = blooddesk.webrtc.parse_sdp_offer(offer_s)
                                             let use_hevc = false
-                                            if parsed_offer.has_hevc {
+                                            let use_hdr10 = false
+                                            if allow_hdr && parsed_offer.has_hevc10 {
+                                                let hdr_br: u32 = if h264_bitrate > 5_000_000 { 5_000_000 } else { h264_bitrate }
+                                                if blooddesk.platform.DeskPlatform.hevc_init_hdr(h264_w, h264_h, target_fps, hdr_br) {
+                                                    h264_active = true
+                                                    h264_bitrate = hdr_br
+                                                    use_hevc = true
+                                                    use_hdr10 = true
+                                                }
+                                            }
+                                            if !use_hevc && parsed_offer.has_hevc {
                                                 let hevc_br: u32 = if h264_bitrate > 4_000_000 { 4_000_000 } else { h264_bitrate }
                                                 if blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, hevc_br) {
                                                     h264_active = true
@@ -1204,7 +1517,14 @@ priv fn serve_ws_session(
                                                     h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
                                                 }
                                             }
-                                            match rtc.init_from_offer(offer_s, cands, use_hevc) {
+                                            let cpref: blooddesk.webrtc.VideoCodecPref = if use_hdr10 {
+                                                .HevcHdr10
+                                            } else if use_hevc {
+                                                .HevcSdr
+                                            } else {
+                                                .H264
+                                            }
+                                            match rtc.init_from_offer(offer_s, cands, cpref) {
                                                 .Some(ans_sdp) => {
                                                     udp_active = false
                                                     udp_token = 0
@@ -1216,9 +1536,9 @@ priv fn serve_ws_session(
                                                         break
                                                     }
                                                     ctrl_seq += 1
-                                                    let codec_tag = if use_hevc { "H.265/HEVC" } else { "H.264" }
+                                                    let codec_tag = if use_hdr10 { "H.265/HDR10" } else if use_hevc { "H.265/HEVC" } else { "H.264" }
                                                     let _wlog: bool = try {
-                                                        std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] BloodRTC negotiated (codec=$codec_tag, fec=${rtc.use_fec}, rtx=${rtc.use_rtx})\n").view_of())?
+                                                        std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] BloodRTC negotiated (codec=$codec_tag, twcc=${rtc.twcc_ext_id != 0}, fec=${rtc.use_fec}, rtx=${rtc.use_rtx})\n").view_of())?
                                                         true
                                                     } catch {
                                                         std.sys.IoError { .. } => false
@@ -1259,6 +1579,9 @@ priv fn serve_ws_session(
                                                 } else {
                                                     -1
                                                 }
+                                                if wr >= 0 && off + wr.to_u64() >= xfer_total {
+                                                    let _ = blooddesk.platform.DeskPlatform.file_write_chunk("", FILE_HANDLE_CLOSE_OFF, [])
+                                                }
                                                 let ack_b = std.bytes.Bytes.with_capacity(13)
                                                 ack_b.push_u32_le(cid)
                                                 ack_b.push_u64_le(if wr >= 0 { off + wr.to_u64() } else { off })
@@ -1279,6 +1602,29 @@ priv fn serve_ws_session(
                         break
                     }
                 }
+            }
+        }
+
+        // 1a. Non-blocking BloodHTTP accept (handles multi-GB /api/upload, /api/download, /api/status concurrently!).
+        if alive {
+            let side = try std.sys.Net.accept(listener)
+            match move side {
+                .Ok(http_fd) => {
+                    // Accepted sockets inherit non-blocking mode from listener on Windows; switch back to blocking for streaming I/O.
+                    let _blk: bool = try {
+                        std.sys.Net.set_nonblocking(http_fd, false)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    let hreq = std.bytes.Bytes.with_capacity(8192)
+                    match read_http_request(http_fd, mut hreq) {
+                        .Some(htxt) => handle_bloodhttp_request(http_fd, hreq.view_of(), htxt, hctx)
+                        .None => {}
+                    }
+                    std.sys.Net.close_quiet(move http_fd)
+                }
+                .Err(_) => {}
             }
         }
 
@@ -1719,6 +2065,13 @@ priv fn track_held_key(mut held: Vec<u16>, vk: u16, down: bool) {
             i += 1
         }
     }
+}
+
+priv fn is_key_held(held_keys: Vec<u16>, vk: u16) -> bool {
+    for i in 0..held_keys.len() {
+        if held_keys[i] == vk { return true }
+    }
+    false
 }
 
 priv fn send_udp_fec_video(

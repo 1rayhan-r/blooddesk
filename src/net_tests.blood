@@ -141,3 +141,10 @@ test "file_chunk_in_bounds rejects writes past total_bytes" {
     assert !file_chunk_in_bounds(1, 1024, 1024)
     assert !file_chunk_in_bounds(0xffff_ffff_ffff_ffff, 16, 1024)
 }
+
+test "BloodHTTP extract_query_param parses and URL-decodes parameters" {
+    let line = "POST /api/upload?name=my%20video+4k.mp4&token=deadbeef0123 HTTP/1.1"
+    assert extract_query_param(line, "name") == "my video 4k.mp4"
+    assert extract_query_param(line, "token") == "deadbeef0123"
+    assert extract_query_param(line, "missing") == ""
+}

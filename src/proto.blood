@@ -37,6 +37,7 @@ pub enum PacketKind {
     UdpInfo
     WebRtcOffer
     WebRtcAnswer
+    MatchScreen
     MouseMove
     MouseButton
     MouseWheel
@@ -151,6 +152,7 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .UdpInfo => 18
         .WebRtcOffer => 19
         .WebRtcAnswer => 33
+        .MatchScreen => 34
         .MouseMove => 20
         .MouseButton => 21
         .MouseWheel => 22
@@ -196,6 +198,7 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         18 => .UdpInfo
         19 => .WebRtcOffer
         33 => .WebRtcAnswer
+        34 => .MatchScreen
         20 => .MouseMove
         21 => .MouseButton
         22 => .MouseWheel
@@ -465,4 +468,43 @@ pub fn parse_device_id(raw: str) -> u32 fails { ProtoError } {
     }
     if digits != 9 { fail .MalformedPayload }
     acc.to_u32()
+}
+
+/// Parses a MAC address (`AA:BB:CC:DD:EE:FF`, `AA-BB-CC-DD-EE-FF`, or `AABBCCDDEEFF`) into 6 raw bytes.
+pub fn parse_mac_address(raw: str) -> [u8; 6] fails { ProtoError } {
+    let nibs: [u8; 12] = [0; 12]
+    let count: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == ':' || c == '-' || c == ' ' { continue }
+        let v: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            fail .MalformedPayload
+        }
+        if count >= 12 { fail .MalformedPayload }
+        nibs[count] = v
+        count += 1
+    }
+    if count != 12 { fail .MalformedPayload }
+    let out: [u8; 6] = [0; 6]
+    for i in 0..6 {
+        out[i] = (nibs[i * 2] << 4) | nibs[i * 2 + 1]
+    }
+    out
+}
+
+/// Builds a standard 102-byte AMD Wake-on-LAN Magic Packet (`6x 0xFF` + `16x MAC`).
+pub fn build_wol_magic_packet(mac: [u8; 6]) -> [u8; 102] {
+    let pkt: [u8; 102] = [0; 102]
+    for i in 0..6 { pkt[i] = 0xff }
+    for rep in 0..16 {
+        let base: u64 = 6 + rep * 6
+        for j in 0..6 { pkt[base + j] = mac[j] }
+    }
+    pkt
 }

@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <wtsapi32.h>
 #include <bcrypt.h>
 #include <mmsystem.h>
 #include <d3d11.h>
@@ -494,8 +495,33 @@ int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
     return 0;
 }
 
+// Automatically attaches thread to active input desktop (Winlogon Lock Screen / UAC Secure Desktop) when running as SYSTEM.
+static void sync_input_desktop(void) {
+    HDESK hDesk = OpenInputDesktop(0, FALSE,
+        DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_SWITCHDESKTOP | GENERIC_ALL);
+    if (!hDesk) hDesk = OpenInputDesktop(0, FALSE, GENERIC_READ);
+    if (hDesk) {
+        HDESK cur = GetThreadDesktop(GetCurrentThreadId());
+        wchar_t n1[64] = {0}, n2[64] = {0};
+        DWORD l1 = 0, l2 = 0;
+        GetUserObjectInformationW(hDesk, UOI_NAME, n1, sizeof(n1), &l1);
+        if (cur) GetUserObjectInformationW(cur, UOI_NAME, n2, sizeof(n2), &l2);
+        if (wcscmp(n1, n2) != 0) {
+            if (SetThreadDesktop(hDesk)) {
+                // Force capture re-init across desktop switch (Default <-> Winlogon UAC/Lock Screen)
+                dxgi_shutdown();
+                g_dxgi_tried = 0;
+                gdi_shutdown();
+                g_cur_saved = 0;
+            }
+        }
+        CloseDesktop(hDesk);
+    }
+}
+
 int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
     ensure_dpi_and_timer();
+    sync_input_desktop();
 
     // Fast path: DXGI Desktop Duplication GPU capture (1-4 ms on 3440x1440, ~0 ms when unchanged).
     int32_t dxgi_rc = dxgi_capture_rgba(dst, dst_cap, out_w, out_h);
@@ -533,6 +559,7 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
 
 int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     ensure_dpi_and_timer();
+    sync_input_desktop();
     if (w == 0 || h == 0) return -1;
     RECT mr;
     active_mon_rect(&mr);
@@ -594,6 +621,7 @@ static int is_extended_vk(uint16_t vk) {
 }
 
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
+    sync_input_desktop();
     INPUT inp;
     memset(&inp, 0, sizeof(inp));
     inp.type = INPUT_KEYBOARD;
@@ -726,14 +754,8 @@ int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
     return res;
 }
 
-// Writes a sanitized file transfer chunk safely inside %USERPROFILE%\Downloads\BloodDesk\ (64 MiB cap, zero path traversal).
-int32_t bd_win_file_write_chunk(
-    const uint8_t *name, size_t name_len,
-    uint64_t offset,
-    const uint8_t *data, size_t data_len
-) {
-    const uint64_t max_file = 64ull * 1024ull * 1024ull;
-    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
+static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t *full_out, size_t full_cap) {
+    if (!name || name_len == 0 || !full_out || full_cap < 64u) return 0;
     char clean[128];
     size_t clen = 0;
     for (size_t i = 0; i < name_len && clen < 110; i++) {
@@ -744,29 +766,104 @@ int32_t bd_win_file_write_chunk(
             clean[clen++] = '_';
         }
     }
-    // Strip leading dots to prevent hidden/traversal names like ".." or ".bashrc"
     size_t start = 0;
     while (start < clen && clean[start] == '.') start++;
     if (start >= clen) { memcpy(clean, "file.bin", 9); }
     else if (start > 0) { memmove(clean, clean + start, clen - start); clean[clen - start] = '\0'; }
     else { clean[clen] = '\0'; }
 
-    wchar_t prof[MAX_PATH] = {0}, dl[MAX_PATH], dir[MAX_PATH], wname[128], full[MAX_PATH];
+    wchar_t prof[MAX_PATH] = {0}, dl[MAX_PATH], dir[MAX_PATH], wname[128];
     if (!GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH)) wcscpy(prof, L".");
     _snwprintf(dl, MAX_PATH, L"%ls\\Downloads", prof);
     CreateDirectoryW(dl, NULL);
     _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", dl);
     CreateDirectoryW(dir, NULL);
     MultiByteToWideChar(CP_UTF8, 0, clean, -1, wname, 128);
-    _snwprintf(full, MAX_PATH, L"%ls\\%ls", dir, wname);
+    _snwprintf(full_out, full_cap, L"%ls\\%ls", dir, wname);
+    return 1;
+}
 
-    FILE *f = _wfopen(full, offset == 0 ? L"wb" : L"r+b");
-    if (!f && offset > 0) f = _wfopen(full, L"wb");
-    if (!f) return -2;
-    if (offset > 0 && _fseeki64(f, (long long)offset, SEEK_SET) != 0) { fclose(f); return -3; }
-    size_t wr = (data && data_len > 0) ? fwrite(data, 1, data_len, f) : 0;
-    fclose(f);
+static FILE    *g_wr_f = NULL;
+static wchar_t  g_wr_path[MAX_PATH] = {0};
+static uint64_t g_wr_pos = 0;
+
+// Writes a sanitized file transfer chunk safely inside %USERPROFILE%\Downloads\BloodDesk\ (4 GiB cap, cached handle, zero path traversal).
+int32_t bd_win_file_write_chunk(
+    const uint8_t *name, size_t name_len,
+    uint64_t offset,
+    const uint8_t *data, size_t data_len
+) {
+    if (offset == UINT64_MAX) {
+        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = L'\0'; g_wr_pos = 0; }
+        return 0;
+    }
+    const uint64_t max_file = 4ull * 1024ull * 1024ull * 1024ull;
+    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
+    wchar_t full[MAX_PATH];
+    if (!sanitize_download_path(name, name_len, full, MAX_PATH)) return -1;
+
+    if (!g_wr_f || offset == 0 || wcscmp(full, g_wr_path) != 0) {
+        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; }
+        g_wr_f = _wfopen(full, offset == 0 ? L"wb" : L"r+b");
+        if (!g_wr_f && offset > 0) g_wr_f = _wfopen(full, L"wb");
+        if (!g_wr_f) { g_wr_path[0] = L'\0'; return -2; }
+        setvbuf(g_wr_f, NULL, _IOFBF, 1024 * 1024);
+        wcscpy(g_wr_path, full);
+        g_wr_pos = 0;
+    }
+    if (offset != g_wr_pos) {
+        if (_fseeki64(g_wr_f, (long long)offset, SEEK_SET) != 0) { fclose(g_wr_f); g_wr_f = NULL; return -3; }
+        g_wr_pos = offset;
+    }
+    size_t wr = (data && data_len > 0) ? fwrite(data, 1, data_len, g_wr_f) : 0;
+    g_wr_pos += wr;
     return (wr == data_len) ? (int32_t)wr : -4;
+}
+
+// Returns sanitized file size in %USERPROFILE%\Downloads\BloodDesk\ (or -1 if missing) for BloodHTTP downloads.
+int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
+    if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = L'\0'; g_wr_pos = 0; }
+    wchar_t full[MAX_PATH];
+    if (!sanitize_download_path(name, name_len, full, MAX_PATH)) return -1;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(full, GetFileExInfoStandard, &fad)) return -1;
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return -1;
+    return (int64_t)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
+}
+
+static FILE    *g_rd_f = NULL;
+static wchar_t  g_rd_path[MAX_PATH] = {0};
+static uint64_t g_rd_pos = 0;
+
+// Reads a streaming file chunk from %USERPROFILE%\Downloads\BloodDesk\ for BloodHTTP downloads (cached handle).
+int32_t bd_win_file_read_chunk(
+    const uint8_t *name, size_t name_len,
+    uint64_t offset,
+    uint8_t *out_buf, size_t out_cap
+) {
+    if (offset == UINT64_MAX) {
+        if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; g_rd_path[0] = L'\0'; g_rd_pos = 0; }
+        return 0;
+    }
+    if (!out_buf || out_cap == 0) return -1;
+    wchar_t full[MAX_PATH];
+    if (!sanitize_download_path(name, name_len, full, MAX_PATH)) return -1;
+    if (!g_rd_f || wcscmp(full, g_rd_path) != 0) {
+        if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; }
+        g_rd_f = _wfopen(full, L"rb");
+        if (!g_rd_f) { g_rd_path[0] = L'\0'; return -2; }
+        setvbuf(g_rd_f, NULL, _IOFBF, 1024 * 1024);
+        wcscpy(g_rd_path, full);
+        g_rd_pos = 0;
+    }
+    if (offset != g_rd_pos) {
+        if (_fseeki64(g_rd_f, (long long)offset, SEEK_SET) != 0) { fclose(g_rd_f); g_rd_f = NULL; return -3; }
+        g_rd_pos = offset;
+    }
+    size_t rd = fread(out_buf, 1, out_cap, g_rd_f);
+    g_rd_pos += rd;
+    if (rd < out_cap) { fclose(g_rd_f); g_rd_f = NULL; g_rd_path[0] = L'\0'; g_rd_pos = 0; }
+    return (int32_t)rd;
 }
 
 // Releases idle DXGI/GDI capture textures and asks Windows to trim the working set down to bare minimum RSS.
@@ -1065,5 +1162,264 @@ int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, u
         int rc = system(cmd);
         return rc == 0 ? 1 : -2;
     }
+    return -1;
+}
+
+// ---- Auto Screen-Match (snapshot original DEVMODEW, switch to best matching viewer mode, restore on disconnect) ----
+static int      g_match_saved = 0;
+static wchar_t  g_match_dev[64] = {0};
+static DEVMODEW g_match_orig;
+
+int32_t bd_display_match(int32_t action, int32_t mon_idx, uint32_t req_w, uint32_t req_h) {
+    if (action == 0) {
+        if (!g_match_saved) return 0;
+        LONG rc = ChangeDisplaySettingsExW(g_match_dev, &g_match_orig, NULL, 0, NULL);
+        g_match_saved = 0;
+        refresh_monitors();
+        dxgi_shutdown();
+        g_dxgi_tried = 0;
+        return rc == DISP_CHANGE_SUCCESSFUL ? 0 : (int32_t)rc;
+    }
+    if (req_w < 640u || req_h < 480u) return -1;
+    DISPLAY_DEVICEW dd;
+    memset(&dd, 0, sizeof(dd));
+    dd.cb = sizeof(dd);
+    int cur = 0;
+    for (DWORD i = 0; EnumDisplayDevicesW(NULL, i, &dd, 0); i++) {
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0) {
+            if (cur == mon_idx) {
+                DEVMODEW orig;
+                memset(&orig, 0, sizeof(orig));
+                orig.dmSize = sizeof(orig);
+                if (!EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &orig)) return -2;
+                if (!g_match_saved) {
+                    g_match_orig = orig;
+                    wcsncpy(g_match_dev, dd.DeviceName, 63);
+                    g_match_dev[63] = L'\0';
+                    g_match_saved = 1;
+                }
+                DEVMODEW best = orig, cand;
+                memset(&cand, 0, sizeof(cand));
+                cand.dmSize = sizeof(cand);
+                double req_ar = (double)req_w / (double)req_h;
+                double best_score = 1e18;
+                int found = 0;
+                for (DWORD m = 0; EnumDisplaySettingsW(dd.DeviceName, m, &cand); m++) {
+                    if (cand.dmPelsWidth < 800u || cand.dmPelsHeight < 600u || cand.dmBitsPerPel < 32u) continue;
+                    double ar = (double)cand.dmPelsWidth / (double)cand.dmPelsHeight;
+                    double ar_err = ar > req_ar ? (ar - req_ar) : (req_ar - ar);
+                    double dw = (double)((int64_t)cand.dmPelsWidth - (int64_t)req_w);
+                    double dh = (double)((int64_t)cand.dmPelsHeight - (int64_t)req_h);
+                    double score = ar_err * 4000.0 + (dw < 0 ? -dw : dw) + (dh < 0 ? -dh : dh)
+                        - (cand.dmDisplayFrequency >= 60u ? 40.0 : 0.0);
+                    if (score < best_score) {
+                        best_score = score;
+                        best = cand;
+                        found = 1;
+                    }
+                }
+                if (!found) return -3;
+                best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                LONG rc = ChangeDisplaySettingsExW(dd.DeviceName, &best, NULL, 0, NULL);
+                if (rc == DISP_CHANGE_SUCCESSFUL) {
+                    refresh_monitors();
+                    dxgi_shutdown();
+                    g_dxgi_tried = 0;
+                    return 0;
+                }
+                return (int32_t)rc;
+            }
+            cur++;
+        }
+        memset(&dd, 0, sizeof(dd));
+        dd.cb = sizeof(dd);
+    }
+    return -4;
+}
+
+// ---- Wake-on-LAN (102-byte AMD Magic Packet over SO_BROADCAST UDP) ----
+int32_t bd_udp_wol(const uint8_t *mac6, uint32_t bcast_ip_be, uint16_t port) {
+    if (!mac6) return -1;
+    WSADATA wd;
+    WSAStartup(MAKEWORD(2, 2), &wd);
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return -2;
+    BOOL bcast = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&bcast, sizeof(bcast));
+    uint8_t magic[102];
+    memset(magic, 0xFF, 6);
+    for (int i = 0; i < 16; i++) memcpy(magic + 6 + i * 6, mac6, 6);
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = bcast_ip_be ? bcast_ip_be : htonl(INADDR_BROADCAST);
+    dst.sin_port = htons(port ? port : 9u);
+    int n = sendto(s, (const char *)magic, (int)sizeof(magic), 0, (struct sockaddr *)&dst, sizeof(dst));
+    closesocket(s);
+    return n == (int)sizeof(magic) ? 0 : -3;
+}
+
+// ---- Windows Secure Attention Sequence (real Ctrl+Alt+Del on Lock Screen / UAC via sas.dll) ----
+typedef void (WINAPI *PFN_SendSAS)(BOOL AsUser);
+
+int32_t bd_send_sas(void) {
+    HMODULE mod = LoadLibraryW(L"sas.dll");
+    if (!mod) return -1;
+    PFN_SendSAS pSendSAS = (PFN_SendSAS)(void *)GetProcAddress(mod, "SendSAS");
+    if (!pSendSAS) { FreeLibrary(mod); return -2; }
+    pSendSAS(FALSE);
+    FreeLibrary(mod);
+    return 0;
+}
+
+// ---- Windows LocalSystem Service (Lock Screen / UAC / Task Manager unattended host supervisor) ----
+#define BD_SVC_NAME L"BloodDeskService"
+static SERVICE_STATUS        g_svc_status;
+static SERVICE_STATUS_HANDLE g_svc_handle = NULL;
+static HANDLE                g_svc_stop   = NULL;
+
+static void WINAPI bd_svc_ctrl_handler(DWORD ctrl) {
+    if (ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN) {
+        g_svc_status.dwCurrentState = SERVICE_STOP_PENDING;
+        SetServiceStatus(g_svc_handle, &g_svc_status);
+        if (g_svc_stop) SetEvent(g_svc_stop);
+    }
+}
+
+static HANDLE spawn_system_console_host(DWORD sess_id) {
+    HANDLE self_tok = NULL, dup_tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_SESSIONID, &self_tok)) {
+        return NULL;
+    }
+    if (!DuplicateTokenEx(self_tok, MAXIMUM_ALLOWED, NULL, SecurityIdentification, TokenPrimary, &dup_tok)) {
+        CloseHandle(self_tok);
+        return NULL;
+    }
+    CloseHandle(self_tok);
+    SetTokenInformation(dup_tok, TokenSessionId, &sess_id, sizeof(DWORD));
+
+    wchar_t exe[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    wchar_t cmd[MAX_PATH + 128];
+    _snwprintf(cmd, MAX_PATH + 128, L"\"%ls\" host --port 21118 --fps 60", exe);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.lpDesktop = L"winsta0\\default";
+    BOOL ok = CreateProcessAsUserW(dup_tok, NULL, cmd, NULL, NULL, FALSE,
+        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi);
+    CloseHandle(dup_tok);
+    if (!ok) return NULL;
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
+static void WINAPI bd_svc_main(DWORD argc, LPWSTR *argv) {
+    (void)argc; (void)argv;
+    g_svc_handle = RegisterServiceCtrlHandlerW(BD_SVC_NAME, bd_svc_ctrl_handler);
+    if (!g_svc_handle) return;
+    memset(&g_svc_status, 0, sizeof(g_svc_status));
+    g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    g_svc_status.dwCurrentState = SERVICE_RUNNING;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+
+    g_svc_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE child = NULL;
+    DWORD cur_sess = 0xFFFFFFFFu;
+
+    while (WaitForSingleObject(g_svc_stop, 1000) == WAIT_TIMEOUT) {
+        DWORD active_sess = WTSGetActiveConsoleSessionId();
+        int need_spawn = 0;
+        if (child) {
+            if (WaitForSingleObject(child, 0) == WAIT_OBJECT_0 || active_sess != cur_sess) {
+                TerminateProcess(child, 0);
+                CloseHandle(child);
+                child = NULL;
+            }
+        }
+        if (!child && active_sess != 0xFFFFFFFFu) need_spawn = 1;
+        if (need_spawn) {
+            child = spawn_system_console_host(active_sess);
+            if (child) cur_sess = active_sess;
+        }
+    }
+
+    if (child) {
+        TerminateProcess(child, 0);
+        CloseHandle(child);
+    }
+    if (g_svc_stop) { CloseHandle(g_svc_stop); g_svc_stop = NULL; }
+    g_svc_status.dwCurrentState = SERVICE_STOPPED;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+}
+
+int32_t bd_service_run(void) {
+    SERVICE_TABLE_ENTRYW tbl[] = {
+        { (LPWSTR)BD_SVC_NAME, bd_svc_main },
+        { NULL, NULL }
+    };
+    return StartServiceCtrlDispatcherW(tbl) ? 0 : -1;
+}
+
+// action: 0 = status (0=not installed, 1=stopped, 2=running), 1 = install & start, 2 = stop & uninstall.
+int32_t bd_service_manage(int32_t action) {
+    DWORD access = (action == 0) ? SC_MANAGER_CONNECT : SC_MANAGER_ALL_ACCESS;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, access);
+    if (!scm) return -1;
+
+    if (action == 0) {
+        SC_HANDLE svc = OpenServiceW(scm, BD_SVC_NAME, SERVICE_QUERY_STATUS);
+        if (!svc) { CloseServiceHandle(scm); return 0; }
+        SERVICE_STATUS st;
+        int32_t res = 1;
+        if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_RUNNING) res = 2;
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return res;
+    }
+    if (action == 1) {
+        wchar_t exe[MAX_PATH] = {0};
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        wchar_t bin_path[MAX_PATH + 32];
+        _snwprintf(bin_path, MAX_PATH + 32, L"\"%ls\" service run", exe);
+        SC_HANDLE svc = OpenServiceW(scm, BD_SVC_NAME, SERVICE_ALL_ACCESS);
+        if (!svc) {
+            svc = CreateServiceW(scm, BD_SVC_NAME, L"BloodDesk Remote Host (Lock Screen & UAC)",
+                SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL, bin_path, NULL, NULL, NULL, NULL, NULL);
+        } else {
+            ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL, bin_path, NULL, NULL, NULL, NULL, NULL, NULL);
+        }
+        if (!svc) { CloseServiceHandle(scm); return -2; }
+        // Enable SoftwareSASGeneration policy so SendSAS(FALSE) works for Ctrl+Alt+Del on Lock Screen!
+        HKEY hk = NULL;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+                0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+            DWORD val = 1;
+            RegSetValueExW(hk, L"SoftwareSASGeneration", 0, REG_DWORD, (const BYTE *)&val, sizeof(val));
+            RegCloseKey(hk);
+        }
+        StartServiceW(svc, 0, NULL);
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return 0;
+    }
+    if (action == 2) {
+        SC_HANDLE svc = OpenServiceW(scm, BD_SVC_NAME, SERVICE_ALL_ACCESS);
+        if (!svc) { CloseServiceHandle(scm); return 0; }
+        SERVICE_STATUS st;
+        ControlService(svc, SERVICE_CONTROL_STOP, &st);
+        Sleep(400);
+        BOOL del = DeleteService(svc);
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return del ? 0 : -3;
+    }
+    CloseServiceHandle(scm);
     return -1;
 }

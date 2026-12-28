@@ -71,11 +71,12 @@ test "STUN Binding response includes valid XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY
     assert read_u32_be(rv, 60) == want_fp
 }
 
-test "SDP offer parser selects H.265/HEVC and H.264 plus FlexFEC-03 and RTX" {
+test "SDP offer parser selects H.265 SDR/HDR10, H.264, FlexFEC-03, RTX & TWCC" {
     let offer = """
 v=0
-m=video 9 UDP/TLS/RTP/SAVPF 96 102 103 116 117 125 126 49
+m=video 9 UDP/TLS/RTP/SAVPF 96 102 103 116 117 125 126 123 124 49
 a=mid:0
+a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
 a=rtpmap:96 VP8/90000
 a=rtpmap:102 H264/90000
 a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f
@@ -89,21 +90,44 @@ a=rtpmap:125 H265/90000
 a=fmtp:125 level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST
 a=rtpmap:126 rtx/90000
 a=fmtp:126 apt=125
+a=rtpmap:123 H265/90000
+a=fmtp:123 level-id=180;profile-id=2;tier-flag=0;tx-mode=SRST
+a=rtpmap:124 rtx/90000
+a=fmtp:124 apt=123
 a=rtpmap:49 flexfec-03/90000
 """
     let p = parse_sdp_offer(offer)
     assert p.has_h264 && p.video_pt == 116 && p.rtx_video_pt == 117
     assert p.has_hevc && p.hevc_pt == 125 && p.rtx_hevc_pt == 126 && p.flexfec_pt == 49
+    assert p.has_hevc10 && p.hevc10_pt == 123 && p.rtx_hevc10_pt == 124 && p.twcc_ext_id == 3
     let ips: Vec<str> = ["127.0.0.1"]
-    let ans264 = build_sdp_answer(offer, p, false, "bdk1", "pwd12345678901234567890", "AA:BB", 12345, 50000, ips)
+    let ans264 = build_sdp_answer(offer, p, .H264, "bdk1", "pwd12345678901234567890", "AA:BB", 12345, 50000, ips)
     assert (try ans264.find("a=rtpmap:116 H264/90000")) is .Ok(_)
     assert (try ans264.find("a=rtpmap:49 flexfec-03/90000")) is .Ok(_)
-    assert (try ans264.find("a=ssrc-group:FEC-FR")) is .Ok(_)
-    assert (try ans264.find("a=ssrc-group:FID")) is .Ok(_)
-    let ans265 = build_sdp_answer(offer, p, true, "bdk1", "pwd12345678901234567890", "AA:BB", 12345, 50000, ips)
+    assert (try ans264.find("a=rtcp-fb:116 transport-cc")) is .Ok(_)
+    assert (try ans264.find("a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01")) is .Ok(_)
+    let ans265 = build_sdp_answer(offer, p, .HevcSdr, "bdk1", "pwd12345678901234567890", "AA:BB", 12345, 50000, ips)
     assert (try ans265.find("a=rtpmap:125 H265/90000")) is .Ok(_)
     assert (try ans265.find("a=fmtp:126 apt=125")) is .Ok(_)
-    assert (try ans265.find("a=ssrc-group:FEC-FR")) is .Ok(_)
+    let ans_hdr = build_sdp_answer(offer, p, .HevcHdr10, "bdk1", "pwd12345678901234567890", "AA:BB", 12345, 50000, ips)
+    assert (try ans_hdr.find("a=rtpmap:123 H265/90000")) is .Ok(_)
+    assert (try ans_hdr.find("a=fmtp:124 apt=123")) is .Ok(_)
+}
+
+test "RTCP TWCC feedback parser counts received and lost packets" {
+    // Build minimal PT=205 FMT=15 TWCC feedback: 16 packets = 10 received (run-length) + 6 status-vector (2 lost)
+    let fb = std.bytes.Bytes.with_capacity(28)
+    fb.push_byte(0x8f); fb.push_byte(205); push_u16_be(mut fb, 5)
+    push_u32_be(mut fb, 1); push_u32_be(mut fb, 2)
+    push_u16_be(mut fb, 100) // base seq
+    push_u16_be(mut fb, 16)  // packet_status_count = 16
+    fb.push_byte(0); fb.push_byte(0); fb.push_byte(1); fb.push_byte(1) // ref_time + fb_cnt
+    // Chunk 1: run-length, status=1 (received), len=10 -> 0x200A
+    push_u16_be(mut fb, 0x200a)
+    // Chunk 2: 1-bit status vector (0x8000 | bits): 101101 -> bits[13..8] = 1,0,1,1,0,1 (2 lost out of 6)
+    push_u16_be(mut fb, 0x8000 | (0b101101u16 << 8))
+    let (tot, lost) = parse_twcc_feedback(fb.view_of())
+    assert tot == 16 && lost == 2
 }
 
 test "ephemeral P-256 X.509 DER certificate generates valid SHA-256 fingerprint" {

@@ -82,6 +82,20 @@ test "9-digit device id formatting and parsing" {
     assert format_device_id(0) == "100 000 000"
 }
 
+test "MAC address parser and 102-byte Wake-on-LAN magic packet" {
+    let m1 = parse_mac_address("AA:BB:CC:11:22:33")?
+    let m2 = parse_mac_address("aa-bb-cc-11-22-33")?
+    let m3 = parse_mac_address("aabbcc112233")?
+    assert m1[0] == 0xaa && m1[5] == 0x33
+    for i in 0..6 { assert m1[i] == m2[i] && m2[i] == m3[i] }
+    assert (try parse_mac_address("ZZ:BB:CC:11:22:33")) is .Err(.MalformedPayload)
+    let magic = build_wol_magic_packet(m1)
+    for i in 0..6 { assert magic[i] == 0xff }
+    assert magic[6] == 0xaa && magic[11] == 0x33
+    assert magic[96] == 0xaa && magic[101] == 0x33
+    assert PacketKind.from_u8(PacketKind.MatchScreen.to_u8())? is .MatchScreen
+}
+
 test "property: mouse move and frame header roundtrip" {
     verify.property(verify.TrialOptions { seed: 2026, trials: 150, name: "proto_roundtrip" }) { mut t =>
         let x = t.draw<u16>()

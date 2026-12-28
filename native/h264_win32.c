@@ -41,6 +41,7 @@ static uint32_t                g_enc_h         = 0;
 static uint32_t                g_enc_fps       = 60;
 static uint32_t                g_enc_bitrate   = 3500000;
 static int                     g_is_hevc       = 0;
+static int                     g_is_hdr10      = 0;
 static uint64_t                g_frame_idx     = 0;
 
 static uint8_t                *g_nv12_cur      = NULL;
@@ -69,6 +70,7 @@ static void release_mft_only(void) {
     g_enc_w = 0;
     g_enc_h = 0;
     g_is_hevc = 0;
+    g_is_hdr10 = 0;
     g_frame_idx = 0;
     g_has_prev = 0;
     g_last_win_gen = 0;
@@ -207,7 +209,7 @@ static void rgba_to_nv12(
     }
 }
 
-static int try_activate_mft(IMFActivate *act, int is_hevc, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate) {
+static int try_activate_mft(IMFActivate *act, int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate) {
     IMFTransform *mft = NULL;
     HRESULT hr = IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&mft);
     if (FAILED(hr) || !mft) return 0;
@@ -249,11 +251,19 @@ static int try_activate_mft(IMFActivate *act, int is_hevc, uint32_t w, uint32_t 
     IMFMediaType_SetUINT64(outType, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | (UINT64)h);
     IMFMediaType_SetUINT64(outType, &MF_MT_FRAME_RATE, ((UINT64)fps << 32) | 1ULL);
     if (is_hevc) {
-        IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, 1u); // Main 4:2:0 8-bit (profile_idc=1)
-        hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
-        if (FAILED(hr)) {
-            IMFMediaType_DeleteItem(outType, &MF_MT_MPEG2_PROFILE);
+        if (is_hdr10) {
+            IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, 2u); // Main10 4:2:0 10-bit (profile_idc=2)
+            IMFMediaType_SetUINT32(outType, &MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020);
+            IMFMediaType_SetUINT32(outType, &MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084);
+            IMFMediaType_SetUINT32(outType, &MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10);
             hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
+        } else {
+            IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, 1u); // Main 4:2:0 8-bit (profile_idc=1)
+            hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
+            if (FAILED(hr)) {
+                IMFMediaType_DeleteItem(outType, &MF_MT_MPEG2_PROFILE);
+                hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
+            }
         }
     } else {
         IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
@@ -273,10 +283,15 @@ static int try_activate_mft(IMFActivate *act, int is_hevc, uint32_t w, uint32_t 
     IMFMediaType *inType = NULL;
     MFCreateMediaType(&inType);
     IMFMediaType_SetGUID(inType, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-    IMFMediaType_SetGUID(inType, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+    IMFMediaType_SetGUID(inType, &MF_MT_SUBTYPE, is_hdr10 ? &MFVideoFormat_P010 : &MFVideoFormat_NV12);
     IMFMediaType_SetUINT32(inType, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     IMFMediaType_SetUINT64(inType, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | (UINT64)h);
     IMFMediaType_SetUINT64(inType, &MF_MT_FRAME_RATE, ((UINT64)fps << 32) | 1ULL);
+    if (is_hdr10) {
+        IMFMediaType_SetUINT32(inType, &MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020);
+        IMFMediaType_SetUINT32(inType, &MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084);
+        IMFMediaType_SetUINT32(inType, &MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10);
+    }
     hr = IMFTransform_SetInputType(mft, 0, inType, 0);
     IMFMediaType_Release(inType);
     if (FAILED(hr)) {
@@ -319,6 +334,7 @@ static int try_activate_mft(IMFActivate *act, int is_hevc, uint32_t w, uint32_t 
     g_enc_fps = fps;
     g_enc_bitrate = bitrate;
     g_is_hevc = is_hevc;
+    g_is_hdr10 = is_hdr10;
     g_frame_idx = 0;
     g_has_prev = 0;
     g_sps_pps_len = 0;
@@ -336,7 +352,7 @@ static int encoder_priority(IMFActivate *act) {
     return 20; // Built-in Microsoft SW H264 Encoder MFT fallback
 }
 
-static int32_t init_video_mft(int is_hevc, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
     w &= ~1u;
     h &= ~1u;
     if (w < 64u || h < 64u) return -1;
@@ -344,7 +360,7 @@ static int32_t init_video_mft(int is_hevc, uint32_t w, uint32_t h, uint32_t fps,
     if (fps > 120u) fps = 120u;
     if (bitrate_bps < 400000u) bitrate_bps = 400000u;
 
-    if (g_mft && g_is_hevc == is_hevc && g_enc_w == w && g_enc_h == h && g_enc_fps == fps) {
+    if (g_mft && g_is_hevc == is_hevc && g_is_hdr10 == is_hdr10 && g_enc_w == w && g_enc_h == h && g_enc_fps == fps) {
         if (g_capi && g_enc_bitrate != bitrate_bps) {
             VARIANT v; v.vt = VT_UI4; v.ulVal = (ULONG)bitrate_bps;
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
@@ -389,7 +405,7 @@ static int32_t init_video_mft(int is_hevc, uint32_t w, uint32_t h, uint32_t fps,
 
     int ok = 0;
     for (UINT32 i = 0; i < n; i++) {
-        if (try_activate_mft(acts[order[i]], is_hevc, w, h, fps, bitrate_bps)) {
+        if (try_activate_mft(acts[order[i]], is_hevc, is_hdr10, w, h, fps, bitrate_bps)) {
             ok = 1;
             break;
         }
@@ -401,12 +417,17 @@ static int32_t init_video_mft(int is_hevc, uint32_t w, uint32_t h, uint32_t fps,
 
 // Initializes (or re-initializes on resolution/codec change) the hardware/software H.264 MFT encoder.
 int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
-    return init_video_mft(0, w, h, fps, bitrate_bps);
+    return init_video_mft(0, 0, w, h, fps, bitrate_bps);
 }
 
-// Initializes the hardware H.265/HEVC MFT encoder (NVENC / QuickSync / AMF) — returns 0 on success, <0 if unavailable.
+// Initializes the hardware H.265/HEVC Main 8-bit SDR MFT encoder (NVENC / QuickSync / AMF).
 int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
-    return init_video_mft(1, w, h, fps, bitrate_bps);
+    return init_video_mft(1, 0, w, h, fps, bitrate_bps);
+}
+
+// Initializes the hardware H.265/HEVC Main10 10-bit HDR10 (P010 / BT.2020 / PQ ST 2084) MFT encoder.
+int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    return init_video_mft(1, 1, w, h, fps, bitrate_bps);
 }
 
 // Scans Annex-B NAL units to cache SPS+PPS (or VPS+SPS+PPS for HEVC) and detect IDR/CRA keyframes.
@@ -952,24 +973,53 @@ typedef struct {
     IMFMediaBuffer *mb;
 } BgraConvCtx;
 
-// Converts mapped DXGI GPU staging BGRA directly into a freshly locked IMFMediaBuffer (zero intermediate NV12 copies!).
+// Promotes an NV12 8-bit buffer into 10-bit P010 (16-bit MSBs, << 8) via SSE2 for locked 60 FPS HEVC Main10 / HDR10.
+static void nv12_to_p010(const uint8_t *nv12, uint16_t *p010, size_t n_samples) {
+    size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)
+    const __m128i z = _mm_setzero_si128();
+    for (; i + 16u <= n_samples; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(nv12 + i));
+        _mm_storeu_si128((__m128i *)(p010 + i), _mm_unpacklo_epi8(z, v));
+        _mm_storeu_si128((__m128i *)(p010 + i + 8u), _mm_unpackhi_epi8(z, v));
+    }
+#endif
+    for (; i < n_samples; i++) {
+        p010[i] = (uint16_t)nv12[i] << 8;
+    }
+}
+
+// Converts mapped DXGI GPU staging BGRA directly into a freshly locked IMFMediaBuffer (NV12 8-bit or P010 10-bit HDR10!).
 static int32_t on_dxgi_bgra(
     const uint8_t *bgra, uint32_t pitch, uint32_t sw, uint32_t sh,
     int32_t cur_x, int32_t cur_y, int32_t cur_vis, void *ud
 ) {
     BgraConvCtx *ctx = (BgraConvCtx *)ud;
     size_t nv12_sz = (size_t)ctx->dw * (size_t)ctx->dh * 3u / 2u;
+    size_t buf_sz = g_is_hdr10 ? (nv12_sz * 2u) : nv12_sz;
     IMFMediaBuffer *buf = NULL;
-    if (FAILED(MFCreateMemoryBuffer((DWORD)nv12_sz, &buf)) || !buf) return -1;
+    if (FAILED(MFCreateMemoryBuffer((DWORD)buf_sz, &buf)) || !buf) return -1;
     BYTE *dst = NULL;
     if (FAILED(IMFMediaBuffer_Lock(buf, &dst, NULL, NULL)) || !dst) {
         IMFMediaBuffer_Release(buf);
         return -1;
     }
-    bgra_to_nv12(bgra, pitch, sw, sh, dst, ctx->dw, ctx->dh);
-    draw_cursor_nv12(dst, ctx->dw, ctx->dh, sw, sh, cur_x, cur_y, cur_vis);
+    if (g_is_hdr10) {
+        if (nv12_sz > g_nv12_cap) {
+            uint8_t *c = (uint8_t *)realloc(g_nv12_cur, nv12_sz);
+            if (!c) { IMFMediaBuffer_Unlock(buf); IMFMediaBuffer_Release(buf); return -1; }
+            g_nv12_cur = c;
+            g_nv12_cap = nv12_sz;
+        }
+        bgra_to_nv12(bgra, pitch, sw, sh, g_nv12_cur, ctx->dw, ctx->dh);
+        draw_cursor_nv12(g_nv12_cur, ctx->dw, ctx->dh, sw, sh, cur_x, cur_y, cur_vis);
+        nv12_to_p010(g_nv12_cur, (uint16_t *)dst, nv12_sz);
+    } else {
+        bgra_to_nv12(bgra, pitch, sw, sh, dst, ctx->dw, ctx->dh);
+        draw_cursor_nv12(dst, ctx->dw, ctx->dh, sw, sh, cur_x, cur_y, cur_vis);
+    }
     IMFMediaBuffer_Unlock(buf);
-    IMFMediaBuffer_SetCurrentLength(buf, (DWORD)nv12_sz);
+    IMFMediaBuffer_SetCurrentLength(buf, (DWORD)buf_sz);
     ctx->mb = buf;
     return 0;
 }

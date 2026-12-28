@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "2.1.0"
+    version: "3.0.0"
     entry: "blooddesk.main"
     src: "src"
     test_deps: [
@@ -23,6 +23,7 @@ Package {
             "bd_rgba_downscale_2x",
             "bd_h264_init",
             "bd_hevc_init",
+            "bd_hevc_init_hdr",
             "bd_h264_encode_rgba",
             "bd_h264_capture_and_encode",
             "bd_h264_close",
@@ -34,6 +35,8 @@ Package {
             "bd_win_set_monitor",
             "bd_win_clipboard_seq",
             "bd_win_file_write_chunk",
+            "bd_win_file_read_chunk",
+            "bd_win_file_size",
             "bd_audio_start",
             "bd_audio_read_adpcm",
             "bd_audio_stop",
@@ -42,25 +45,31 @@ Package {
             "bd_udp_send",
             "bd_udp_recv",
             "bd_udp_close",
+            "bd_udp_wol",
             "bd_p256_init",
             "bd_p256_sign",
             "bd_display_list",
             "bd_display_set_mode",
             "bd_display_vdd_manage",
+            "bd_display_match",
+            "bd_service_manage",
+            "bd_service_run",
+            "bd_send_sas",
         ]
         windows: Link {
             c_sources: ["native/platform_win32.c", "native/bd_jpeg.c", "native/h264_win32.c", "native/audio_win32.c", "native/gui_win32.c"]
             c_flags: ["-std=c11", "-O3", "-Wall", "-Wextra"]
-            libs: ["user32", "gdi32", "d3d11", "dxgi", "winmm", "dxguid", "mfplat", "mfuuid", "ole32", "oleaut32", "strmiids", "dwmapi", "shell32", "ws2_32", "advapi32", "bcrypt"]
+            libs: ["user32", "gdi32", "d3d11", "dxgi", "winmm", "dxguid", "mfplat", "mfuuid", "ole32", "oleaut32", "strmiids", "dwmapi", "shell32", "ws2_32", "advapi32", "bcrypt", "wtsapi32"]
         }
         linux: Link {
-            c_sources: ["native/platform_posix.c", "native/bd_jpeg.c"]
+            c_sources: ["native/platform_posix.c", "native/gui_linux.c", "native/bd_jpeg.c"]
             c_flags: ["-std=c11", "-O3", "-Wall", "-Wextra"]
-            libs: ["dl", "m"]
+            libs: ["dl", "m", "pthread"]
         }
         macos: Link {
-            c_sources: ["native/platform_posix.c", "native/bd_jpeg.c"]
+            c_sources: ["native/platform_macos.c", "native/bd_jpeg.c"]
             c_flags: ["-std=c11", "-O3", "-Wall", "-Wextra"]
+            libs: ["dl", "m", "pthread"]
         }
     }
     windows: Windows {

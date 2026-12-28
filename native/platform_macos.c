@@ -1,0 +1,921 @@
+// BloodDesk Native macOS (Apple Silicon arm64) Host — Zero-dependency pure C11.
+// Dynamically loads CoreGraphics, VideoToolbox, CoreMedia, CoreVideo, CoreFoundation, and Security
+// frameworks via dlopen so it builds with plain clang -std=c11 with zero external dependencies!
+// Features: Multi-monitor CoreGraphics capture, Apple Silicon VideoToolbox hardware H.265/HEVC + H.264 + HDR10 Main10,
+// CGEvent mouse/keyboard/Unicode injection, pbcopy/pbpaste clipboard, Security.framework P-256 ECDSA,
+// CGDisplaySetDisplayMode Auto Screen-Match, BloodHTTP 4 GiB streaming file I/O, and Wake-on-LAN.
+
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// ---- Minimal Apple CoreFoundation / CoreGraphics / VideoToolbox / Security ABI types ----
+typedef const void *CFTypeRef;
+typedef const void *CFStringRef;
+typedef const void *CFDictionaryRef;
+typedef void *CFMutableDictionaryRef;
+typedef const void *CFDataRef;
+typedef const void *CFNumberRef;
+typedef const void *CFArrayRef;
+typedef const void *CFAllocatorRef;
+typedef long CFIndex;
+typedef uint32_t CGDirectDisplayID;
+typedef void *CGImageRef;
+typedef void *CGContextRef;
+typedef void *CGColorSpaceRef;
+typedef void *CGEventRef;
+typedef void *CGDisplayModeRef;
+typedef void *VTCompressionSessionRef;
+typedef void *CVPixelBufferRef;
+typedef void *CMSampleBufferRef;
+typedef void *CMBlockBufferRef;
+typedef void *CMFormatDescriptionRef;
+typedef void *SecKeyRef;
+typedef struct { double x; double y; } CGPoint;
+typedef struct { double width; double height; } CGSize;
+typedef struct { CGPoint origin; CGSize size; } CGRect;
+typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } CMTime;
+
+// Function pointer typedefs (resolved once via dlopen)
+typedef CGDirectDisplayID (*pCGMainDisplayID)(void);
+typedef int32_t (*pCGGetActiveDisplayList)(uint32_t, CGDirectDisplayID *, uint32_t *);
+typedef size_t (*pCGDisplayPixelsWide)(CGDirectDisplayID);
+typedef size_t (*pCGDisplayPixelsHigh)(CGDirectDisplayID);
+typedef CGImageRef (*pCGDisplayCreateImage)(CGDirectDisplayID);
+typedef void (*pCGImageRelease)(CGImageRef);
+typedef CGColorSpaceRef (*pCGColorSpaceCreateDeviceRGB)(void);
+typedef void (*pCGColorSpaceRelease)(CGColorSpaceRef);
+typedef CGContextRef (*pCGBitmapContextCreate)(void *, size_t, size_t, size_t, size_t, CGColorSpaceRef, uint32_t);
+typedef void (*pCGContextDrawImage)(CGContextRef, CGRect, CGImageRef);
+typedef void (*pCGContextRelease)(CGContextRef);
+typedef CGEventRef (*pCGEventCreateMouseEvent)(void *, uint32_t, CGPoint, uint32_t);
+typedef CGEventRef (*pCGEventCreateScrollWheelEvent)(void *, uint32_t, uint32_t, int32_t);
+typedef CGEventRef (*pCGEventCreateKeyboardEvent)(void *, uint16_t, int);
+typedef void (*pCGEventKeyboardSetUnicodeString)(CGEventRef, unsigned long, const uint16_t *);
+typedef void (*pCGEventPost)(uint32_t, CGEventRef);
+typedef void (*pCFRelease)(CFTypeRef);
+typedef const uint8_t *(*pCFDataGetBytePtr)(CFDataRef);
+typedef CFIndex (*pCFDataGetLength)(CFDataRef);
+typedef CFDataRef (*pCFDataCreate)(CFAllocatorRef, const uint8_t *, CFIndex);
+typedef CFMutableDictionaryRef (*pCFDictionaryCreateMutable)(CFAllocatorRef, CFIndex, const void *, const void *);
+typedef void (*pCFDictionarySetValue)(CFMutableDictionaryRef, const void *, const void *);
+typedef CFNumberRef (*pCFNumberCreate)(CFAllocatorRef, CFIndex, const void *);
+typedef CFStringRef (*pCFStringCreateWithCString)(CFAllocatorRef, const char *, uint32_t);
+typedef CFArrayRef (*pCGDisplayCopyAllDisplayModes)(CGDirectDisplayID, CFDictionaryRef);
+typedef CFIndex (*pCFArrayGetCount)(CFArrayRef);
+typedef const void *(*pCFArrayGetValueAtIndex)(CFArrayRef, CFIndex);
+typedef CGDisplayModeRef (*pCGDisplayCopyDisplayMode)(CGDirectDisplayID);
+typedef size_t (*pCGDisplayModeGetWidth)(CGDisplayModeRef);
+typedef size_t (*pCGDisplayModeGetHeight)(CGDisplayModeRef);
+typedef double (*pCGDisplayModeGetRefreshRate)(CGDisplayModeRef);
+typedef int32_t (*pCGDisplaySetDisplayMode)(CGDirectDisplayID, CGDisplayModeRef, CFDictionaryRef);
+typedef void (*pCGDisplayModeRelease)(CGDisplayModeRef);
+
+typedef SecKeyRef (*pSecKeyCreateRandomKey)(CFDictionaryRef, CFTypeRef *);
+typedef SecKeyRef (*pSecKeyCopyPublicKey)(SecKeyRef);
+typedef CFDataRef (*pSecKeyCopyExternalRepresentation)(SecKeyRef, CFTypeRef *);
+typedef CFDataRef (*pSecKeyCreateSignature)(SecKeyRef, CFStringRef, CFDataRef, CFTypeRef *);
+
+typedef void (*VTCompressionOutputCallback)(void *, void *, int32_t, uint32_t, CMSampleBufferRef);
+typedef int32_t (*pVTCompressionSessionCreate)(CFAllocatorRef, int32_t, int32_t, uint32_t, CFDictionaryRef, CFDictionaryRef, CFAllocatorRef, VTCompressionOutputCallback, void *, VTCompressionSessionRef *);
+typedef int32_t (*pVTSessionSetProperty)(void *, CFStringRef, CFTypeRef);
+typedef int32_t (*pVTCompressionSessionPrepareToEncodeFrames)(VTCompressionSessionRef);
+typedef int32_t (*pVTCompressionSessionEncodeFrame)(VTCompressionSessionRef, CVPixelBufferRef, CMTime, CMTime, CFDictionaryRef, void *, uint32_t *);
+typedef int32_t (*pVTCompressionSessionCompleteFrames)(VTCompressionSessionRef, CMTime);
+typedef void (*pVTCompressionSessionInvalidate)(VTCompressionSessionRef);
+typedef int32_t (*pCVPixelBufferCreate)(CFAllocatorRef, size_t, size_t, uint32_t, CFDictionaryRef, CVPixelBufferRef *);
+typedef int32_t (*pCVPixelBufferLockBaseAddress)(CVPixelBufferRef, uint64_t);
+typedef int32_t (*pCVPixelBufferUnlockBaseAddress)(CVPixelBufferRef, uint64_t);
+typedef void *(*pCVPixelBufferGetBaseAddress)(CVPixelBufferRef);
+typedef size_t (*pCVPixelBufferGetBytesPerRow)(CVPixelBufferRef);
+typedef CMBlockBufferRef (*pCMSampleBufferGetDataBuffer)(CMSampleBufferRef);
+typedef CMFormatDescriptionRef (*pCMSampleBufferGetFormatDescription)(CMSampleBufferRef);
+typedef int32_t (*pCMBlockBufferGetDataPointer)(CMBlockBufferRef, size_t, size_t *, size_t *, char **);
+typedef int32_t (*pCMVideoFormatDescriptionGetH264ParameterSetAtIndex)(CMFormatDescriptionRef, size_t, const uint8_t **, size_t *, size_t *, int *);
+typedef int32_t (*pCMVideoFormatDescriptionGetHEVCParameterSetAtIndex)(CMFormatDescriptionRef, size_t, const uint8_t **, size_t *, size_t *, int *);
+
+static int g_mac_loaded = 0;
+static pCGMainDisplayID g_CGMainDisplayID;
+static pCGGetActiveDisplayList g_CGGetActiveDisplayList;
+static pCGDisplayPixelsWide g_CGDisplayPixelsWide;
+static pCGDisplayPixelsHigh g_CGDisplayPixelsHigh;
+static pCGDisplayCreateImage g_CGDisplayCreateImage;
+static pCGImageRelease g_CGImageRelease;
+static pCGColorSpaceCreateDeviceRGB g_CGColorSpaceCreateDeviceRGB;
+static pCGColorSpaceRelease g_CGColorSpaceRelease;
+static pCGBitmapContextCreate g_CGBitmapContextCreate;
+static pCGContextDrawImage g_CGContextDrawImage;
+static pCGContextRelease g_CGContextRelease;
+static pCGEventCreateMouseEvent g_CGEventCreateMouseEvent;
+static pCGEventCreateScrollWheelEvent g_CGEventCreateScrollWheelEvent;
+static pCGEventCreateKeyboardEvent g_CGEventCreateKeyboardEvent;
+static pCGEventKeyboardSetUnicodeString g_CGEventKeyboardSetUnicodeString;
+static pCGEventPost g_CGEventPost;
+static pCFRelease g_CFRelease;
+static pCFDataGetBytePtr g_CFDataGetBytePtr;
+static pCFDataGetLength g_CFDataGetLength;
+static pCFDataCreate g_CFDataCreate;
+static pCFDictionaryCreateMutable g_CFDictionaryCreateMutable;
+static pCFDictionarySetValue g_CFDictionarySetValue;
+static pCFNumberCreate g_CFNumberCreate;
+static pCFStringCreateWithCString g_CFStringCreateWithCString;
+static pCGDisplayCopyAllDisplayModes g_CGDisplayCopyAllDisplayModes;
+static pCFArrayGetCount g_CFArrayGetCount;
+static pCFArrayGetValueAtIndex g_CFArrayGetValueAtIndex;
+static pCGDisplayCopyDisplayMode g_CGDisplayCopyDisplayMode;
+static pCGDisplayModeGetWidth g_CGDisplayModeGetWidth;
+static pCGDisplayModeGetHeight g_CGDisplayModeGetHeight;
+static pCGDisplayModeGetRefreshRate g_CGDisplayModeGetRefreshRate;
+static pCGDisplaySetDisplayMode g_CGDisplaySetDisplayMode;
+static pCGDisplayModeRelease g_CGDisplayModeRelease;
+static const void *g_kCFBooleanTrue;
+static const void *g_kCFBooleanFalse;
+static const void *g_kCFTypeDictionaryKeyCallBacks;
+static const void *g_kCFTypeDictionaryValueCallBacks;
+
+static pSecKeyCreateRandomKey g_SecKeyCreateRandomKey;
+static pSecKeyCopyPublicKey g_SecKeyCopyPublicKey;
+static pSecKeyCopyExternalRepresentation g_SecKeyCopyExternalRepresentation;
+static pSecKeyCreateSignature g_SecKeyCreateSignature;
+static CFTypeRef g_kSecAttrKeyType, g_kSecAttrKeyTypeECSECPrimeRandom, g_kSecAttrKeySizeInBits, g_kSecKeyAlgorithmECDSASignatureDigestX962SHA256;
+
+static pVTCompressionSessionCreate g_VTCreate;
+static pVTSessionSetProperty g_VTSetProp;
+static pVTCompressionSessionPrepareToEncodeFrames g_VTPrepare;
+static pVTCompressionSessionEncodeFrame g_VTEncode;
+static pVTCompressionSessionCompleteFrames g_VTComplete;
+static pVTCompressionSessionInvalidate g_VTInvalidate;
+static pCVPixelBufferCreate g_CVPBCreate;
+static pCVPixelBufferLockBaseAddress g_CVPBLock;
+static pCVPixelBufferUnlockBaseAddress g_CVPBUnlock;
+static pCVPixelBufferGetBaseAddress g_CVPBBase;
+static pCVPixelBufferGetBytesPerRow g_CVPBStride;
+static pCMSampleBufferGetDataBuffer g_CMGetDataBuf;
+static pCMSampleBufferGetFormatDescription g_CMGetFmt;
+static pCMBlockBufferGetDataPointer g_CMBlockPtr;
+static pCMVideoFormatDescriptionGetH264ParameterSetAtIndex g_CMH264PS;
+static pCMVideoFormatDescriptionGetHEVCParameterSetAtIndex g_CMHEVCPS;
+
+static int load_apple_frameworks(void) {
+    if (g_mac_loaded) return 1;
+    g_mac_loaded = 1;
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+    void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+    void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+    void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY);
+    void *cv = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY);
+    void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY);
+
+    if (cf) {
+        g_CFRelease = (pCFRelease)dlsym(cf, "CFRelease");
+        g_CFDataGetBytePtr = (pCFDataGetBytePtr)dlsym(cf, "CFDataGetBytePtr");
+        g_CFDataGetLength = (pCFDataGetLength)dlsym(cf, "CFDataGetLength");
+        g_CFDataCreate = (pCFDataCreate)dlsym(cf, "CFDataCreate");
+        g_CFDictionaryCreateMutable = (pCFDictionaryCreateMutable)dlsym(cf, "CFDictionaryCreateMutable");
+        g_CFDictionarySetValue = (pCFDictionarySetValue)dlsym(cf, "CFDictionarySetValue");
+        g_CFNumberCreate = (pCFNumberCreate)dlsym(cf, "CFNumberCreate");
+        g_CFStringCreateWithCString = (pCFStringCreateWithCString)dlsym(cf, "CFStringCreateWithCString");
+        g_CFArrayGetCount = (pCFArrayGetCount)dlsym(cf, "CFArrayGetCount");
+        g_CFArrayGetValueAtIndex = (pCFArrayGetValueAtIndex)dlsym(cf, "CFArrayGetValueAtIndex");
+        CFTypeRef *pT = (CFTypeRef *)dlsym(cf, "kCFBooleanTrue");
+        CFTypeRef *pF = (CFTypeRef *)dlsym(cf, "kCFBooleanFalse");
+        if (pT) g_kCFBooleanTrue = *pT;
+        if (pF) g_kCFBooleanFalse = *pF;
+        g_kCFTypeDictionaryKeyCallBacks = dlsym(cf, "kCFTypeDictionaryKeyCallBacks");
+        g_kCFTypeDictionaryValueCallBacks = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
+    }
+    if (cg) {
+        g_CGMainDisplayID = (pCGMainDisplayID)dlsym(cg, "CGMainDisplayID");
+        g_CGGetActiveDisplayList = (pCGGetActiveDisplayList)dlsym(cg, "CGGetActiveDisplayList");
+        g_CGDisplayPixelsWide = (pCGDisplayPixelsWide)dlsym(cg, "CGDisplayPixelsWide");
+        g_CGDisplayPixelsHigh = (pCGDisplayPixelsHigh)dlsym(cg, "CGDisplayPixelsHigh");
+        g_CGDisplayCreateImage = (pCGDisplayCreateImage)dlsym(cg, "CGDisplayCreateImage");
+        g_CGImageRelease = (pCGImageRelease)dlsym(cg, "CGImageRelease");
+        g_CGColorSpaceCreateDeviceRGB = (pCGColorSpaceCreateDeviceRGB)dlsym(cg, "CGColorSpaceCreateDeviceRGB");
+        g_CGColorSpaceRelease = (pCGColorSpaceRelease)dlsym(cg, "CGColorSpaceRelease");
+        g_CGBitmapContextCreate = (pCGBitmapContextCreate)dlsym(cg, "CGBitmapContextCreate");
+        g_CGContextDrawImage = (pCGContextDrawImage)dlsym(cg, "CGContextDrawImage");
+        g_CGContextRelease = (pCGContextRelease)dlsym(cg, "CGContextRelease");
+        g_CGEventCreateMouseEvent = (pCGEventCreateMouseEvent)dlsym(cg, "CGEventCreateMouseEvent");
+        g_CGEventCreateScrollWheelEvent = (pCGEventCreateScrollWheelEvent)dlsym(cg, "CGEventCreateScrollWheelEvent");
+        g_CGEventCreateKeyboardEvent = (pCGEventCreateKeyboardEvent)dlsym(cg, "CGEventCreateKeyboardEvent");
+        g_CGEventKeyboardSetUnicodeString = (pCGEventKeyboardSetUnicodeString)dlsym(cg, "CGEventKeyboardSetUnicodeString");
+        g_CGEventPost = (pCGEventPost)dlsym(cg, "CGEventPost");
+        g_CGDisplayCopyAllDisplayModes = (pCGDisplayCopyAllDisplayModes)dlsym(cg, "CGDisplayCopyAllDisplayModes");
+        g_CGDisplayCopyDisplayMode = (pCGDisplayCopyDisplayMode)dlsym(cg, "CGDisplayCopyDisplayMode");
+        g_CGDisplayModeGetWidth = (pCGDisplayModeGetWidth)dlsym(cg, "CGDisplayModeGetWidth");
+        g_CGDisplayModeGetHeight = (pCGDisplayModeGetHeight)dlsym(cg, "CGDisplayModeGetHeight");
+        g_CGDisplayModeGetRefreshRate = (pCGDisplayModeGetRefreshRate)dlsym(cg, "CGDisplayModeGetRefreshRate");
+        g_CGDisplaySetDisplayMode = (pCGDisplaySetDisplayMode)dlsym(cg, "CGDisplaySetDisplayMode");
+        g_CGDisplayModeRelease = (pCGDisplayModeRelease)dlsym(cg, "CGDisplayModeRelease");
+    }
+    if (sec) {
+        g_SecKeyCreateRandomKey = (pSecKeyCreateRandomKey)dlsym(sec, "SecKeyCreateRandomKey");
+        g_SecKeyCopyPublicKey = (pSecKeyCopyPublicKey)dlsym(sec, "SecKeyCopyPublicKey");
+        g_SecKeyCopyExternalRepresentation = (pSecKeyCopyExternalRepresentation)dlsym(sec, "SecKeyCopyExternalRepresentation");
+        g_SecKeyCreateSignature = (pSecKeyCreateSignature)dlsym(sec, "SecKeyCreateSignature");
+        CFTypeRef *a = (CFTypeRef *)dlsym(sec, "kSecAttrKeyType");
+        CFTypeRef *b = (CFTypeRef *)dlsym(sec, "kSecAttrKeyTypeECSECPrimeRandom");
+        CFTypeRef *c = (CFTypeRef *)dlsym(sec, "kSecAttrKeySizeInBits");
+        CFTypeRef *d = (CFTypeRef *)dlsym(sec, "kSecKeyAlgorithmECDSASignatureDigestX962SHA256");
+        if (a) g_kSecAttrKeyType = *a;
+        if (b) g_kSecAttrKeyTypeECSECPrimeRandom = *b;
+        if (c) g_kSecAttrKeySizeInBits = *c;
+        if (d) g_kSecKeyAlgorithmECDSASignatureDigestX962SHA256 = *d;
+    }
+    if (vt && cv && cm) {
+        g_VTCreate = (pVTCompressionSessionCreate)dlsym(vt, "VTCompressionSessionCreate");
+        g_VTSetProp = (pVTSessionSetProperty)dlsym(vt, "VTSessionSetProperty");
+        g_VTPrepare = (pVTCompressionSessionPrepareToEncodeFrames)dlsym(vt, "VTCompressionSessionPrepareToEncodeFrames");
+        g_VTEncode = (pVTCompressionSessionEncodeFrame)dlsym(vt, "VTCompressionSessionEncodeFrame");
+        g_VTComplete = (pVTCompressionSessionCompleteFrames)dlsym(vt, "VTCompressionSessionCompleteFrames");
+        g_VTInvalidate = (pVTCompressionSessionInvalidate)dlsym(vt, "VTCompressionSessionInvalidate");
+        g_CVPBCreate = (pCVPixelBufferCreate)dlsym(cv, "CVPixelBufferCreate");
+        g_CVPBLock = (pCVPixelBufferLockBaseAddress)dlsym(cv, "CVPixelBufferLockBaseAddress");
+        g_CVPBUnlock = (pCVPixelBufferUnlockBaseAddress)dlsym(cv, "CVPixelBufferUnlockBaseAddress");
+        g_CVPBBase = (pCVPixelBufferGetBaseAddress)dlsym(cv, "CVPixelBufferGetBaseAddress");
+        g_CVPBStride = (pCVPixelBufferGetBytesPerRow)dlsym(cv, "CVPixelBufferGetBytesPerRow");
+        g_CMGetDataBuf = (pCMSampleBufferGetDataBuffer)dlsym(cm, "CMSampleBufferGetDataBuffer");
+        g_CMGetFmt = (pCMSampleBufferGetFormatDescription)dlsym(cm, "CMSampleBufferGetFormatDescription");
+        g_CMBlockPtr = (pCMBlockBufferGetDataPointer)dlsym(cm, "CMBlockBufferGetDataPointer");
+        g_CMH264PS = (pCMVideoFormatDescriptionGetH264ParameterSetAtIndex)dlsym(cm, "CMVideoFormatDescriptionGetH264ParameterSetAtIndex");
+        g_CMHEVCPS = (pCMVideoFormatDescriptionGetHEVCParameterSetAtIndex)dlsym(cm, "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex");
+    }
+    return 1;
+}
+
+static CGDirectDisplayID g_mac_mons[16];
+static uint32_t g_mac_mon_cnt = 0;
+static int32_t g_mac_mon_idx = 0;
+
+static CGDirectDisplayID active_mac_display(void) {
+    load_apple_frameworks();
+    if (g_CGGetActiveDisplayList) {
+        uint32_t cnt = 0;
+        if (g_CGGetActiveDisplayList(16, g_mac_mons, &cnt) == 0 && cnt > 0) {
+            g_mac_mon_cnt = cnt;
+            if (g_mac_mon_idx < 0 || (uint32_t)g_mac_mon_idx >= cnt) g_mac_mon_idx = 0;
+            return g_mac_mons[g_mac_mon_idx];
+        }
+    }
+    return g_CGMainDisplayID ? g_CGMainDisplayID() : 0;
+}
+
+// ---- Identity, Password, and Sandboxed BloodHTTP 4 GiB File Storage ----
+static int get_config_dir(char *out, size_t cap) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return 0;
+    char app[384];
+    snprintf(app, sizeof(app), "%s/Library/Application Support", home);
+    mkdir(app, 0755);
+    snprintf(out, cap, "%s/BloodDesk", app);
+    mkdir(out, 0700);
+    return 1;
+}
+
+int32_t bd_win_load_identity(uint8_t *out_seed, size_t cap) {
+    if (!out_seed || cap < 32u) return -1;
+    char dir[448], path[512];
+    if (!get_config_dir(dir, sizeof(dir))) return -2;
+    snprintf(path, sizeof(path), "%s/identity.key", dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(out_seed, 1, 32, f);
+    fclose(f);
+    return n == 32 ? 32 : 0;
+}
+
+int32_t bd_win_save_identity(const uint8_t *seed, size_t len) {
+    if (!seed || len != 32u) return -1;
+    char dir[448], path[512];
+    if (!get_config_dir(dir, sizeof(dir))) return -2;
+    snprintf(path, sizeof(path), "%s/identity.key", dir);
+    FILE *f = fopen(path, "wb");
+    if (!f) return -3;
+    size_t n = fwrite(seed, 1, 32, f);
+    fclose(f);
+    chmod(path, 0600);
+    return n == 32 ? 0 : -4;
+}
+
+int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
+    if (!dst || cap < 64u) return 0;
+    char dir[448], path[512];
+    if (!get_config_dir(dir, sizeof(dir))) return 0;
+    snprintf(path, sizeof(path), "%s/config.ini", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[256];
+    int32_t res = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "pass_hash=", 10) == 0) {
+            char *val = line + 10;
+            char *nl = strpbrk(val, "\r\n");
+            if (nl) *nl = '\0';
+            size_t len = strlen(val);
+            if (len > 0 && len <= cap) { memcpy(dst, val, len); res = (int32_t)len; }
+            break;
+        }
+    }
+    fclose(f);
+    return res;
+}
+
+static int sanitize_mac_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
+    if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
+    char clean[128];
+    size_t clen = 0;
+    for (size_t i = 0; i < name_len && clen < 110; i++) {
+        uint8_t c = name[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') clean[clen++] = (char)c;
+        else if (c == ' ') clean[clen++] = '_';
+    }
+    size_t start = 0;
+    while (start < clen && clean[start] == '.') start++;
+    if (start >= clen) memcpy(clean, "file.bin", 9);
+    else if (start > 0) { memmove(clean, clean + start, clen - start); clean[clen - start] = '\0'; }
+    else clean[clen] = '\0';
+    const char *home = getenv("HOME");
+    char dl[384], dir[448];
+    snprintf(dl, sizeof(dl), "%s/Downloads", (home && home[0]) ? home : ".");
+    mkdir(dl, 0755);
+    snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
+    mkdir(dir, 0755);
+    snprintf(full, full_cap, "%s/%s", dir, clean);
+    return 1;
+}
+
+static FILE    *g_wr_f = NULL;
+static char     g_wr_path[600] = {0};
+static uint64_t g_wr_pos = 0;
+
+int32_t bd_win_file_write_chunk(const uint8_t *name, size_t name_len, uint64_t offset, const uint8_t *data, size_t data_len) {
+    if (offset == UINT64_MAX) {
+        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = '\0'; g_wr_pos = 0; }
+        return 0;
+    }
+    const uint64_t max_file = 4ull * 1024ull * 1024ull * 1024ull;
+    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
+    char full[600];
+    if (!sanitize_mac_download(name, name_len, full, sizeof(full))) return -1;
+    if (!g_wr_f || offset == 0 || strcmp(full, g_wr_path) != 0) {
+        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; }
+        g_wr_f = fopen(full, offset == 0 ? "wb" : "r+b");
+        if (!g_wr_f && offset > 0) g_wr_f = fopen(full, "wb");
+        if (!g_wr_f) { g_wr_path[0] = '\0'; return -2; }
+        setvbuf(g_wr_f, NULL, _IOFBF, 1024 * 1024);
+        strncpy(g_wr_path, full, sizeof(g_wr_path) - 1);
+        g_wr_path[sizeof(g_wr_path) - 1] = '\0';
+        g_wr_pos = 0;
+    }
+    if (offset != g_wr_pos) {
+        if (fseeko(g_wr_f, (off_t)offset, SEEK_SET) != 0) { fclose(g_wr_f); g_wr_f = NULL; return -3; }
+        g_wr_pos = offset;
+    }
+    size_t wr = (data && data_len > 0) ? fwrite(data, 1, data_len, g_wr_f) : 0;
+    g_wr_pos += wr;
+    return (wr == data_len) ? (int32_t)wr : -4;
+}
+
+int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
+    if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = '\0'; g_wr_pos = 0; }
+    char full[600];
+    if (!sanitize_mac_download(name, name_len, full, sizeof(full))) return -1;
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    return (int64_t)st.st_size;
+}
+
+static FILE    *g_rd_f = NULL;
+static char     g_rd_path[600] = {0};
+static uint64_t g_rd_pos = 0;
+
+int32_t bd_win_file_read_chunk(const uint8_t *name, size_t name_len, uint64_t offset, uint8_t *out_buf, size_t out_cap) {
+    if (offset == UINT64_MAX) {
+        if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; g_rd_path[0] = '\0'; g_rd_pos = 0; }
+        return 0;
+    }
+    if (!out_buf || out_cap == 0) return -1;
+    char full[600];
+    if (!sanitize_mac_download(name, name_len, full, sizeof(full))) return -1;
+    if (!g_rd_f || strcmp(full, g_rd_path) != 0) {
+        if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; }
+        g_rd_f = fopen(full, "rb");
+        if (!g_rd_f) { g_rd_path[0] = '\0'; return -2; }
+        setvbuf(g_rd_f, NULL, _IOFBF, 1024 * 1024);
+        strncpy(g_rd_path, full, sizeof(g_rd_path) - 1);
+        g_rd_path[sizeof(g_rd_path) - 1] = '\0';
+        g_rd_pos = 0;
+    }
+    if (offset != g_rd_pos) {
+        if (fseeko(g_rd_f, (off_t)offset, SEEK_SET) != 0) { fclose(g_rd_f); g_rd_f = NULL; return -3; }
+        g_rd_pos = offset;
+    }
+    size_t rd = fread(out_buf, 1, out_cap, g_rd_f);
+    g_rd_pos += rd;
+    if (rd < out_cap) { fclose(g_rd_f); g_rd_f = NULL; g_rd_path[0] = '\0'; g_rd_pos = 0; }
+    return (int32_t)rd;
+}
+
+// ---- Multi-Monitor CoreGraphics Screen Capture ----
+int32_t bd_win_monitor_count(void) {
+    active_mac_display();
+    return g_mac_mon_cnt > 0 ? (int32_t)g_mac_mon_cnt : 1;
+}
+
+int32_t bd_win_set_monitor(int32_t idx) {
+    active_mac_display();
+    if (idx < 0 || (uint32_t)idx >= g_mac_mon_cnt) idx = 0;
+    g_mac_mon_idx = idx;
+    return g_mac_mon_idx;
+}
+
+int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
+    CGDirectDisplayID d = active_mac_display();
+    if (!g_CGDisplayPixelsWide || !g_CGDisplayPixelsHigh || d == 0) return -1;
+    size_t w = g_CGDisplayPixelsWide(d), h = g_CGDisplayPixelsHigh(d);
+    if (w == 0 || h == 0) return -1;
+    if (out_w) *out_w = (uint32_t)w;
+    if (out_h) *out_h = (uint32_t)h;
+    return 0;
+}
+
+int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
+    CGDirectDisplayID d = active_mac_display();
+    if (!g_CGDisplayCreateImage || !g_CGBitmapContextCreate || !g_CGColorSpaceCreateDeviceRGB || d == 0) return -1;
+    uint32_t w = 0, h = 0;
+    if (bd_win_screen_size(&w, &h) != 0) return -1;
+    size_t need = (size_t)w * (size_t)h * 4u;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    if (!dst || dst_cap < need) return -2;
+
+    CGImageRef img = g_CGDisplayCreateImage(d);
+    if (!img) return -3;
+    CGColorSpaceRef cs = g_CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = g_CGBitmapContextCreate(dst, w, h, 8, (size_t)w * 4u, cs, 1u /* kCGImageAlphaPremultipliedLast = RGBA */);
+    if (ctx) {
+        CGRect rc = { { 0.0, 0.0 }, { (double)w, (double)h } };
+        g_CGContextDrawImage(ctx, rc, img);
+        g_CGContextRelease(ctx);
+    }
+    if (cs) g_CGColorSpaceRelease(cs);
+    g_CGImageRelease(img);
+    return ctx ? (int32_t)need : -4;
+}
+
+// ---- CoreGraphics Mouse & Keyboard Injection ----
+static double g_mac_cx = 0.0, g_mac_cy = 0.0;
+
+int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+    load_apple_frameworks();
+    if (!g_CGEventCreateMouseEvent || !g_CGEventPost || w == 0 || h == 0) return -1;
+    uint32_t sw = 0, sh = 0;
+    if (bd_win_screen_size(&sw, &sh) != 0) return -1;
+    g_mac_cx = ((double)x * (double)sw) / (double)w;
+    g_mac_cy = ((double)y * (double)sh) / (double)h;
+    CGPoint pt = { g_mac_cx, g_mac_cy };
+    CGEventRef ev = g_CGEventCreateMouseEvent(NULL, 5 /* kCGEventMouseMoved */, pt, 0);
+    if (!ev) return -2;
+    g_CGEventPost(0 /* kCGHIDEventTap */, ev);
+    g_CFRelease(ev);
+    return 0;
+}
+
+int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
+    load_apple_frameworks();
+    if (!g_CGEventCreateMouseEvent || !g_CGEventPost) return -1;
+    uint32_t type = (button == 0) ? (down ? 1u : 2u) : (button == 1 ? (down ? 3u : 4u) : (down ? 25u : 26u));
+    CGPoint pt = { g_mac_cx, g_mac_cy };
+    CGEventRef ev = g_CGEventCreateMouseEvent(NULL, type, pt, button);
+    if (!ev) return -2;
+    g_CGEventPost(0, ev);
+    g_CFRelease(ev);
+    return 0;
+}
+
+int32_t bd_win_mouse_wheel(int16_t delta_y) {
+    load_apple_frameworks();
+    if (!g_CGEventCreateScrollWheelEvent || !g_CGEventPost) return -1;
+    CGEventRef ev = g_CGEventCreateScrollWheelEvent(NULL, 1 /* kCGScrollEventUnitLine */, 1, delta_y > 0 ? 3 : -3);
+    if (!ev) return -2;
+    g_CGEventPost(0, ev);
+    g_CFRelease(ev);
+    return 0;
+}
+
+static uint16_t vk_to_macos_kc(uint16_t vk) {
+    static const uint16_t letters[26] = {
+        0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46,
+        45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6
+    };
+    static const uint16_t digits[10] = { 29, 18, 19, 20, 21, 23, 22, 26, 28, 25 };
+    if (vk >= 'A' && vk <= 'Z') return letters[vk - 'A'];
+    if (vk >= '0' && vk <= '9') return digits[vk - '0'];
+    switch (vk) {
+        case 0x08: return 51; case 0x09: return 48; case 0x0D: return 36;
+        case 0x10: case 0xA0: return 56; case 0xA1: return 60;
+        case 0x11: case 0xA2: return 59; case 0xA3: return 62;
+        case 0x12: case 0xA4: return 58; case 0xA5: return 61;
+        case 0x1B: return 53; case 0x20: return 49;
+        case 0x25: return 123; case 0x26: return 126; case 0x27: return 124; case 0x28: return 125;
+        case 0x2E: return 117; case 0x5B: return 55; case 0x5C: return 54;
+        default: return 0xFFFFu;
+    }
+}
+
+int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
+    load_apple_frameworks();
+    if (!g_CGEventCreateKeyboardEvent || !g_CGEventPost) return -1;
+    uint16_t kc = vk_to_macos_kc(vk);
+    if (kc == 0xFFFFu) return -1;
+    CGEventRef ev = g_CGEventCreateKeyboardEvent(NULL, kc, down ? 1 : 0);
+    if (!ev) return -2;
+    g_CGEventPost(0, ev);
+    g_CFRelease(ev);
+    return 0;
+}
+
+int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
+    load_apple_frameworks();
+    if (!g_CGEventCreateKeyboardEvent || !g_CGEventKeyboardSetUnicodeString || !g_CGEventPost) return -1;
+    CGEventRef ev = g_CGEventCreateKeyboardEvent(NULL, 0, down ? 1 : 0);
+    if (!ev) return -2;
+    g_CGEventKeyboardSetUnicodeString(ev, 1, &utf16);
+    g_CGEventPost(0, ev);
+    g_CFRelease(ev);
+    return 0;
+}
+
+// ---- macOS Clipboard via pbcopy/pbpaste ----
+uint32_t bd_win_clipboard_seq(void) { return 0u; }
+
+int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return -1;
+    FILE *p = popen("/usr/bin/pbpaste 2>/dev/null", "r");
+    if (!p) return -1;
+    size_t n = fread(dst, 1, dst_cap, p);
+    pclose(p);
+    return (int32_t)n;
+}
+
+int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
+    if (!src) return -1;
+    FILE *p = popen("/usr/bin/pbcopy 2>/dev/null", "w");
+    if (!p) return -1;
+    size_t n = fwrite(src, 1, len, p);
+    pclose(p);
+    return n == len ? 0 : -2;
+}
+
+// ---- Apple Silicon VideoToolbox Hardware H.264 / H.265 / HDR10 Main10 Encoder ----
+static VTCompressionSessionRef g_vt_sess = NULL;
+static uint32_t g_vt_w = 0, g_vt_h = 0, g_vt_fps = 60;
+static int g_vt_is_hevc = 0;
+static uint64_t g_vt_frame = 0;
+static uint8_t *g_vt_out = NULL;
+static size_t g_vt_out_len = 0, g_vt_out_cap = 0;
+static uint32_t g_vt_out_flags = 0;
+
+static void vt_emit_cb(void *refcon, void *src_ref, int32_t status, uint32_t info_flags, CMSampleBufferRef sbuf) {
+    (void)refcon; (void)src_ref; (void)info_flags;
+    if (status != 0 || !sbuf || !g_vt_out || !g_CMGetDataBuf || !g_CMBlockPtr) return;
+    size_t pos = 0;
+    static const uint8_t sc4[4] = { 0, 0, 0, 1 };
+
+    CMFormatDescriptionRef fmt = g_CMGetFmt ? g_CMGetFmt(sbuf) : NULL;
+    if (fmt) {
+        for (size_t idx = 0; idx < (g_vt_is_hevc ? 3u : 2u); idx++) {
+            const uint8_t *ps = NULL; size_t pslen = 0;
+            int32_t r = g_vt_is_hevc
+                ? (g_CMHEVCPS ? g_CMHEVCPS(fmt, idx, &ps, &pslen, NULL, NULL) : -1)
+                : (g_CMH264PS ? g_CMH264PS(fmt, idx, &ps, &pslen, NULL, NULL) : -1);
+            if (r == 0 && ps && pslen > 0 && pos + 4 + pslen <= g_vt_out_cap) {
+                memcpy(g_vt_out + pos, sc4, 4); pos += 4;
+                memcpy(g_vt_out + pos, ps, pslen); pos += pslen;
+            }
+        }
+    }
+
+    CMBlockBufferRef bb = g_CMGetDataBuf(sbuf);
+    if (!bb) return;
+    char *dp = NULL; size_t tot = 0;
+    if (g_CMBlockPtr(bb, 0, NULL, &tot, &dp) != 0 || !dp) return;
+    size_t off = 0;
+    while (off + 4 <= tot) {
+        uint32_t nlen = ((uint32_t)(uint8_t)dp[off] << 24) | ((uint32_t)(uint8_t)dp[off+1] << 16)
+                      | ((uint32_t)(uint8_t)dp[off+2] << 8) | (uint32_t)(uint8_t)dp[off+3];
+        off += 4;
+        if (off + nlen > tot || pos + 4 + nlen > g_vt_out_cap) break;
+        memcpy(g_vt_out + pos, sc4, 4); pos += 4;
+        memcpy(g_vt_out + pos, dp + off, nlen);
+        uint8_t b0 = (uint8_t)dp[off];
+        if (g_vt_is_hevc) {
+            uint8_t nt = (b0 >> 1) & 0x3Fu;
+            if (nt == 19 || nt == 20 || nt == 21) g_vt_out_flags = 1u;
+        } else {
+            if ((b0 & 0x1Fu) == 5) g_vt_out_flags = 1u;
+        }
+        pos += nlen;
+        off += nlen;
+    }
+    g_vt_out_len = pos;
+}
+
+void bd_h264_close(void) {
+    if (g_vt_sess) {
+        if (g_VTInvalidate) g_VTInvalidate(g_vt_sess);
+        if (g_CFRelease) g_CFRelease(g_vt_sess);
+        g_vt_sess = NULL;
+    }
+    g_vt_w = 0; g_vt_h = 0; g_vt_is_hevc = 0; g_vt_frame = 0;
+}
+
+static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    load_apple_frameworks();
+    if (!g_VTCreate || !g_VTSetProp || !g_VTEncode || !g_CFStringCreateWithCString) return -1;
+    w &= ~1u; h &= ~1u;
+    if (w < 64u || h < 64u) return -1;
+    bd_h264_close();
+
+    uint32_t fourcc = is_hevc ? 0x68766331u /* 'hvc1' */ : 0x61766331u /* 'avc1' */;
+    VTCompressionSessionRef sess = NULL;
+    if (g_VTCreate(NULL, (int32_t)w, (int32_t)h, fourcc, NULL, NULL, NULL, vt_emit_cb, NULL, &sess) != 0 || !sess) {
+        return -2;
+    }
+    CFStringRef kRT = g_CFStringCreateWithCString(NULL, "RealTime", 0x08000100u);
+    CFStringRef kReord = g_CFStringCreateWithCString(NULL, "AllowFrameReordering", 0x08000100u);
+    CFStringRef kBR = g_CFStringCreateWithCString(NULL, "AverageBitRate", 0x08000100u);
+    CFStringRef kProf = g_CFStringCreateWithCString(NULL, "ProfileLevel", 0x08000100u);
+    if (kRT && g_kCFBooleanTrue) { g_VTSetProp(sess, kRT, g_kCFBooleanTrue); g_CFRelease(kRT); }
+    if (kReord && g_kCFBooleanFalse) { g_VTSetProp(sess, kReord, g_kCFBooleanFalse); g_CFRelease(kReord); }
+    if (kBR && g_CFNumberCreate) {
+        int32_t br = (int32_t)(bitrate_bps ? bitrate_bps : 4000000u);
+        CFNumberRef n = g_CFNumberCreate(NULL, 3 /* kCFNumberSInt32Type */, &br);
+        if (n) { g_VTSetProp(sess, kBR, n); g_CFRelease(n); }
+        g_CFRelease(kBR);
+    }
+    if (kProf && is_hevc && is_hdr10) {
+        CFStringRef m10 = g_CFStringCreateWithCString(NULL, "HEVC_Main10_AutoLevel", 0x08000100u);
+        if (m10) { g_VTSetProp(sess, kProf, m10); g_CFRelease(m10); }
+    }
+    if (kProf) g_CFRelease(kProf);
+    if (g_VTPrepare) g_VTPrepare(sess);
+
+    g_vt_sess = sess;
+    g_vt_w = w; g_vt_h = h; g_vt_fps = fps ? fps : 60u; g_vt_is_hevc = is_hevc; g_vt_frame = 0;
+    return 0;
+}
+
+int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(0, 0, w, h, fps, bitrate_bps); }
+int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(1, 0, w, h, fps, bitrate_bps); }
+int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(1, 1, w, h, fps, bitrate_bps); }
+
+int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h, int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
+    (void)bitrate_bps;
+    if (out_flags) *out_flags = 0;
+    if (!g_vt_sess || !rgba || !out_buf || !g_CVPBCreate || src_w != g_vt_w || src_h != g_vt_h) return -1;
+    CVPixelBufferRef pb = NULL;
+    if (g_CVPBCreate(NULL, g_vt_w, g_vt_h, 0x42475241u /* 'BGRA' */, NULL, &pb) != 0 || !pb) return -2;
+    g_CVPBLock(pb, 0);
+    uint8_t *dst = (uint8_t *)g_CVPBBase(pb);
+    size_t bpr = g_CVPBStride(pb);
+    for (uint32_t y = 0; y < g_vt_h; y++) {
+        const uint8_t *s = rgba + (size_t)y * (size_t)g_vt_w * 4u;
+        uint8_t *d = dst + (size_t)y * bpr;
+        for (uint32_t x = 0; x < g_vt_w; x++) {
+            d[x*4] = s[x*4+2]; d[x*4+1] = s[x*4+1]; d[x*4+2] = s[x*4]; d[x*4+3] = 255u;
+        }
+    }
+    g_CVPBUnlock(pb, 0);
+
+    CFMutableDictionaryRef fprops = NULL;
+    if (force_key && g_CFDictionaryCreateMutable && g_CFStringCreateWithCString && g_kCFBooleanTrue) {
+        fprops = g_CFDictionaryCreateMutable(NULL, 1, g_kCFTypeDictionaryKeyCallBacks, g_kCFTypeDictionaryValueCallBacks);
+        CFStringRef kFK = g_CFStringCreateWithCString(NULL, "ForceKeyFrame", 0x08000100u);
+        if (fprops && kFK) g_CFDictionarySetValue(fprops, kFK, g_kCFBooleanTrue);
+        if (kFK) g_CFRelease(kFK);
+    }
+
+    g_vt_out = out_buf; g_vt_out_len = 0; g_vt_out_cap = out_cap; g_vt_out_flags = 0;
+    CMTime pts = { (int64_t)(g_vt_frame++), (int32_t)g_vt_fps, 1, 0 };
+    CMTime dur = { 1, (int32_t)g_vt_fps, 1, 0 };
+    int32_t rc = g_VTEncode(g_vt_sess, pb, pts, dur, fprops, NULL, NULL);
+    if (rc == 0 && g_VTComplete) {
+        CMTime inv = { 0, 0, 0, 0 };
+        g_VTComplete(g_vt_sess, inv);
+    }
+    if (fprops) g_CFRelease(fprops);
+    g_CFRelease(pb);
+    g_vt_out = NULL;
+    if (out_flags) *out_flags = g_vt_out_flags;
+    return rc == 0 ? (int32_t)g_vt_out_len : -3;
+}
+
+int32_t bd_h264_capture_and_encode(int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
+    (void)force_key; (void)bitrate_bps; (void)out_buf; (void)out_cap;
+    if (out_flags) *out_flags = 0;
+    return -99;
+}
+
+// ---- Security.framework Native P-256 ECDSA (zero OpenSSL needed on macOS!) ----
+static SecKeyRef g_sec_priv = NULL;
+static uint8_t g_sec_pub65[65];
+static int g_sec_ready = 0;
+
+int32_t bd_p256_init(uint8_t *out_pub65, size_t cap) {
+    if (!out_pub65 || cap < 65u) return -1;
+    if (g_sec_ready) { memcpy(out_pub65, g_sec_pub65, 65u); return 65; }
+    load_apple_frameworks();
+    if (!g_SecKeyCreateRandomKey || !g_SecKeyCopyPublicKey || !g_SecKeyCopyExternalRepresentation || !g_CFDictionaryCreateMutable) return -2;
+    CFMutableDictionaryRef attrs = g_CFDictionaryCreateMutable(NULL, 2, g_kCFTypeDictionaryKeyCallBacks, g_kCFTypeDictionaryValueCallBacks);
+    int32_t bits = 256;
+    CFNumberRef nbits = g_CFNumberCreate(NULL, 3, &bits);
+    if (!attrs || !nbits) {
+        if (nbits) g_CFRelease(nbits);
+        if (attrs) g_CFRelease(attrs);
+        return -3;
+    }
+    g_CFDictionarySetValue(attrs, g_kSecAttrKeyType, g_kSecAttrKeyTypeECSECPrimeRandom);
+    g_CFDictionarySetValue(attrs, g_kSecAttrKeySizeInBits, nbits);
+    SecKeyRef priv = g_SecKeyCreateRandomKey(attrs, NULL);
+    g_CFRelease(nbits); g_CFRelease(attrs);
+    if (!priv) return -3;
+    SecKeyRef pub = g_SecKeyCopyPublicKey(priv);
+    if (!pub) { g_CFRelease(priv); return -4; }
+    CFDataRef raw = g_SecKeyCopyExternalRepresentation(pub, NULL);
+    g_CFRelease(pub);
+    if (!raw || g_CFDataGetLength(raw) != 65) {
+        if (raw) g_CFRelease(raw);
+        g_CFRelease(priv);
+        return -5;
+    }
+    memcpy(g_sec_pub65, g_CFDataGetBytePtr(raw), 65u);
+    g_CFRelease(raw);
+    g_sec_priv = priv;
+    g_sec_ready = 1;
+    memcpy(out_pub65, g_sec_pub65, 65u);
+    return 65;
+}
+
+int32_t bd_p256_sign(const uint8_t *hash32, size_t hash_len, uint8_t *der_out, size_t cap) {
+    if (!g_sec_ready || !g_sec_priv || !g_SecKeyCreateSignature || !hash32 || hash_len != 32u || !der_out || cap < 80u) return -1;
+    CFDataRef d = g_CFDataCreate(NULL, hash32, 32);
+    if (!d) return -2;
+    CFDataRef sig = g_SecKeyCreateSignature(g_sec_priv, (CFStringRef)g_kSecKeyAlgorithmECDSASignatureDigestX962SHA256, d, NULL);
+    g_CFRelease(d);
+    if (!sig) return -3;
+    CFIndex slen = g_CFDataGetLength(sig);
+    if (slen <= 0 || (size_t)slen > cap) { g_CFRelease(sig); return -4; }
+    memcpy(der_out, g_CFDataGetBytePtr(sig), (size_t)slen);
+    g_CFRelease(sig);
+    return (int32_t)slen;
+}
+
+// ---- Non-blocking IPv4 UDP & Wake-on-LAN ----
+static int g_udp_fd = -1;
+
+void bd_udp_close(void) {
+    if (g_udp_fd >= 0) { close(g_udp_fd); g_udp_fd = -1; }
+}
+
+int32_t bd_udp_open(uint16_t port) {
+    bd_udp_close();
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    sa.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(fd); return -2; }
+    socklen_t sl = sizeof(sa);
+    if (getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) { close(fd); return -3; }
+    g_udp_fd = fd;
+    return (int32_t)ntohs(sa.sin_port);
+}
+
+int32_t bd_udp_send(uint32_t dst_ip_be, uint16_t dst_port, const uint8_t *data, size_t len) {
+    if (g_udp_fd < 0 || !data || len == 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET; sa.sin_addr.s_addr = dst_ip_be; sa.sin_port = htons(dst_port);
+    ssize_t rc = sendto(g_udp_fd, data, len, 0, (const struct sockaddr *)&sa, sizeof(sa));
+    return rc >= 0 ? (int32_t)rc : -1;
+}
+
+int32_t bd_udp_recv(uint8_t *dst, size_t cap, uint32_t *out_ip_be, uint16_t *out_port) {
+    if (g_udp_fd < 0 || !dst || cap == 0) return -1;
+    struct sockaddr_in from; socklen_t flen = sizeof(from);
+    ssize_t rc = recvfrom(g_udp_fd, dst, cap, 0, (struct sockaddr *)&from, &flen);
+    if (rc < 0) return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
+    if (out_ip_be) *out_ip_be = from.sin_addr.s_addr;
+    if (out_port) *out_port = ntohs(from.sin_port);
+    return (int32_t)rc;
+}
+
+int32_t bd_udp_wol(const uint8_t *mac6, uint32_t bcast_ip_be, uint16_t port) {
+    if (!mac6) return -1;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -2;
+    int bcast = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
+    uint8_t magic[102];
+    memset(magic, 0xFF, 6);
+    for (int i = 0; i < 16; i++) memcpy(magic + 6 + i * 6, mac6, 6);
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = bcast_ip_be ? bcast_ip_be : htonl(INADDR_BROADCAST);
+    dst.sin_port = htons(port ? port : 9u);
+    ssize_t n = sendto(fd, magic, sizeof(magic), 0, (struct sockaddr *)&dst, sizeof(dst));
+    close(fd);
+    return n == (ssize_t)sizeof(magic) ? 0 : -3;
+}
+
+// ---- macOS Display Enumeration, Mode Switching & Auto Screen-Match ----
+static CGDisplayModeRef g_mac_orig_mode = NULL;
+static CGDirectDisplayID g_mac_orig_dpy = 0;
+
+int32_t bd_display_list(uint8_t *dst, size_t cap) {
+    if (!dst || cap < 32u) return -1;
+    active_mac_display();
+    size_t pos = 0;
+    uint32_t cnt = g_mac_mon_cnt > 0 ? g_mac_mon_cnt : 1u;
+    for (uint32_t i = 0; i < cnt; i++) {
+        CGDirectDisplayID d = g_mac_mon_cnt > 0 ? g_mac_mons[i] : active_mac_display();
+        size_t w = g_CGDisplayPixelsWide ? g_CGDisplayPixelsWide(d) : 0;
+        size_t h = g_CGDisplayPixelsHigh ? g_CGDisplayPixelsHigh(d) : 0;
+        int n = snprintf((char *)dst + pos, cap - pos, "%u|CGDisplay-%u|%zu|%zu|60|%d|0|Apple CoreGraphics\n", i, d, w, h, i == 0 ? 1 : 0);
+        if (n > 0 && pos + (size_t)n < cap) pos += (size_t)n;
+    }
+    return (int32_t)pos;
+}
+
+int32_t bd_display_set_mode(int32_t mon_idx, uint32_t width, uint32_t height, uint32_t hz) {
+    (void)hz;
+    active_mac_display();
+    if (!g_CGDisplayCopyAllDisplayModes || !g_CGDisplaySetDisplayMode) return -1;
+    CGDirectDisplayID d = (mon_idx >= 0 && (uint32_t)mon_idx < g_mac_mon_cnt) ? g_mac_mons[mon_idx] : active_mac_display();
+    CFArrayRef modes = g_CGDisplayCopyAllDisplayModes(d, NULL);
+    if (!modes) return -2;
+    CFIndex n = g_CFArrayGetCount(modes);
+    CGDisplayModeRef best = NULL;
+    double best_err = 1e18;
+    for (CFIndex i = 0; i < n; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)g_CFArrayGetValueAtIndex(modes, i);
+        size_t mw = g_CGDisplayModeGetWidth(m), mh = g_CGDisplayModeGetHeight(m);
+        double err = (double)llabs((long long)mw - (long long)width) + (double)llabs((long long)mh - (long long)height);
+        if (err < best_err) { best_err = err; best = m; }
+    }
+    int32_t rc = best ? g_CGDisplaySetDisplayMode(d, best, NULL) : -3;
+    g_CFRelease(modes);
+    return rc == 0 ? 0 : -4;
+}
+
+int32_t bd_display_match(int32_t action, int32_t mon_idx, uint32_t req_w, uint32_t req_h) {
+    load_apple_frameworks();
+    if (action == 0) {
+        if (!g_mac_orig_mode || !g_CGDisplaySetDisplayMode) return 0;
+        int32_t rc = g_CGDisplaySetDisplayMode(g_mac_orig_dpy, g_mac_orig_mode, NULL);
+        if (g_CGDisplayModeRelease) g_CGDisplayModeRelease(g_mac_orig_mode);
+        g_mac_orig_mode = NULL;
+        return rc == 0 ? 0 : -1;
+    }
+    CGDirectDisplayID d = (mon_idx >= 0 && (uint32_t)mon_idx < g_mac_mon_cnt) ? g_mac_mons[mon_idx] : active_mac_display();
+    if (!g_mac_orig_mode && g_CGDisplayCopyDisplayMode) {
+        g_mac_orig_mode = g_CGDisplayCopyDisplayMode(d);
+        g_mac_orig_dpy = d;
+    }
+    return bd_display_set_mode(mon_idx, req_w, req_h, 60u);
+}
+
+int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, uint32_t hz) {
+    (void)action; (void)width; (void)height; (void)hz;
+    return 0;
+}
+
+int32_t bd_audio_start(void) { return -1; }
+int32_t bd_audio_read_adpcm(uint8_t *dst, size_t cap) { (void)dst; (void)cap; return 0; }
+void bd_audio_stop(void) {}
+void bd_win_trim_memory(void) {}
+int32_t bd_gui_run(int32_t auto_wan) { (void)auto_wan; return -1; }
+int32_t bd_service_manage(int32_t action) { (void)action; return 0; }
+int32_t bd_service_run(void) { return -1; }
+int32_t bd_send_sas(void) { return -1; }
+#endif

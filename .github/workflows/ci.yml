@@ -30,10 +30,36 @@ jobs:
       - name: Run Tests & Formal Model Checking (Native)
         run: blood test
 
-      - name: Build & Benchmark
+      - name: Build, Benchmark & Smoke-Test Linux GUI (Xvfb)
         run: |
           blood build --release --opt z --lto thin -o blooddesk
           ./blooddesk info
+          ./blooddesk status --json
+          ./blooddesk bench
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libx11-6
+          xvfb-run -a env BLOODDESK_GUI_AUTOTEST=1 ./blooddesk ui
+
+  build-macos:
+    name: Build & Test (macOS Apple Silicon)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, Lint, Test & Build macOS arm64
+        run: |
+          blood pkg update
+          blood check --all-errors
+          blood lint
+          blood test
+          blood build --release --opt z --lto thin -o blooddesk
+          ./blooddesk info
+          ./blooddesk status --json
           ./blooddesk bench
 
   build-windows:

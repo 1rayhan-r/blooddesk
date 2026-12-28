@@ -272,28 +272,45 @@ priv fn format_cert_fingerprint(cert_der: [u8]) -> str {
 pub struct ParsedOffer {
     pub video_pt: u8
     pub hevc_pt: u8
+    pub hevc10_pt: u8
     pub flexfec_pt: u8
     pub rtx_video_pt: u8
     pub rtx_hevc_pt: u8
+    pub rtx_hevc10_pt: u8
+    pub twcc_ext_id: u8
     pub has_h264: bool
     pub has_hevc: bool
+    pub has_hevc10: bool
 }
 
-/// Parses browser SDP offer to pick H.265/HEVC (profile-id=1) & H.264 (packetization-mode=1) + FlexFEC-03 + RFC 4588 RTX.
+/// Parses browser SDP offer to pick H.265/HEVC (profile-id=1 SDR & profile-id=2 HDR10), H.264, FlexFEC-03, RTX & TWCC.
 pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
     let h264_pts: Vec<u8> = []
     let hevc_pts: Vec<u8> = []
     let rtx_pts: Vec<u8> = []
     let flexfec_pt: u8 = 0
+    let twcc_ext_id: u8 = 0
     let best_h264: u8 = 0
     let fallback_h264: u8 = 0
     let best_hevc: u8 = 0
+    let best_hevc10: u8 = 0
     let fallback_hevc: u8 = 0
 
     let lines = sdp.split("\n")
     for li in 0..lines.len() {
         let line = lines[li].trim()
-        if line.starts_with("a=rtpmap:") {
+        if line.starts_with("a=extmap:") && ((try line.find("transport-wide-cc-extensions-01")) is .Ok(_)) {
+            let rest = line[9..line.len()]
+            if (try rest.find(" ")) is .Ok(sp) {
+                let id_s = rest[0..sp]
+                let sl = id_s.find("/") catch { std.NotFound => id_s.len() }
+                let id_v = std.num.parse_u64(id_s[0..sl]) catch {
+                    std.Malformed => 0
+                    std.Overflow => 0
+                }
+                if id_v >= 1 && id_v <= 14 { twcc_ext_id = id_v.to_u8() }
+            }
+        } else if line.starts_with("a=rtpmap:") {
             let rest = line[9..line.len()]
             if (try rest.find(" ")) is .Ok(sp) {
                 let pt_v = std.num.parse_u64(rest[0..sp]) catch {
@@ -353,17 +370,21 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
                 } else if is_hevc {
                     let params = rest[(sp + 1)..rest.len()]
                     let is_p1 = (try params.find("profile-id=1")) is .Ok(_)
+                    let is_p2 = (try params.find("profile-id=2")) is .Ok(_)
                     if is_p1 && best_hevc == 0 { best_hevc = pt8 }
+                    if is_p2 && best_hevc10 == 0 { best_hevc10 = pt8 }
                 }
             }
         }
     }
     let chosen = if main_h264 != 0 { main_h264 } else if best_h264 != 0 { best_h264 } else { fallback_h264 }
     let chosen_hevc = if best_hevc != 0 { best_hevc } else { fallback_hevc }
+    let chosen_hevc10 = best_hevc10
 
-    // Find RFC 4588 RTX payload types associated with H.264 and H.265 (`a=fmtp:<rtx> apt=<apt>`).
+    // Find RFC 4588 RTX payload types associated with H.264, H.265 SDR, and H.265 HDR10 (`a=fmtp:<rtx> apt=<apt>`).
     let rtx_video_pt: u8 = 0
     let rtx_hevc_pt: u8 = 0
+    let rtx_hevc10_pt: u8 = 0
     for li in 0..lines.len() {
         let line = lines[li].trim()
         if line.starts_with("a=fmtp:") {
@@ -390,6 +411,7 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
                             let apt8 = apt_v.to_u8()
                             if apt8 == chosen { rtx_video_pt = pt8 }
                             if chosen_hevc != 0 && apt8 == chosen_hevc { rtx_hevc_pt = pt8 }
+                            if chosen_hevc10 != 0 && apt8 == chosen_hevc10 { rtx_hevc10_pt = pt8 }
                         }
                     }
                 }
@@ -399,11 +421,15 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
     ParsedOffer {
         video_pt: chosen
         hevc_pt: chosen_hevc
+        hevc10_pt: chosen_hevc10
         flexfec_pt
         rtx_video_pt
         rtx_hevc_pt
+        rtx_hevc10_pt
+        twcc_ext_id
         has_h264: chosen != 0
         has_hevc: chosen_hevc != 0
+        has_hevc10: chosen_hevc10 != 0
     }
 }
 
@@ -430,10 +456,18 @@ priv fn extract_fmtp_for_pt(sdp: str, pt: u8) -> str {
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
 }
 
+/// Preferred hardware video codec for BloodRTC negotiation (makes invalid H.264+HDR10 unrepresentable).
+@derive(Copy, Eq, Show)
+pub enum VideoCodecPref {
+    H264
+    HevcSdr
+    HevcHdr10
+}
+
 pub fn build_sdp_answer(
     offer_sdp: str,
     parsed: ParsedOffer,
-    use_hevc: bool,
+    codec_pref: VideoCodecPref,
     ice_ufrag: str,
     ice_pwd: str,
     fingerprint: str,
@@ -442,9 +476,23 @@ pub fn build_sdp_answer(
     cand_ips: Vec<str>,
 ) -> str {
     let mid = extract_sdp_mid(offer_sdp)
-    let active_pt = if use_hevc && parsed.has_hevc { parsed.hevc_pt } else { parsed.video_pt }
-    let active_rtx = if use_hevc && parsed.has_hevc { parsed.rtx_hevc_pt } else { parsed.rtx_video_pt }
-    let codec_name = if use_hevc && parsed.has_hevc { "H265" } else { "H264" }
+    let pick_hdr10 = (codec_pref is .HevcHdr10) && parsed.has_hevc10
+    let pick_hevc = !(codec_pref is .H264) && (pick_hdr10 || parsed.has_hevc)
+    let active_pt = if pick_hdr10 {
+        parsed.hevc10_pt
+    } else if pick_hevc {
+        parsed.hevc_pt
+    } else {
+        parsed.video_pt
+    }
+    let active_rtx = if pick_hdr10 {
+        parsed.rtx_hevc10_pt
+    } else if pick_hevc {
+        parsed.rtx_hevc_pt
+    } else {
+        parsed.rtx_video_pt
+    }
+    let codec_name = if pick_hevc { "H265" } else { "H264" }
     let fmtp = extract_fmtp_for_pt(offer_sdp, active_pt)
     let pt_s = "${active_pt.to_u64()}"
     let use_fec = parsed.flexfec_pt != 0
@@ -480,6 +528,10 @@ pub fn build_sdp_answer(
     out.push_str("a=rtcp-fb:$pt_s nack\r\n")
     out.push_str("a=rtcp-fb:$pt_s nack pli\r\n")
     out.push_str("a=rtcp-fb:$pt_s ccm fir\r\n")
+    if parsed.twcc_ext_id != 0 {
+        out.push_str("a=rtcp-fb:$pt_s transport-cc\r\n")
+        out.push_str("a=extmap:${parsed.twcc_ext_id.to_u64()} http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n")
+    }
     if use_rtx {
         out.push_str("a=rtpmap:${active_rtx.to_u64()} rtx/90000\r\n")
         out.push_str("a=fmtp:${active_rtx.to_u64()} apt=$pt_s\r\n")
@@ -601,6 +653,7 @@ priv fn tls12_prf_sha256(secret: [u8], label: str, seed: [u8], out_len: u64, mut
 /// Ring buffer entry storing packet payload + protected bytes for zero-replay-error RFC 4588 RTX retransmission.
 pub struct NackEntry {
     pub seq: u16
+    pub twcc_seq: u16
     pub valid: bool
     pub marker: bool
     pub outer_pt: u8
@@ -626,12 +679,17 @@ pub struct WebRtcSession {
     pub video_pt: u8
     pub flexfec_pt: u8
     pub rtx_video_pt: u8
+    pub twcc_ext_id: u8
     pub is_hevc: bool
+    pub is_hdr10: bool
     pub use_fec: bool
     pub use_rtx: bool
     pub ssrc: u32
     pub rtx_ssrc: u32
     pub fec_ssrc: u32
+    pub twcc_seq: u16
+    pub twcc_loss_permille: u32
+    pub stat_twcc_fb: u32
 
     // DTLS 1.2 server state
     priv dtls_stage: u8 // 0=wait CH, 1=sent SH..SHD, 2=wait Fin, 3=established
@@ -714,12 +772,17 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
         video_pt: 0
         flexfec_pt: 0
         rtx_video_pt: 0
+        twcc_ext_id: 0
         is_hevc: false
+        is_hdr10: false
         use_fec: false
         use_rtx: false
         ssrc: 0x42444b32
         rtx_ssrc: 0x10101333
         fec_ssrc: 0x04010830
+        twcc_seq: 1
+        twcc_loss_permille: 0
+        stat_twcc_fb: 0
         dtls_stage: 0
         use_ems: false
         cipher_suite: 0xc02b
@@ -779,15 +842,15 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
 }
 
 /// Initializes BloodRTC from a browser SDP offer, binds ephemeral UDP, generates X.509 cert, and returns SDP answer.
-/// Selects H.265/HEVC (RFC 7798) when `allow_hevc` is true and the browser offers H265/90000, else H.264 (RFC 6184).
 pub fn WebRtcSession.init_from_offer(
     mut s: WebRtcSession,
     offer_sdp: str,
     cand_ips: Vec<str>,
-    allow_hevc: bool,
+    codec_pref: VideoCodecPref,
 ) -> Option<str> needs { std.sys.Random, blooddesk.platform.DeskPlatform } {
     let parsed = parse_sdp_offer(offer_sdp)
-    let use_hevc = allow_hevc && parsed.has_hevc
+    let use_hdr10 = (codec_pref is .HevcHdr10) && parsed.has_hevc10
+    let use_hevc = !(codec_pref is .H264) && (use_hdr10 || parsed.has_hevc)
     if !use_hevc && !parsed.has_h264 { return .None }
 
     let pub65: Vec<u8> = []
@@ -827,12 +890,17 @@ pub fn WebRtcSession.init_from_offer(
     s.ice_pwd = pwd.clone()
     s.fingerprint = fp.clone()
     s.cert_der = move cert_der
-    s.video_pt = if use_hevc { parsed.hevc_pt } else { parsed.video_pt }
+    s.video_pt = if use_hdr10 { parsed.hevc10_pt } else if use_hevc { parsed.hevc_pt } else { parsed.video_pt }
     s.flexfec_pt = parsed.flexfec_pt
-    s.rtx_video_pt = if use_hevc { parsed.rtx_hevc_pt } else { parsed.rtx_video_pt }
+    s.rtx_video_pt = if use_hdr10 { parsed.rtx_hevc10_pt } else if use_hevc { parsed.rtx_hevc_pt } else { parsed.rtx_video_pt }
+    s.twcc_ext_id = parsed.twcc_ext_id
     s.is_hevc = use_hevc
+    s.is_hdr10 = use_hdr10
     s.use_fec = parsed.flexfec_pt != 0
     s.use_rtx = s.rtx_video_pt != 0
+    s.twcc_seq = 1
+    s.twcc_loss_permille = 0
+    s.stat_twcc_fb = 0
     s.ssrc = ssrc
     s.rtx_ssrc = ssrc ^ 0x52545801
     s.fec_ssrc = ssrc ^ 0x46454302
@@ -874,10 +942,11 @@ pub fn WebRtcSession.init_from_offer(
     s.nack_seen = 0
     s.nack_ring = []
     for _ in 0..NACK_RING_SZ {
-        s.nack_ring.push(NackEntry { seq: 0, valid: false, marker: false, outer_pt: 0, ts: 0, raw_payload: [], srtp_pkt: [] })
+        s.nack_ring.push(NackEntry { seq: 0, twcc_seq: 0, valid: false, marker: false, outer_pt: 0, ts: 0, raw_payload: [], srtp_pkt: [] })
     }
 
-    let ans = build_sdp_answer(offer_sdp, parsed, use_hevc, ufrag, pwd, fp, ssrc, s.udp_port, cand_ips)
+    let chosen_pref: VideoCodecPref = if use_hdr10 { .HevcHdr10 } else if use_hevc { .HevcSdr } else { .H264 }
+    let ans = build_sdp_answer(offer_sdp, parsed, chosen_pref, ufrag, pwd, fp, ssrc, s.udp_port, cand_ips)
     .Some(ans)
 }
 
@@ -1483,14 +1552,27 @@ priv fn send_srtp_and_cache(
     cache_for_nack: bool,
 ) -> u16 needs { blooddesk.platform.DeskPlatform } {
     let (seq, roc) = next_rtp_seq(mut s)
-    let hdr = std.bytes.Bytes.with_capacity(12)
-    hdr.push_byte(0x80)
+    let has_twcc = s.twcc_ext_id != 0
+    let tw_seq = s.twcc_seq
+    if has_twcc { s.twcc_seq = (tw_seq + 1) & 0xffff }
+    let hdr = std.bytes.Bytes.with_capacity(if has_twcc { 20 } else { 12 })
+    hdr.push_byte(if has_twcc { 0x90 } else { 0x80 })
     hdr.push_byte((if marker { 0x80 } else { 0 }) | (outer_pt & 0x7f))
     push_u16_be(mut hdr, seq)
     push_u32_be(mut hdr, ts)
     push_u32_be(mut hdr, s.ssrc)
+    if has_twcc {
+        // RFC 5285 1-byte header extension: 0xBEDE, length=1 (32-bit word), (id<<4)|1, twcc_seq(16b), pad(0)
+        hdr.push_byte(0xbe)
+        hdr.push_byte(0xde)
+        hdr.push_byte(0x00)
+        hdr.push_byte(0x01)
+        hdr.push_byte(((s.twcc_ext_id & 0x0f) << 4) | 1u8)
+        push_u16_be(mut hdr, tw_seq)
+        hdr.push_byte(0x00)
+    }
 
-    let wire = std.bytes.Bytes.with_capacity(12 + payload.len + 16)
+    let wire = std.bytes.Bytes.with_capacity(20 + payload.len + 16)
     if srtp_protect_gcm(mut s.tx_rtp_key, s.tx_rtp_salt, s.ssrc, roc, seq, hdr.view_of(), payload, mut wire) {
         let wv = wire.view_of()
         let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, wv)
@@ -1505,7 +1587,7 @@ priv fn send_srtp_and_cache(
                 for i in 0..wv.len { c[i] = wv[i] }
                 c
             }
-            s.nack_ring[slot] = NackEntry { seq, valid: true, marker, outer_pt, ts, raw_payload: move pcopy, srtp_pkt: move scopy }
+            s.nack_ring[slot] = NackEntry { seq, twcc_seq: tw_seq, valid: true, marker, outer_pt, ts, raw_payload: move pcopy, srtp_pkt: move scopy }
         }
     }
     seq
@@ -1527,12 +1609,15 @@ priv fn emit_flexfec_group(mut s: WebRtcSession, seqs: [u16]) needs { blooddesk.
     if seqs.len == 0 || s.nack_ring.len() != NACK_RING_SZ { return }
     let sn_base = seqs[0]
     let mask: u16 = 0
+    let b0_xor: u8 = 0
     let b1_xor: u8 = 0
     let ts_xor: u32 = 0
     let len_xor: u16 = 0
     let fts: u32 = 0
     let max_l: u64 = 0
     let cnt: u32 = 0
+    let has_twcc = s.twcc_ext_id != 0
+    let ext_sz: u64 = if has_twcc { 8 } else { 0 }
 
     for idx in 0..seqs.len {
         let sq = seqs[idx]
@@ -1540,9 +1625,10 @@ priv fn emit_flexfec_group(mut s: WebRtcSession, seqs: [u16]) needs { blooddesk.
         if off >= 15 { continue }
         let slot = sq.to_u64() & (NACK_RING_SZ - 1)
         if !s.nack_ring[slot].valid || s.nack_ring[slot].seq != sq { continue }
-        let plen = s.nack_ring[slot].raw_payload.len()
+        let plen = s.nack_ring[slot].raw_payload.len() + ext_sz
         if plen == 0 { continue }
         if plen > max_l { max_l = plen }
+        if has_twcc { b0_xor = b0_xor ^ 0x10 } // X bit in RTP byte 0
         let mbit: u8 = if s.nack_ring[slot].marker { 0x80 } else { 0 }
         b1_xor = b1_xor ^ (mbit | (s.video_pt & 0x7f))
         ts_xor = ts_xor ^ s.nack_ring[slot].ts
@@ -1560,13 +1646,24 @@ priv fn emit_flexfec_group(mut s: WebRtcSession, seqs: [u16]) needs { blooddesk.
         if off >= 15 { continue }
         let slot = sq.to_u64() & (NACK_RING_SZ - 1)
         if !s.nack_ring[slot].valid || s.nack_ring[slot].seq != sq { continue }
+        if has_twcc {
+            let tw = s.nack_ring[slot].twcc_seq
+            xor_pay[0] = xor_pay[0] ^ 0xbe
+            xor_pay[1] = xor_pay[1] ^ 0xde
+            xor_pay[2] = xor_pay[2] ^ 0x00
+            xor_pay[3] = xor_pay[3] ^ 0x01
+            xor_pay[4] = xor_pay[4] ^ (((s.twcc_ext_id & 0x0f) << 4) | 1u8)
+            xor_pay[5] = xor_pay[5] ^ ((tw >> 8) & 0xff).to_u8()
+            xor_pay[6] = xor_pay[6] ^ (tw & 0xff).to_u8()
+            xor_pay[7] = xor_pay[7] ^ 0x00
+        }
         let pv = s.nack_ring[slot].raw_payload.view_of()
-        for b in 0..pv.len { xor_pay[b] = xor_pay[b] ^ pv[b] }
+        for b in 0..pv.len { xor_pay[ext_sz + b] = xor_pay[ext_sz + b] ^ pv[b] }
     }
 
     // FlexFEC-03 20-byte header (K-bit 0 = 1 -> 15-bit mask sn_base..sn_base+14) + XOR payload
     let ff = std.bytes.Bytes.with_capacity(20 + max_l)
-    ff.push_byte(0)               // R=0, F=0, P=0, X=0, CC=0
+    ff.push_byte(b0_xor)          // R=0, F=0, P=0, X=b0_xor(0x10 if odd TWCC pkts), CC=0
     ff.push_byte(b1_xor)          // M | PT recovery
     push_u16_be(mut ff, len_xor)  // length recovery
     push_u32_be(mut ff, ts_xor)   // TS recovery
@@ -1937,6 +2034,18 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
             // PLI or FIR -> immediate IDR keyframe!
             s.force_key = true
             s.stat_pli += 1
+        } else if rpt == 205 && fmt == 15 && next >= off + 20 {
+            // draft-holmer-rmcat-transport-wide-cc-extensions-01 Transport-Wide Feedback (PT=205, FMT=15)
+            let (tot, lost) = parse_twcc_feedback(rv[off..next])
+            if tot > 0 {
+                let sample_pm = (lost * 1000) / tot
+                s.twcc_loss_permille = (s.twcc_loss_permille * 3 + sample_pm) / 4
+                s.stat_twcc_fb += 1
+                if lost > 0 && s.nack_seen == 0 {
+                    // Instantly arm 2D Matrix FlexFEC-03 on the first TWCC-detected loss!
+                    s.nack_seen = 1
+                }
+            }
         } else if rpt == 205 && fmt == 1 && next >= off + 16 {
             // RFC 4585 Generic NACK: FCI entries start at off + 12 (pid: u16, blp: u16)
             let fci = off + 12
@@ -1955,6 +2064,46 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
         }
         off = next
     }
+}
+
+/// Parses an RTCP Transport-Wide CC Feedback packet (`PT=205, FMT=15`) and returns `(total_pkts, lost_pkts)`.
+pub fn parse_twcc_feedback(rtcp: [u8]) -> (u32, u32) {
+    if rtcp.len < 20 { return (0, 0) }
+    let pkt_cnt = read_u16_be(rtcp, 14).to_u32()
+    if pkt_cnt == 0 { return (0, 0) }
+    let rem = pkt_cnt
+    let lost: u32 = 0
+    let pos: u64 = 20
+    while rem > 0 && pos + 2 <= rtcp.len {
+        let chunk = read_u16_be(rtcp, pos)
+        pos += 2
+        if (chunk & 0x8000) == 0 {
+            // Run-length chunk: bit 14..13 = status (0=not received), bit 12..0 = run length
+            let st = (chunk >> 13) & 0x03
+            let run = (chunk & 0x1fff).to_u32()
+            let take = if run < rem { run } else { rem }
+            if st == 0 { lost += take }
+            rem -= take
+        } else {
+            // Status-vector chunk: bit 14 = symbol size (0=1-bit x14, 1=2-bit x7)
+            if (chunk & 0x4000) == 0 {
+                let take = if rem < 14 { rem } else { 14 }
+                for b in 0..take {
+                    let shift = (13 - b).to_u16()
+                    if ((chunk >> shift) & 1) == 0 { lost += 1 }
+                }
+                rem -= take
+            } else {
+                let take = if rem < 7 { rem } else { 7 }
+                for b in 0..take {
+                    let shift = ((6 - b) * 2).to_u16()
+                    if ((chunk >> shift) & 0x03) == 0 { lost += 1 }
+                }
+                rem -= take
+            }
+        }
+    }
+    (pkt_cnt, lost)
 }
 
 priv fn retransmit_seq(mut s: WebRtcSession, seq: u16) needs { blooddesk.platform.DeskPlatform } {

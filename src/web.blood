@@ -416,6 +416,7 @@ pub fn viewer_html(
   </div>
   <div class="pop-row">
     <button class="btn" id="scaleBtn" type="button">Ajustar</button>
+    <button class="btn" id="matchBtn" type="button">Match</button>
     <button class="btn" id="zOutBtn" type="button">Zoom −</button>
     <button class="btn" id="zInBtn" type="button">Zoom +</button>
     <button class="btn on" id="ctrlBtn" type="button">Control</button>
@@ -554,7 +555,7 @@ pub fn viewer_html(
     document.querySelector('#qrDialog form button').textContent = t.close;
   }
   let ws = null, pc = null, rtcActive = false, rtcPrevBytes = 0, pingTimer = 0, toastTimer = 0;
-  let allowControl = true, actualScale = false, audioOn = false;
+  let allowControl = true, actualScale = false, audioOn = false, matchActive = false, httpToken = '';
   let monCount = 1, activeMon = 0, nextXferId = 1;
   let challengeNonce = null, challengeSalt = '';
   let frames = 0, bytesRx = 0, lastStat = performance.now();
@@ -661,14 +662,24 @@ pub fn viewer_html(
     src.start(nextAudT); nextAudT += ab.duration;
   }
 
-  // Real chunked File Transfer (FileOffer=30, FileChunk=31 -> Downloads/BloodDesk/)
+  // High-throughput BloodHTTP streaming upload (multi-GiB wire speed) with WS chunk fallback!
   const filePicker = document.getElementById('filePicker');
   document.getElementById('fileBtn').onclick = () => { if (allowControl) filePicker.click(); };
   filePicker.onchange = () => { if (filePicker.files?.[0]) uploadFile(filePicker.files[0]); filePicker.value = ''; };
   stage.addEventListener('dragover', (e) => { e.preventDefault(); });
   stage.addEventListener('drop', (e) => { e.preventDefault(); if (allowControl && e.dataTransfer?.files?.[0]) uploadFile(e.dataTransfer.files[0]); });
   async function uploadFile(file) {
-    if (!ws || ws.readyState !== 1 || file.size > 67108864) { showToast('Max 64 MB'); return; }
+    if (!ws || ws.readyState !== 1) return;
+    if (httpToken) {
+      showToast('↗ ' + file.name);
+      try {
+        const res = await fetch('/api/upload?name=' + encodeURIComponent(file.name) + '&token=' + encodeURIComponent(httpToken), {
+          method: 'POST', body: file
+        });
+        if (res.ok) { showToast('✓ ' + file.name); return; }
+      } catch {}
+    }
+    if (file.size > 67108864) { showToast('Max 64 MB (WS)'); return; }
     const id = nextXferId++, nameB = new TextEncoder().encode(file.name), chunkSz = 32768;
     const offer = new Uint8Array(18 + nameB.length), dv = new DataView(offer.buffer);
     dv.setUint32(0, id, true); dv.setUint32(4, file.size >>> 0, true); dv.setUint32(8, Math.floor(file.size / 4294967296), true);
@@ -756,6 +767,20 @@ pub fn viewer_html(
     rtcVideo.classList.toggle('scale-actual', actualScale);
     stage.classList.toggle('scroll-stage', actualScale);
     scaleBtn.textContent = actualScale ? '1:1' : T().fit;
+  };
+  const matchBtn = document.getElementById('matchBtn');
+  matchBtn.onclick = () => {
+    if (!allowControl) return;
+    matchActive = !matchActive;
+    matchBtn.classList.toggle('on', matchActive);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rw = Math.round(window.innerWidth * dpr);
+    const rh = Math.round(window.innerHeight * dpr);
+    const b = new Uint8Array(5), dv = new DataView(b.buffer);
+    dv.setUint16(0, rw, true); dv.setUint16(2, rh, true); b[4] = matchActive ? 1 : 0;
+    sendPacket(34, b);
+    closePop('viewPop');
+    showToast(matchActive ? ('Match ' + rw + '×' + rh) : 'Display restored');
   };
   document.getElementById('kbBtn').onclick = () => kbTrap.focus();
   document.getElementById('fsBtn').onclick = () => {
@@ -1007,6 +1032,7 @@ pub fn viewer_html(
         challengeSalt = (slen > 0 && 65 + slen <= plen) ? new TextDecoder().decode(new Uint8Array(ev.data, 16 + 65, slen)) : '';
         sendChallengeAuth();
       } else if (kind === 5) {
+        httpToken = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
         overlay.classList.add('hidden');
         dockWrap.classList.remove('hidden-ui');
         dot.classList.remove('err'); dot.classList.add('live');

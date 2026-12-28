@@ -90,6 +90,12 @@ priv fn run_cli() needs {
         blooddesk.bench.run_all()?
     } else if cmd == "info" {
         print_info()?
+    } else if cmd == "status" {
+        run_status_cli(has_flag(args, "--json"))?
+    } else if cmd == "wake" {
+        run_wake_cli(args)?
+    } else if cmd == "service" {
+        run_service_cli(args)?
     } else if cmd == "display" {
         run_display_cli(args)?
     } else if cmd == "server" {
@@ -114,6 +120,7 @@ priv fn run_cli() needs {
         let password = parse_str_flag(args, "--password", "")
         let public_host = parse_str_flag(args, "--public", "")
         let gui_ipc = has_flag(args, "--gui-ipc")
+        let allow_hdr = has_flag(args, "--hdr")
         let final_pin = if pin.is_empty() { generate_session_pin()? } else { pin }
         let ident = load_or_create_identity()?
         let id_label = blooddesk.proto.format_device_id(blooddesk.crypto.device_id_from_pubkey(ident.pubkey))
@@ -124,7 +131,16 @@ priv fn run_cli() needs {
         } else {
             blooddesk.platform.DeskPlatform.load_password_hash()
         }
-        blooddesk.net.run_host(port, final_pin, pass_hash, fps, id_label, public_host, gui_ipc)?
+        blooddesk.net.run_host(blooddesk.net.HostConfig {
+            port
+            target_fps: fps
+            pin: final_pin
+            unattended_hash: pass_hash
+            device_id_label: id_label
+            public_host
+            gui_ipc
+            allow_hdr
+        })?
     } else {
         std.sys.Stdio.eprintln("Unknown subcommand: $cmd")
         print_usage()?
@@ -244,6 +260,122 @@ priv fn run_display_cli(args: Vec<str>) needs {
     }
 }
 
+priv fn run_status_cli(as_json: bool) needs {
+    std.sys.Stdio,
+    std.sys.Random,
+    std.sys.Net,
+    blooddesk.platform.DeskPlatform,
+} fails { std.sys.IoError, std.os.Errno } {
+    let ident = load_or_create_identity()?
+    let dev_id = blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
+    let id_str = blooddesk.proto.format_device_id(dev_id)
+    let has_pass = !blooddesk.platform.DeskPlatform.load_password_hash().is_empty()
+    let svc_rc = blooddesk.platform.DeskPlatform.service_manage(0)
+    let svc_lbl = if svc_rc == 2 { "running" } else if svc_rc == 1 { "stopped" } else { "not_installed" }
+    let vdd_rc = blooddesk.platform.DeskPlatform.display_vdd_manage(0, 0, 0, 0)
+    let vdd_lbl = if vdd_rc == 1 { "active" } else if vdd_rc == 2 { "disabled" } else { "not_installed" }
+    let mon_cnt = blooddesk.platform.DeskPlatform.monitor_count()
+    let sz_txt = match try blooddesk.platform.DeskPlatform.screen_size() {
+        .Ok(sz) => "${sz.width}x${sz.height}"
+        .Err(_) => "headless"
+    }
+    let addrs = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => [] }
+    let lan_ip = "127.0.0.1"
+    let ts_ip = ""
+    for i in 0..addrs.len() {
+        let o = addrs[i].octets()
+        if o[0] == 100 && o[1] >= 64 && o[1] <= 127 && ts_ip.is_empty() {
+            ts_ip = addrs[i].text()
+        } else if ((o[0] == 192 && o[1] == 168 && o[2] != 56 && o[2] != 137) || o[0] == 10) && lan_ip == "127.0.0.1" {
+            lan_ip = addrs[i].text()
+        }
+    }
+    if as_json {
+        let j = "{\"version\":\"3.0.0\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(j).view_of())?
+    } else {
+        let out = """
+BloodDesk v3.0.0 Status
+  Device ID      : $id_str
+  LAN Address    : http://$lan_ip:21118
+  Tailscale IP   : ${if ts_ip.is_empty() { "(none)" } else { ts_ip }}
+  Active Display : $sz_txt ($mon_cnt monitor(s))
+  Virtual Display: $vdd_lbl
+  System Service : $svc_lbl (Lock Screen / UAC)
+  Unattended Auth: $has_pass
+"""
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    }
+}
+
+priv fn run_wake_cli(args: Vec<str>) needs {
+    std.sys.Stdio,
+    blooddesk.platform.DeskPlatform,
+} fails { std.sys.IoError, std.Malformed, std.Overflow, blooddesk.proto.ProtoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: blooddesk wake <AA:BB:CC:DD:EE:FF> [--ip 255.255.255.255] [--port 9]")
+        return
+    }
+    let mac_str = args[1]
+    let mac = blooddesk.proto.parse_mac_address(mac_str)?
+    let magic = blooddesk.proto.build_wol_magic_packet(mac)
+    let ip_str = parse_str_flag(args, "--ip", "255.255.255.255")
+    let port = parse_u16_flag(args, "--port", 9)?
+    let bcast_be: u32 = if ip_str == "255.255.255.255" {
+        0xffff_ffff
+    } else {
+        let parts = ip_str.split(".")
+        if parts.len() != 4 { fail blooddesk.proto.ProtoError.MalformedPayload }
+        let b0 = std.num.parse_u64(parts[0])?
+        let b1 = std.num.parse_u64(parts[1])?
+        let b2 = std.num.parse_u64(parts[2])?
+        let b3 = std.num.parse_u64(parts[3])?
+        if b0 > 255 || b1 > 255 || b2 > 255 || b3 > 255 { fail std.Overflow {} }
+        b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16) | (b3.to_u32() << 24)
+    }
+    if blooddesk.platform.DeskPlatform.udp_wol(mac, bcast_be, port) {
+        std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Sent ${magic.len}-byte Wake-on-LAN Magic Packet to $mac_str via $ip_str:$port\n").view_of())?
+    } else {
+        std.sys.Stdio.eprintln("[blooddesk] Failed to broadcast Wake-on-LAN packet")
+    }
+}
+
+priv fn run_service_cli(args: Vec<str>) needs {
+    std.sys.Stdio,
+    blooddesk.platform.DeskPlatform,
+} fails { std.sys.IoError } {
+    let sub = if args.len() >= 2 { args[1] } else { "status" }
+    if sub == "run" {
+        let _ = blooddesk.platform.DeskPlatform.service_run()
+    } else if sub == "status" {
+        let rc = blooddesk.platform.DeskPlatform.service_manage(0)
+        let msg = if rc == 2 {
+            "BloodDeskService: RUNNING (Lock Screen / Ctrl+Alt+Del / UAC enabled)\n"
+        } else if rc == 1 {
+            "BloodDeskService: INSTALLED (stopped)\n"
+        } else {
+            "BloodDeskService: not installed (run as Administrator: `blooddesk service install`)\n"
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    } else if sub == "install" {
+        let rc = blooddesk.platform.DeskPlatform.service_manage(1)
+        if rc == 0 {
+            std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Installed & started BloodDeskService (SYSTEM — Lock Screen, Ctrl+Alt+Del & UAC supported).\n").view_of())?
+        } else {
+            std.sys.Stdio.eprintln("[blooddesk] Service install failed (code=$rc; run from an Administrator / elevated terminal)")
+        }
+    } else if sub == "uninstall" {
+        let rc = blooddesk.platform.DeskPlatform.service_manage(2)
+        if rc == 0 {
+            std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Stopped & uninstalled BloodDeskService.\n").view_of())?
+        } else {
+            std.sys.Stdio.eprintln("[blooddesk] Service uninstall failed (code=$rc; run as Administrator)")
+        }
+    } else {
+        std.sys.Stdio.eprintln("Usage: blooddesk service <status|install|uninstall>")
+    }
+}
+
 priv fn print_info() needs {
     std.sys.Stdio,
     std.sys.Random,
@@ -259,30 +391,39 @@ priv fn print_info() needs {
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v2.1.0 (written in Blood · BloodRTC H.265/H.264 + FlexFEC-03 + RTX · BDU1 RS-FEC)
+BloodDesk v3.0.0 (written in Blood · BloodRTC H.265/HDR10 + TWCC + FlexFEC-03 · BloodHTTP)
   Device ID      : $id_str (persistent Ed25519 identity)
   Ed25519 PubKey : $pk_hex
   Unattended Auth: $has_pass
   Wire Security  : DTLS 1.2 + SRTP-GCM (Browser) · X25519 + AES-256-GCM (Native)
   Display        : $mon
-  Wire Protocol  : BloodRTC (H.265/H.264 + 2D FlexFEC-03 + RTX) · BDU1 (UDP+RS-FEC) · BDK1 (16B)
+  Wire Protocol  : BloodRTC (H.265/HDR10/H.264 + TWCC + 2D FlexFEC-03 + RTX) · BloodHTTP · BDU1
 """
     std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v2.1.0 — 120 FPS WebRTC (BloodRTC H.265/H.264 + FlexFEC-03) & UDP+RS-FEC remote desktop in Blood
+BloodDesk v3.0.0 — 120 FPS WebRTC (H.265/HDR10 + TWCC + 2D FlexFEC-03) remote desktop in Blood
 
 USAGE:
   blooddesk [ui]
-      Launch the native Windows Desktop GUI (live 4G/Tailscale QR, unattended access, 8 languages).
+      Launch the native Desktop GUI (Windows Win32 & Linux X11/XWayland darkroom UI, live QR, 8 languages).
 
-  blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--public https://tunnel]
-      Start the live desktop host + embedded zero-install browser viewer + LAN/Tailscale/WAN QR.
+  blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--hdr] [--public https://tunnel]
+      Start the live desktop host + embedded zero-install browser viewer + BloodHTTP + LAN/Tailscale/WAN QR.
+
+  blooddesk status [--json]
+      Show human- or machine-readable host status (Device ID, IPs, displays, VDD, SYSTEM service).
+
+  blooddesk wake <AA:BB:CC:DD:EE:FF> [--ip 255.255.255.255] [--port 9]
+      Broadcast a 102-byte Wake-on-LAN Magic Packet to wake a sleeping peer over LAN/Tailnet.
 
   blooddesk display <list|resize|add|remove>
-      List physical/virtual monitors, live-switch resolution/Hz, or enable/disable signed MttVDD virtual display.
+      List physical/virtual monitors, live-switch resolution/Hz, or enable/disable a virtual display.
+
+  blooddesk service <status|install|uninstall>
+      Install/manage the optional Windows SYSTEM service (Lock Screen, Ctrl+Alt+Del SAS & UAC) or Linux systemd unit.
 
   blooddesk server [--port 21116]
       Start the unified Rendezvous + Relay server (replaces hbbs + hbbr).

@@ -1,0 +1,463 @@
+// BloodDesk Native Linux Desktop GUI — Zero-dependency C11 X11/XWayland darkroom UI.
+// Loads libX11.so.6 dynamically at runtime (zero compile-time GTK/Qt/Vulkan/wgpu dependencies!).
+// Runs natively on X11 and on every Wayland desktop via XWayland, renders a live scannable QR code,
+// supervises the host child cleanly with SIGTERM graceful shutdown, and supports 8 languages.
+
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef unsigned long XID;
+typedef XID Window;
+typedef XID Drawable;
+typedef XID Atom;
+typedef XID Font;
+typedef void *GC;
+typedef void Display;
+
+typedef struct { int type; unsigned long serial; int send_event; Display *display; Window window; int x, y, width, height, count; } BdExposeEv;
+typedef struct { int type; unsigned long serial; int send_event; Display *display; Window window; Window root, subwindow; unsigned long time; int x, y, x_root, y_root; unsigned int state, button; int same_screen; } BdButtonEv;
+typedef struct { int type; unsigned long serial; int send_event; Display *display; Window window; Atom message_type; int format; union { char b[20]; short s[10]; long l[5]; } data; } BdClientMsgEv;
+typedef union { int type; BdExposeEv xexpose; BdButtonEv xbutton; BdClientMsgEv xclient; long pad[24]; } BdXEvent;
+
+typedef Display *(*pXOpenDisplay)(const char *);
+typedef int (*pXCloseDisplay)(Display *);
+typedef int (*pXDefaultScreen)(Display *);
+typedef Window (*pXRootWindow)(Display *, int);
+typedef int (*pXConnectionNumber)(Display *);
+typedef Window (*pXCreateSimpleWindow)(Display *, Window, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
+typedef int (*pXStoreName)(Display *, Window, const char *);
+typedef int (*pXSelectInput)(Display *, Window, long);
+typedef int (*pXMapWindow)(Display *, Window);
+typedef int (*pXFlush)(Display *);
+typedef int (*pXPending)(Display *);
+typedef int (*pXNextEvent)(Display *, BdXEvent *);
+typedef GC (*pXCreateGC)(Display *, Drawable, unsigned long, void *);
+typedef int (*pXFreeGC)(Display *, GC);
+typedef int (*pXSetForeground)(Display *, GC, unsigned long);
+typedef int (*pXFillRectangle)(Display *, Drawable, GC, int, int, unsigned int, unsigned int);
+typedef int (*pXDrawRectangle)(Display *, Drawable, GC, int, int, unsigned int, unsigned int);
+typedef int (*pXDrawString)(Display *, Drawable, GC, int, int, const char *, int);
+typedef int (*pXClearWindow)(Display *, Window);
+typedef Atom (*pXInternAtom)(Display *, const char *, int);
+typedef int (*pXSetWMProtocols)(Display *, Window, Atom *, int);
+typedef Font (*pXLoadFont)(Display *, const char *);
+typedef int (*pXSetFont)(Display *, GC, Font);
+
+#define BD_EXPOSE_MASK      (1L << 15)
+#define BD_BUTTON_MASK      (1L << 2)
+#define BD_STRUCT_MASK      (1L << 17)
+#define BD_EV_BUTTONPRESS   4
+#define BD_EV_EXPOSE        12
+#define BD_EV_CLIENTMSG     33
+
+typedef struct {
+    const char *code;
+    const char *start_lbl;
+    const char *stop_lbl;
+    const char *open_lbl;
+    const char *copy_lbl;
+    const char *reveal_lbl;
+    const char *hide_lbl;
+    const char *id_lbl;
+    const char *pin_lbl;
+    const char *code_lbl;
+    const char *ready_lbl;
+    const char *live_lbl;
+    const char *copied_lbl;
+    const char *qr_hint;
+} LangPack;
+
+static const LangPack LANGS[8] = {
+    { "EN", "Start Hosting", "Stop Hosting", "Open Browser", "Copy Link", "Reveal", "Hide", "Device ID", "Session PIN", "Pair Code", "STOPPED", "LIVE", "Copied!", "Scan with BloodDesk Android" },
+    { "ES", "Iniciar Host", "Detener Host", "Abrir Visor", "Copiar Link", "Mostrar", "Ocultar", "ID de Equipo", "PIN de Sesion", "Codigo Pair", "DETENIDO", "ACTIVO", "Copiado!", "Escanea con BloodDesk Android" },
+    { "FR", "Demarrer", "Arreter", "Ouvrir Visu", "Copier Lien", "Voir", "Cacher", "ID Appareil", "PIN Session", "Code Pair", "ARRETE", "EN LIGNE", "Copie!", "Scannez avec BloodDesk Android" },
+    { "DE", "Host Starten", "Stoppen", "Browser", "Link Kopieren", "Zeigen", "Verstecken", "Geraete-ID", "Sitzungs-PIN", "Pair-Code", "GESTOPPT", "AKTIV", "Kopiert!", "Mit BloodDesk Android scannen" },
+    { "PT", "Iniciar Host", "Parar Host", "Abrir Visor", "Copiar Link", "Mostrar", "Ocultar", "ID Dispositivo", "PIN Sessao", "Codigo Pair", "PARADO", "ONLINE", "Copiado!", "Escaneie com BloodDesk Android" },
+    { "IT", "Avvia Host", "Ferma Host", "Apri Viewer", "Copia Link", "Mostra", "Nascondi", "ID Dispositivo", "PIN Sessione", "Codice Pair", "FERMO", "ATTIVO", "Copiato!", "Scansiona con BloodDesk Android" },
+    { "JA", "Host Start", "Host Stop", "Open Web", "Copy URL", "Show", "Hide", "Device ID", "Session PIN", "Pair Code", "STOPPED", "LIVE", "Copied!", "BloodDesk Android QR" },
+    { "ZH", "Start Host", "Stop Host", "Open Web", "Copy Link", "Show", "Hide", "Device ID", "Session PIN", "Pair Code", "STOPPED", "LIVE", "Copied!", "BloodDesk Android QR" },
+};
+
+typedef struct {
+    int x, y, w, h;
+} Rect;
+
+static int pt_in(Rect r, int px, int py) {
+    return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+}
+
+typedef struct {
+    pid_t host_pid;
+    int   pipe_fd;
+    char  ipc_buf[4096];
+    size_t ipc_len;
+    int   running;
+    int   revealed;
+    int   lang;
+    int   copied_ticks;
+    char  dev_id[48];
+    char  pin[32];
+    char  pair_code[96];
+    char  url[160];
+    int   qr_size;
+    char  qr_bits[2600];
+} GuiState;
+
+static void stop_host_graceful(GuiState *st) {
+    if (st->pipe_fd >= 0) { close(st->pipe_fd); st->pipe_fd = -1; }
+    if (st->host_pid > 0) {
+        // Send SIGTERM first so host releases held keys/mouse and trims cleanly (never immediate SIGKILL!).
+        kill(st->host_pid, SIGTERM);
+        int status = 0;
+        for (int i = 0; i < 30; i++) {
+            pid_t r = waitpid(st->host_pid, &status, WNOHANG);
+            if (r == st->host_pid || r < 0) { st->host_pid = 0; break; }
+            usleep(50000);
+        }
+        if (st->host_pid > 0) {
+            kill(st->host_pid, SIGKILL);
+            waitpid(st->host_pid, &status, 0);
+            st->host_pid = 0;
+        }
+    }
+    st->running = 0;
+}
+
+static int start_host_child(GuiState *st) {
+    if (st->host_pid > 0) return 0;
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return -1; }
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); dup2(devnull, STDERR_FILENO); close(devnull); }
+        close(fds[1]);
+        char exe[512] = {0};
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        if (n <= 0) strcpy(exe, "blooddesk");
+        char *argv[] = { exe, "host", "--gui-ipc", "--fps", "60", NULL };
+        execv(exe, argv);
+        _exit(127);
+    }
+    close(fds[1]);
+    int fl = fcntl(fds[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+    st->host_pid = pid;
+    st->pipe_fd = fds[0];
+    st->ipc_len = 0;
+    st->running = 1;
+    return 0;
+}
+
+static void extract_kv(const char *line, const char *key, char *out, size_t cap) {
+    char pat[32];
+    snprintf(pat, sizeof(pat), "|%s=", key);
+    const char *p = strstr(line, pat);
+    if (!p) return;
+    p += strlen(pat);
+    size_t i = 0;
+    while (p[i] && p[i] != '|' && p[i] != '\r' && p[i] != '\n' && i + 1 < cap) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = '\0';
+}
+
+static void poll_host_ipc(GuiState *st) {
+    if (st->host_pid > 0) {
+        int status = 0;
+        pid_t r = waitpid(st->host_pid, &status, WNOHANG);
+        if (r == st->host_pid) {
+            st->host_pid = 0;
+            st->running = 0;
+            if (st->pipe_fd >= 0) { close(st->pipe_fd); st->pipe_fd = -1; }
+            return;
+        }
+    }
+    if (st->pipe_fd < 0) return;
+    while (st->ipc_len + 1 < sizeof(st->ipc_buf)) {
+        ssize_t n = read(st->pipe_fd, st->ipc_buf + st->ipc_len, sizeof(st->ipc_buf) - 1 - st->ipc_len);
+        if (n <= 0) break;
+        st->ipc_len += (size_t)n;
+        st->ipc_buf[st->ipc_len] = '\0';
+    }
+    char *nl = strchr(st->ipc_buf, '\n');
+    if (nl && strncmp(st->ipc_buf, "BDK_GUI|", 8) == 0) {
+        *nl = '\0';
+        extract_kv(st->ipc_buf, "id", st->dev_id, sizeof(st->dev_id));
+        extract_kv(st->ipc_buf, "pin", st->pin, sizeof(st->pin));
+        extract_kv(st->ipc_buf, "code", st->pair_code, sizeof(st->pair_code));
+        extract_kv(st->ipc_buf, "url", st->url, sizeof(st->url));
+        char qr_raw[2620] = {0};
+        extract_kv(st->ipc_buf, "qr", qr_raw, sizeof(qr_raw));
+        char *colon = strchr(qr_raw, ':');
+        if (colon) {
+            *colon = '\0';
+            int sz = atoi(qr_raw);
+            if (sz >= 21 && sz <= 49) {
+                st->qr_size = sz;
+                strncpy(st->qr_bits, colon + 1, sizeof(st->qr_bits) - 1);
+                st->qr_bits[sizeof(st->qr_bits) - 1] = '\0';
+            }
+        }
+        close(st->pipe_fd);
+        st->pipe_fd = -1;
+    }
+}
+
+static void open_browser_url(const char *url) {
+    if (!url || !url[0]) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char *argv[] = { "xdg-open", (char *)url, NULL };
+        execvp("xdg-open", argv);
+        _exit(127);
+    }
+}
+
+static void copy_text_linux(const char *txt) {
+    if (!txt || !txt[0]) return;
+    FILE *p = popen("wl-copy 2>/dev/null || xclip -i -selection clipboard 2>/dev/null || xsel -bi 2>/dev/null", "w");
+    if (p) {
+        fwrite(txt, 1, strlen(txt), p);
+        pclose(p);
+    }
+}
+
+int32_t bd_linux_gui_run(int32_t auto_wan) {
+    (void)auto_wan;
+    void *lib = dlopen("libX11.so.6", RTLD_LAZY);
+    if (!lib) return -1;
+
+    pXOpenDisplay fOpen = (pXOpenDisplay)dlsym(lib, "XOpenDisplay");
+    pXCloseDisplay fClose = (pXCloseDisplay)dlsym(lib, "XCloseDisplay");
+    pXDefaultScreen fDefScr = (pXDefaultScreen)dlsym(lib, "XDefaultScreen");
+    pXRootWindow fRoot = (pXRootWindow)dlsym(lib, "XRootWindow");
+    pXConnectionNumber fConn = (pXConnectionNumber)dlsym(lib, "XConnectionNumber");
+    pXCreateSimpleWindow fCreateWin = (pXCreateSimpleWindow)dlsym(lib, "XCreateSimpleWindow");
+    pXStoreName fStoreName = (pXStoreName)dlsym(lib, "XStoreName");
+    pXSelectInput fSelectInput = (pXSelectInput)dlsym(lib, "XSelectInput");
+    pXMapWindow fMapWin = (pXMapWindow)dlsym(lib, "XMapWindow");
+    pXFlush fFlush = (pXFlush)dlsym(lib, "XFlush");
+    pXPending fPending = (pXPending)dlsym(lib, "XPending");
+    pXNextEvent fNextEv = (pXNextEvent)dlsym(lib, "XNextEvent");
+    pXCreateGC fCreateGC = (pXCreateGC)dlsym(lib, "XCreateGC");
+    pXFreeGC fFreeGC = (pXFreeGC)dlsym(lib, "XFreeGC");
+    pXSetForeground fSetFg = (pXSetForeground)dlsym(lib, "XSetForeground");
+    pXFillRectangle fFillRect = (pXFillRectangle)dlsym(lib, "XFillRectangle");
+    pXDrawRectangle fDrawRect = (pXDrawRectangle)dlsym(lib, "XDrawRectangle");
+    pXDrawString fDrawStr = (pXDrawString)dlsym(lib, "XDrawString");
+    pXInternAtom fIntern = (pXInternAtom)dlsym(lib, "XInternAtom");
+    pXSetWMProtocols fWMProto = (pXSetWMProtocols)dlsym(lib, "XSetWMProtocols");
+    pXLoadFont fLoadFont = (pXLoadFont)dlsym(lib, "XLoadFont");
+    pXSetFont fSetFont = (pXSetFont)dlsym(lib, "XSetFont");
+
+    if (!fOpen || !fCreateWin || !fCreateGC || !fFillRect || !fDrawStr) return -1;
+
+    Display *dpy = fOpen(NULL);
+    if (!dpy) return -1;
+
+    const int W = 740, H = 440;
+    int scr = fDefScr(dpy);
+    Window root = fRoot(dpy, scr);
+    Window win = fCreateWin(dpy, root, 120, 120, (unsigned int)W, (unsigned int)H, 0, 0x09090Bul, 0x09090Bul);
+    fStoreName(dpy, win, "BloodDesk v3.0 — Linux Desktop Host");
+    fSelectInput(dpy, win, BD_EXPOSE_MASK | BD_BUTTON_MASK | BD_STRUCT_MASK);
+
+    Atom wm_del = fIntern ? fIntern(dpy, "WM_DELETE_WINDOW", 0) : 0;
+    if (wm_del && fWMProto) fWMProto(dpy, win, &wm_del, 1);
+
+    GC gc = fCreateGC(dpy, win, 0, NULL);
+    if (fLoadFont && fSetFont) {
+        Font fn = fLoadFont(dpy, "9x15bold");
+        if (!fn) fn = fLoadFont(dpy, "fixed");
+        if (fn) fSetFont(dpy, gc, fn);
+    }
+    fMapWin(dpy, win);
+    fFlush(dpy);
+
+    GuiState st;
+    memset(&st, 0, sizeof(st));
+    st.pipe_fd = -1;
+    strcpy(st.dev_id, "--- --- ---");
+    strcpy(st.pin, "------");
+    strcpy(st.pair_code, "Click Start Hosting");
+    strcpy(st.url, "http://127.0.0.1:21118");
+
+    const char *autotest = getenv("BLOODDESK_GUI_AUTOTEST");
+    int is_autotest = (autotest && autotest[0] == '1');
+    if (!is_autotest) {
+        start_host_child(&st);
+    }
+
+    const Rect btn_lang   = { W - 76, 18, 52, 28 };
+    const Rect btn_toggle = { 28, 354, 176, 42 };
+    const Rect btn_open   = { 216, 354, 134, 42 };
+    const Rect btn_copy   = { 362, 354, 114, 42 };
+    const Rect btn_reveal = { 376, 174, 86, 26 };
+
+    int xfd = fConn(dpy);
+    int alive = 1;
+    int ticks = 0;
+
+    while (alive) {
+        poll_host_ipc(&st);
+        if (st.copied_ticks > 0) st.copied_ticks--;
+
+        // Draw Obsidian Darkroom UI
+        const LangPack *L = &LANGS[st.lang & 7];
+        fSetFg(dpy, gc, 0x09090Bul); fFillRect(dpy, win, gc, 0, 0, (unsigned int)W, (unsigned int)H);
+
+        // Header bar + crimson drop emblem
+        fSetFg(dpy, gc, 0xD9143Aul); fFillRect(dpy, win, gc, 28, 20, 12, 24);
+        fSetFg(dpy, gc, 0xFF3358ul); fFillRect(dpy, win, gc, 40, 24, 6, 16);
+        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 58, 37, "BloodDesk v3.0", 14);
+
+        // Live status badge
+        fSetFg(dpy, gc, st.running ? 0x163826ul : 0x26141Aul);
+        fFillRect(dpy, win, gc, 210, 19, 86, 26);
+        fSetFg(dpy, gc, st.running ? 0x22C55Eul : 0xD9143Aul);
+        fDrawRect(dpy, win, gc, 210, 19, 86, 26);
+        const char *st_txt = st.running ? L->live_lbl : L->ready_lbl;
+        fDrawStr(dpy, win, gc, 224, 37, st_txt, (int)strlen(st_txt));
+
+        // Language switch pill
+        fSetFg(dpy, gc, 0x16171Dul); fFillRect(dpy, win, gc, btn_lang.x, btn_lang.y, (unsigned int)btn_lang.w, (unsigned int)btn_lang.h);
+        fSetFg(dpy, gc, 0x2C2D38ul); fDrawRect(dpy, win, gc, btn_lang.x, btn_lang.y, (unsigned int)btn_lang.w, (unsigned int)btn_lang.h);
+        fSetFg(dpy, gc, 0xE2E4ECul); fDrawStr(dpy, win, gc, btn_lang.x + 15, btn_lang.y + 19, L->code, (int)strlen(L->code));
+
+        // Top hairline
+        fSetFg(dpy, gc, 0x20212Aul); fFillRect(dpy, win, gc, 28, 60, (unsigned int)(W - 56), 1);
+
+        // Left info cards (Device ID, PIN, Pair Code / URL)
+        fSetFg(dpy, gc, 0x121216ul); fFillRect(dpy, win, gc, 28, 78, 448, 72);
+        fSetFg(dpy, gc, 0x24242Cul); fDrawRect(dpy, win, gc, 28, 78, 448, 72);
+        fSetFg(dpy, gc, 0x8F94A3ul); fDrawStr(dpy, win, gc, 44, 102, L->id_lbl, (int)strlen(L->id_lbl));
+        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 44, 132, st.dev_id, (int)strlen(st.dev_id));
+
+        fSetFg(dpy, gc, 0x121216ul); fFillRect(dpy, win, gc, 28, 162, 448, 72);
+        fSetFg(dpy, gc, 0x24242Cul); fDrawRect(dpy, win, gc, 28, 162, 448, 72);
+        fSetFg(dpy, gc, 0x8F94A3ul); fDrawStr(dpy, win, gc, 44, 186, L->pin_lbl, (int)strlen(L->pin_lbl));
+        const char *pin_show = st.revealed ? st.pin : "******";
+        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 44, 216, pin_show, (int)strlen(pin_show));
+        fSetFg(dpy, gc, 0x1C1D24ul); fFillRect(dpy, win, gc, btn_reveal.x, btn_reveal.y, (unsigned int)btn_reveal.w, (unsigned int)btn_reveal.h);
+        fSetFg(dpy, gc, 0x323442ul); fDrawRect(dpy, win, gc, btn_reveal.x, btn_reveal.y, (unsigned int)btn_reveal.w, (unsigned int)btn_reveal.h);
+        const char *rv_lbl = st.revealed ? L->hide_lbl : L->reveal_lbl;
+        fSetFg(dpy, gc, 0xD4D7E1ul); fDrawStr(dpy, win, gc, btn_reveal.x + 12, btn_reveal.y + 18, rv_lbl, (int)strlen(rv_lbl));
+
+        fSetFg(dpy, gc, 0x121216ul); fFillRect(dpy, win, gc, 28, 246, 448, 88);
+        fSetFg(dpy, gc, 0x24242Cul); fDrawRect(dpy, win, gc, 28, 246, 448, 88);
+        fSetFg(dpy, gc, 0x8F94A3ul); fDrawStr(dpy, win, gc, 44, 270, L->code_lbl, (int)strlen(L->code_lbl));
+        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 44, 296, st.pair_code, (int)strlen(st.pair_code));
+        fSetFg(dpy, gc, 0x9CA3AFul); fDrawStr(dpy, win, gc, 44, 320, st.url, (int)strlen(st.url));
+
+        // Right QR Card
+        fSetFg(dpy, gc, 0x121216ul); fFillRect(dpy, win, gc, 496, 78, 216, 256);
+        fSetFg(dpy, gc, 0x24242Cul); fDrawRect(dpy, win, gc, 496, 78, 216, 256);
+        fSetFg(dpy, gc, 0xF4F4F6ul); fFillRect(dpy, win, gc, 514, 96, 180, 180);
+        if (st.qr_size >= 21 && st.qr_bits[0]) {
+            int qn = st.qr_size;
+            int cell = 160 / qn;
+            if (cell < 3) cell = 3;
+            int total_px = cell * qn;
+            int ox = 514 + (180 - total_px) / 2;
+            int oy = 96 + (180 - total_px) / 2;
+            fSetFg(dpy, gc, 0x09090Bul);
+            for (int y = 0; y < qn; y++) {
+                for (int x = 0; x < qn; x++) {
+                    if (st.qr_bits[y * qn + x] == '1') {
+                        fFillRect(dpy, win, gc, ox + x * cell, oy + y * cell, (unsigned int)cell, (unsigned int)cell);
+                    }
+                }
+            }
+        }
+        fSetFg(dpy, gc, 0x8F94A3ul); fDrawStr(dpy, win, gc, 506, 304, L->qr_hint, (int)(strlen(L->qr_hint) > 22 ? 22 : strlen(L->qr_hint)));
+
+        // Action Buttons
+        fSetFg(dpy, gc, st.running ? 0x22232Cul : 0xD9143Aul);
+        fFillRect(dpy, win, gc, btn_toggle.x, btn_toggle.y, (unsigned int)btn_toggle.w, (unsigned int)btn_toggle.h);
+        fSetFg(dpy, gc, st.running ? 0xD9143Aul : 0xFF3358ul);
+        fDrawRect(dpy, win, gc, btn_toggle.x, btn_toggle.y, (unsigned int)btn_toggle.w, (unsigned int)btn_toggle.h);
+        const char *tog_lbl = st.running ? L->stop_lbl : L->start_lbl;
+        fSetFg(dpy, gc, 0xFFFFFFul); fDrawStr(dpy, win, gc, btn_toggle.x + 24, btn_toggle.y + 26, tog_lbl, (int)strlen(tog_lbl));
+
+        fSetFg(dpy, gc, 0x16171Dul); fFillRect(dpy, win, gc, btn_open.x, btn_open.y, (unsigned int)btn_open.w, (unsigned int)btn_open.h);
+        fSetFg(dpy, gc, 0x2C2D38ul); fDrawRect(dpy, win, gc, btn_open.x, btn_open.y, (unsigned int)btn_open.w, (unsigned int)btn_open.h);
+        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, btn_open.x + 14, btn_open.y + 26, L->open_lbl, (int)strlen(L->open_lbl));
+
+        fSetFg(dpy, gc, 0x16171Dul); fFillRect(dpy, win, gc, btn_copy.x, btn_copy.y, (unsigned int)btn_copy.w, (unsigned int)btn_copy.h);
+        fSetFg(dpy, gc, 0x2C2D38ul); fDrawRect(dpy, win, gc, btn_copy.x, btn_copy.y, (unsigned int)btn_copy.w, (unsigned int)btn_copy.h);
+        const char *cp_lbl = st.copied_ticks > 0 ? L->copied_lbl : L->copy_lbl;
+        fSetFg(dpy, gc, st.copied_ticks > 0 ? 0x22C55Eul : 0xF5F6FAul);
+        fDrawStr(dpy, win, gc, btn_copy.x + 14, btn_copy.y + 26, cp_lbl, (int)strlen(cp_lbl));
+
+        fFlush(dpy);
+
+        if (is_autotest && ++ticks >= 3) break;
+
+        // Wait up to 80 ms for X11 event or IPC pipe readiness
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(xfd, &rfds);
+        int maxfd = xfd;
+        if (st.pipe_fd >= 0) {
+            FD_SET(st.pipe_fd, &rfds);
+            if (st.pipe_fd > maxfd) maxfd = st.pipe_fd;
+        }
+        struct timeval tv = { 0, 80000 };
+        select(maxfd + 1, &rfds, NULL, NULL, &tv);
+
+        while (fPending(dpy) > 0) {
+            BdXEvent ev;
+            fNextEv(dpy, &ev);
+            if (ev.type == BD_EV_CLIENTMSG && wm_del && (Atom)ev.xclient.data.l[0] == wm_del) {
+                alive = 0;
+            } else if (ev.type == BD_EV_BUTTONPRESS && ev.xbutton.button == 1) {
+                int px = ev.xbutton.x, py = ev.xbutton.y;
+                if (pt_in(btn_lang, px, py)) {
+                    st.lang = (st.lang + 1) & 7;
+                } else if (pt_in(btn_reveal, px, py)) {
+                    st.revealed = !st.revealed;
+                } else if (pt_in(btn_toggle, px, py)) {
+                    if (st.running) stop_host_graceful(&st);
+                    else start_host_child(&st);
+                } else if (pt_in(btn_open, px, py) && st.running) {
+                    open_browser_url(st.url);
+                } else if (pt_in(btn_copy, px, py)) {
+                    copy_text_linux(st.url);
+                    st.copied_ticks = 18;
+                }
+            }
+        }
+    }
+
+    stop_host_graceful(&st);
+    if (fFreeGC) fFreeGC(dpy, gc);
+    if (fClose) fClose(dpy);
+    return 0;
+}
+#endif
