@@ -291,11 +291,11 @@ priv fn run_status_cli(as_json: bool) needs {
         }
     }
     if as_json {
-        let j = "{\"version\":\"3.1.3\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
+        let j = "{\"version\":\"3.1.4\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(j).view_of())?
     } else {
         let out = """
-BloodDesk v3.1.3 Status
+BloodDesk v3.1.4 Status
   Device ID      : $id_str
   LAN Address    : http://$lan_ip:21118
   Tailscale IP   : ${if ts_ip.is_empty() { "(none)" } else { ts_ip }}
@@ -391,7 +391,7 @@ priv fn print_info() needs {
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v3.1.3 (written in Blood · BloodRTC H.265/HDR10 + TWCC + FlexFEC-03 · BloodHTTP)
+BloodDesk v3.1.4 (written in Blood · BloodRTC H.265/HDR10 + TWCC + FlexFEC-03 · BloodHTTP)
   Device ID      : $id_str (persistent Ed25519 identity)
   Ed25519 PubKey : $pk_hex
   Unattended Auth: $has_pass
@@ -404,7 +404,7 @@ BloodDesk v3.1.3 (written in Blood · BloodRTC H.265/HDR10 + TWCC + FlexFEC-03 �
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v3.1.3 — 120 FPS WebRTC (H.265/HDR10 + TWCC + 2D FlexFEC-03) remote desktop in Blood
+BloodDesk v3.1.4 — 120 FPS WebRTC (H.265/HDR10 + TWCC + 2D FlexFEC-03) remote desktop in Blood
 
 USAGE:
   blooddesk [ui]

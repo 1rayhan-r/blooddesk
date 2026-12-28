@@ -911,38 +911,44 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     private void openMainRadialWheel() {
         RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
-            new RadialMenuView.Slice("KEYB", I18n.t("Teclado", "Keys"), softKeyboardOpen, false),
-            new RadialMenuView.Slice("SUB_KEYS", I18n.t("Atajos", "Shortcuts"), false, false),
-            new RadialMenuView.Slice("GAME", I18n.t("Juego", "Game"), prefs.gamePadEnabled, false),
-            new RadialMenuView.Slice("RCLICK", I18n.t("Clic Dcho", "Right Click"), false, false),
-            new RadialMenuView.Slice("SUB_VIEW", I18n.t("Vista", "View"), false, false),
-            new RadialMenuView.Slice("SUB_MORE", I18n.t("Más", "More"), false, false)
+            new RadialMenuView.Slice("KEYB", I18n.t("Teclado", "Keys"), softKeyboardOpen ? "ON" : I18n.t("Escribir", "Type"), softKeyboardOpen, false),
+            new RadialMenuView.Slice("SUB_KEYS", I18n.t("Atajos", "Shortcuts"), "Ctrl · Alt", false, false),
+            new RadialMenuView.Slice("RCLICK", I18n.t("Clic Dcho", "Right Click"), I18n.t("Menú PC", "PC Menu"), false, false),
+            new RadialMenuView.Slice("SUB_VIEW", I18n.t("Vista", "View"), qualityShortLabel(), false, false),
+            new RadialMenuView.Slice("GAME", I18n.t("Juego", "Game"), prefs.gamePadEnabled ? "ON" : "WASD", prefs.gamePadEnabled, false),
+            new RadialMenuView.Slice("SUB_MORE", I18n.t("Más", "More"), I18n.t("Audio · Salir", "Audio · Exit"), false, false)
         };
-        radialMenu.open("BloodDesk", items, false);
+        radialMenu.open("BloodDesk", items, false, "");
+    }
+
+    private String qualityShortLabel() {
+        if (qualityPreset == BdkClient.QUALITY_RAW) return I18n.t("Exacto", "Exact");
+        if (qualityPreset == BdkClient.QUALITY_HD) return I18n.t("Nítido", "Sharp");
+        return I18n.t("Rápido", "Fast");
     }
 
     private void openShortcutsRadialWheel() {
         RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
-            new RadialMenuView.Slice("K_COPY", "Ctrl+C", false, false),
-            new RadialMenuView.Slice("K_PASTE", "Ctrl+V", false, false),
-            new RadialMenuView.Slice("K_ATAB", "Alt+Tab", false, false),
-            new RadialMenuView.Slice("K_WIN", "Win", false, false),
-            new RadialMenuView.Slice("K_TASK", I18n.t("Tareas", "Tasks"), false, false),
-            new RadialMenuView.Slice("K_CAD", "C+A+Del", false, true)
+            new RadialMenuView.Slice("K_COPY", I18n.t("Copiar", "Copy"), "Ctrl+C", false, false),
+            new RadialMenuView.Slice("K_PASTE", I18n.t("Pegar", "Paste"), "Ctrl+V", false, false),
+            new RadialMenuView.Slice("K_ATAB", "Alt+Tab", I18n.t("Cambiar", "Switch"), false, false),
+            new RadialMenuView.Slice("K_WIN", "Win", I18n.t("Inicio", "Start"), false, false),
+            new RadialMenuView.Slice("K_TASK", I18n.t("Tareas", "Tasks"), "Ctrl+Shift", false, false),
+            new RadialMenuView.Slice("K_CAD", "C+A+Del", I18n.t("Sistema", "Security"), false, true)
         };
-        radialMenu.open(I18n.t("Atajos", "Shortcuts"), items, true);
+        radialMenu.open(I18n.t("Atajos", "Shortcuts"), items, true, "BloodDesk");
     }
 
     private void openViewRadialWheel() {
         RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
-            new RadialMenuView.Slice("Q_4G", I18n.t("Rápido", "Fast"), qualityPreset == BdkClient.QUALITY_4G, false),
-            new RadialMenuView.Slice("Q_HD", I18n.t("Nítido", "Sharp"), qualityPreset == BdkClient.QUALITY_HD, false),
-            new RadialMenuView.Slice("Q_RAW", I18n.t("Exacto", "Exact"), qualityPreset == BdkClient.QUALITY_RAW, false),
-            new RadialMenuView.Slice("FIT_FILL", I18n.t("Encajar", "Fit/Fill"), surfaceView.getZoom() > 1.15f, false),
-            new RadialMenuView.Slice("TOGGLE_MODE", prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"), prefs.touchMode, false),
-            new RadialMenuView.Slice("ROTATE", I18n.t("Girar", "Rotate"), false, false)
+            new RadialMenuView.Slice("Q_4G", I18n.t("Rápido", "Fast"), "60 FPS", qualityPreset == BdkClient.QUALITY_4G, false),
+            new RadialMenuView.Slice("Q_HD", I18n.t("Nítido", "Sharp"), "Full HD+", qualityPreset == BdkClient.QUALITY_HD, false),
+            new RadialMenuView.Slice("Q_RAW", I18n.t("Exacto", "Exact"), I18n.t("Sin pérdida", "Lossless"), qualityPreset == BdkClient.QUALITY_RAW, false),
+            new RadialMenuView.Slice("FIT_FILL", I18n.t("Encajar", "Fit/Fill"), surfaceView.getZoom() > 1.15f ? "Zoom" : "100%", surfaceView.getZoom() > 1.15f, false),
+            new RadialMenuView.Slice("TOGGLE_MODE", prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"), I18n.t("Cambiar", "Switch"), prefs.touchMode, false),
+            new RadialMenuView.Slice("ROTATE", I18n.t("Girar", "Rotate"), I18n.t("Pantalla", "Screen"), false, false)
         };
-        radialMenu.open(I18n.t("Vista", "View"), items, true);
+        radialMenu.open(I18n.t("Vista", "View"), items, true, "BloodDesk");
     }
 
     private void openMoreRadialWheel() {
@@ -951,14 +957,14 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                 : I18n.t("Bloq. zoom", "Lock zoom");
         String monId = remoteMonitorCount > 1 ? "NEXT_MON" : "LOCK_ZOOM";
         RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
-            new RadialMenuView.Slice("TOGGLE_AUDIO", I18n.t("Audio", "Audio"), audioEnabled, false),
-            new RadialMenuView.Slice(monId, monLbl, remoteMonitorCount > 1, false),
-            new RadialMenuView.Slice("CLIP_SEND", I18n.t("Enviar txt", "Send clip"), false, false),
-            new RadialMenuView.Slice("CLIP_PULL", I18n.t("Traer txt", "Pull clip"), false, false),
-            new RadialMenuView.Slice("TOGGLE_FPS", I18n.t("Ver FPS", "Show FPS"), prefs.showTelemetry, false),
-            new RadialMenuView.Slice("DISCONNECT", I18n.t("Salir", "Exit"), false, true)
+            new RadialMenuView.Slice("TOGGLE_AUDIO", I18n.t("Audio", "Audio"), audioEnabled ? "ON" : "OFF", audioEnabled, false),
+            new RadialMenuView.Slice(monId, monLbl, remoteMonitorCount > 1 ? I18n.t("Siguiente", "Next") : (prefs.lockCanvas ? "ON" : "OFF"), remoteMonitorCount > 1 || prefs.lockCanvas, false),
+            new RadialMenuView.Slice("CLIP_SEND", I18n.t("Enviar txt", "Send clip"), I18n.t("Móvil → PC", "Phone → PC"), false, false),
+            new RadialMenuView.Slice("CLIP_PULL", I18n.t("Traer txt", "Pull clip"), I18n.t("PC → Móvil", "PC → Phone"), false, false),
+            new RadialMenuView.Slice("TOGGLE_FPS", I18n.t("Ver FPS", "Show FPS"), prefs.showTelemetry ? "ON" : "OFF", prefs.showTelemetry, false),
+            new RadialMenuView.Slice("DISCONNECT", I18n.t("Salir", "Exit"), I18n.t("Desconectar", "Disconnect"), false, true)
         };
-        radialMenu.open(I18n.t("Más", "More"), items, true);
+        radialMenu.open(I18n.t("Más", "More"), items, true, "BloodDesk");
     }
 
     @Override

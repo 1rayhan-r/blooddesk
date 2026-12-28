@@ -78,8 +78,11 @@ static void release_mft_only(void) {
     g_sps_pps_len = 0;
 }
 
+static void strip_pool_shutdown(void);
+
 void bd_h264_close(void) {
     release_mft_only();
+    strip_pool_shutdown();
     if (g_nv12_cur)  { free(g_nv12_cur);  g_nv12_cur = NULL; }
     if (g_nv12_prev) { free(g_nv12_prev); g_nv12_prev = NULL; }
     g_nv12_cap = 0;
@@ -790,13 +793,209 @@ typedef struct {
     uint32_t dw;
     uint32_t y0;
     uint32_t y1;
+    int half_scale;
 } StripJob;
 
+static void bgra_to_nv12_half_strip(
+    const uint8_t *restrict bgra, uint32_t pitch,
+    uint8_t *restrict y_plane, uint8_t *restrict uv_plane,
+    uint32_t dw, uint32_t y_start, uint32_t y_end
+) {
+    const __m128i c66  = _mm_set1_epi16(66);
+    const __m128i c129 = _mm_set1_epi16(129);
+    const __m128i c25  = _mm_set1_epi16(25);
+    const __m128i cm38 = _mm_set1_epi16(-38);
+    const __m128i cm74 = _mm_set1_epi16(-74);
+    const __m128i c112 = _mm_set1_epi16(112);
+    const __m128i cm94 = _mm_set1_epi16(-94);
+    const __m128i cm18 = _mm_set1_epi16(-18);
+    const __m128i c128 = _mm_set1_epi16(128);
+    const __m128i c16  = _mm_set1_epi16(16);
+    const __m128i c2   = _mm_set1_epi16(2);
+
+    uint32_t w4 = dw & ~3u;
+    for (uint32_t y = y_start; y < y_end; y += 2) {
+        const uint8_t *s0 = bgra + (size_t)(y * 2u) * pitch;
+        const uint8_t *s1 = s0 + pitch;
+        const uint8_t *s2 = s1 + pitch;
+        const uint8_t *s3 = s2 + pitch;
+        uint8_t *dy0 = y_plane + (size_t)y * (size_t)dw;
+        uint8_t *dy1 = dy0 + dw;
+        uint8_t *duv = uv_plane + (size_t)(y >> 1) * (size_t)dw;
+        uint32_t x = 0;
+        for (; x < w4; x += 4) {
+            size_t ox = (size_t)(x * 2u) * 4u;
+            __m128i a0 = _mm_loadu_si128((const __m128i *)(s0 + ox));
+            __m128i a1 = _mm_loadu_si128((const __m128i *)(s0 + ox + 16u));
+            __m128i b0 = _mm_loadu_si128((const __m128i *)(s1 + ox));
+            __m128i b1 = _mm_loadu_si128((const __m128i *)(s1 + ox + 16u));
+
+            __m128i ab_b = _mm_add_epi16(sse2_pair_sum_4(_mm_add_epi16(sse2_extract_chan_u16(a0, a1, 0), sse2_extract_chan_u16(b0, b1, 0))), c2);
+            __m128i ab_g = _mm_add_epi16(sse2_pair_sum_4(_mm_add_epi16(sse2_extract_chan_u16(a0, a1, 8), sse2_extract_chan_u16(b0, b1, 8))), c2);
+            __m128i ab_r = _mm_add_epi16(sse2_pair_sum_4(_mm_add_epi16(sse2_extract_chan_u16(a0, a1, 16), sse2_extract_chan_u16(b0, b1, 16))), c2);
+            __m128i r0v = _mm_srli_epi16(ab_r, 2);
+            __m128i g0v = _mm_srli_epi16(ab_g, 2);
+            __m128i b0v = _mm_srli_epi16(ab_b, 2);
+
+            __m128i c0 = _mm_loadu_si128((const __m128i *)(s2 + ox));
+            __m128i c1 = _mm_loadu_si128((const __m128i *)(s2 + ox + 16u));
+            __m128i d0 = _mm_loadu_si128((const __m128i *)(s3 + ox));
+            __m128i d1 = _mm_loadu_si128((const __m128i *)(s3 + ox + 16u));
+
+            __m128i cd_b = _mm_add_epi16(sse2_pair_sum_4(_mm_add_epi16(sse2_extract_chan_u16(c0, c1, 0), sse2_extract_chan_u16(d0, d1, 0))), c2);
+            __m128i cd_g = _mm_add_epi16(sse2_pair_sum_4(_mm_add_epi16(sse2_extract_chan_u16(c0, c1, 8), sse2_extract_chan_u16(d0, d1, 8))), c2);
+            __m128i cd_r = _mm_add_epi16(sse2_pair_sum_4(_mm_add_epi16(sse2_extract_chan_u16(c0, c1, 16), sse2_extract_chan_u16(d0, d1, 16))), c2);
+            __m128i r1v = _mm_srli_epi16(cd_r, 2);
+            __m128i g1v = _mm_srli_epi16(cd_g, 2);
+            __m128i b1v = _mm_srli_epi16(cd_b, 2);
+
+            __m128i y0 = _mm_add_epi16(_mm_mullo_epi16(c66, r0v), _mm_mullo_epi16(c129, g0v));
+            y0 = _mm_add_epi16(_mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(y0, _mm_mullo_epi16(c25, b0v)), c128), 8), c16);
+            __m128i y0_8 = _mm_packus_epi16(y0, y0);
+            uint32_t out_y0;
+            _mm_store_ss((float *)&out_y0, _mm_castsi128_ps(y0_8));
+            memcpy(dy0 + x, &out_y0, 4u);
+
+            __m128i y1 = _mm_add_epi16(_mm_mullo_epi16(c66, r1v), _mm_mullo_epi16(c129, g1v));
+            y1 = _mm_add_epi16(_mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(y1, _mm_mullo_epi16(c25, b1v)), c128), 8), c16);
+            __m128i y1_8 = _mm_packus_epi16(y1, y1);
+            uint32_t out_y1;
+            _mm_store_ss((float *)&out_y1, _mm_castsi128_ps(y1_8));
+            memcpy(dy1 + x, &out_y1, 4u);
+
+            __m128i cr = _mm_srli_epi16(_mm_add_epi16(sse2_pair_sum_4(_mm_add_epi16(r0v, r1v)), c2), 2);
+            __m128i cg = _mm_srli_epi16(_mm_add_epi16(sse2_pair_sum_4(_mm_add_epi16(g0v, g1v)), c2), 2);
+            __m128i cb = _mm_srli_epi16(_mm_add_epi16(sse2_pair_sum_4(_mm_add_epi16(b0v, b1v)), c2), 2);
+
+            __m128i uv_u = _mm_add_epi16(_mm_mullo_epi16(cm38, cr), _mm_mullo_epi16(cm74, cg));
+            uv_u = _mm_add_epi16(_mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(uv_u, _mm_mullo_epi16(c112, cb)), c128), 8), c128);
+            __m128i uv_v = _mm_add_epi16(_mm_mullo_epi16(c112, cr), _mm_mullo_epi16(cm94, cg));
+            uv_v = _mm_add_epi16(_mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(uv_v, _mm_mullo_epi16(cm18, cb)), c128), 8), c128);
+            __m128i uv = _mm_unpacklo_epi8(_mm_packus_epi16(uv_u, uv_u), _mm_packus_epi16(uv_v, uv_v));
+            uint32_t out_uv;
+            _mm_store_ss((float *)&out_uv, _mm_castsi128_ps(uv));
+            memcpy(duv + x, &out_uv, 4u);
+        }
+        for (; x < dw; x += 2) {
+            size_t ox0 = (size_t)(x * 2u) * 4u;
+            size_t ox1 = ox0 + 8u;
+            int b00 = (s0[ox0] + s0[ox0 + 4] + s1[ox0] + s1[ox0 + 4] + 2) >> 2;
+            int g00 = (s0[ox0 + 1] + s0[ox0 + 5] + s1[ox0 + 1] + s1[ox0 + 5] + 2) >> 2;
+            int r00 = (s0[ox0 + 2] + s0[ox0 + 6] + s1[ox0 + 2] + s1[ox0 + 6] + 2) >> 2;
+            int b01 = (s0[ox1] + s0[ox1 + 4] + s1[ox1] + s1[ox1 + 4] + 2) >> 2;
+            int g01 = (s0[ox1 + 1] + s0[ox1 + 5] + s1[ox1 + 1] + s1[ox1 + 5] + 2) >> 2;
+            int r01 = (s0[ox1 + 2] + s0[ox1 + 6] + s1[ox1 + 2] + s1[ox1 + 6] + 2) >> 2;
+            int b10 = (s2[ox0] + s2[ox0 + 4] + s3[ox0] + s3[ox0 + 4] + 2) >> 2;
+            int g10 = (s2[ox0 + 1] + s2[ox0 + 5] + s3[ox0 + 1] + s3[ox0 + 5] + 2) >> 2;
+            int r10 = (s2[ox0 + 2] + s2[ox0 + 6] + s3[ox0 + 2] + s3[ox0 + 6] + 2) >> 2;
+            int b11 = (s2[ox1] + s2[ox1 + 4] + s3[ox1] + s3[ox1 + 4] + 2) >> 2;
+            int g11 = (s2[ox1 + 1] + s2[ox1 + 5] + s3[ox1 + 1] + s3[ox1 + 5] + 2) >> 2;
+            int r11 = (s2[ox1 + 2] + s2[ox1 + 6] + s3[ox1 + 2] + s3[ox1 + 6] + 2) >> 2;
+            dy0[x] = rgb_to_y(r00, g00, b00);
+            dy0[x + 1] = rgb_to_y(r01, g01, b01);
+            dy1[x] = rgb_to_y(r10, g10, b10);
+            dy1[x + 1] = rgb_to_y(r11, g11, b11);
+            int cr = (r00 + r01 + r10 + r11 + 2) >> 2;
+            int cg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            int cb = (b00 + b01 + b10 + b11 + 2) >> 2;
+            duv[x] = rgb_to_u(cr, cg, cb);
+            duv[x + 1] = rgb_to_v(cr, cg, cb);
+        }
+    }
+}
+
+// Persistent 3-worker pool avoids 180-360 OS CreateThread/CloseHandle syscalls/sec during 60-120 FPS capture.
+static HANDLE   g_pool_threads[3] = { NULL, NULL, NULL };
+static HANDLE   g_pool_start[3]   = { NULL, NULL, NULL };
+static HANDLE   g_pool_done[3]    = { NULL, NULL, NULL };
+static StripJob g_pool_jobs[3];
+static volatile LONG g_pool_quit  = 0;
+static int      g_pool_ready      = 0;
+
 static DWORD WINAPI strip_worker_proc(LPVOID param) {
-    StripJob *j = (StripJob *)param;
-    bgra_to_nv12_same_strip(j->bgra, j->pitch, j->y_plane, j->uv_plane, j->dw, j->y0, j->y1);
+    int idx = (int)(uintptr_t)param;
+    for (;;) {
+        WaitForSingleObject(g_pool_start[idx], INFINITE);
+        if (InterlockedCompareExchange(&g_pool_quit, 0, 0) != 0) break;
+        StripJob *j = &g_pool_jobs[idx];
+        if (j->half_scale) {
+            bgra_to_nv12_half_strip(j->bgra, j->pitch, j->y_plane, j->uv_plane, j->dw, j->y0, j->y1);
+        } else {
+            bgra_to_nv12_same_strip(j->bgra, j->pitch, j->y_plane, j->uv_plane, j->dw, j->y0, j->y1);
+        }
+        SetEvent(g_pool_done[idx]);
+    }
     return 0;
 }
+
+static void strip_pool_init(void) {
+    if (g_pool_ready) return;
+    InterlockedExchange(&g_pool_quit, 0);
+    int ok = 1;
+    for (int i = 0; i < 3; i++) {
+        g_pool_start[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
+        g_pool_done[i]  = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!g_pool_start[i] || !g_pool_done[i]) { ok = 0; break; }
+        g_pool_threads[i] = CreateThread(NULL, 0, strip_worker_proc, (LPVOID)(uintptr_t)i, 0, NULL);
+        if (!g_pool_threads[i]) { ok = 0; break; }
+    }
+    if (!ok) {
+        strip_pool_shutdown();
+        return;
+    }
+    g_pool_ready = 1;
+}
+
+static void strip_pool_shutdown(void) {
+    InterlockedExchange(&g_pool_quit, 1);
+    for (int i = 0; i < 3; i++) {
+        if (g_pool_start[i]) SetEvent(g_pool_start[i]);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (g_pool_threads[i]) {
+            WaitForSingleObject(g_pool_threads[i], 2000);
+            CloseHandle(g_pool_threads[i]);
+            g_pool_threads[i] = NULL;
+        }
+        if (g_pool_start[i]) { CloseHandle(g_pool_start[i]); g_pool_start[i] = NULL; }
+        if (g_pool_done[i])  { CloseHandle(g_pool_done[i]);  g_pool_done[i]  = NULL; }
+    }
+    g_pool_ready = 0;
+}
+
+static void strip_pool_dispatch(
+    const uint8_t *bgra, uint32_t pitch,
+    uint8_t *y_plane, uint8_t *uv_plane,
+    uint32_t dw, uint32_t dh, int half_scale
+) {
+    strip_pool_init();
+    uint32_t q1 = (dh / 4u) & ~1u;
+    uint32_t q2 = (dh / 2u) & ~1u;
+    uint32_t q3 = ((dh * 3u) / 4u) & ~1u;
+    if (g_pool_ready) {
+        uint32_t starts[3] = { q1, q2, q3 };
+        uint32_t ends[3]   = { q2, q3, dh };
+        for (int i = 0; i < 3; i++) {
+            g_pool_jobs[i].bgra = bgra;
+            g_pool_jobs[i].pitch = pitch;
+            g_pool_jobs[i].y_plane = y_plane;
+            g_pool_jobs[i].uv_plane = uv_plane;
+            g_pool_jobs[i].dw = dw;
+            g_pool_jobs[i].y0 = starts[i];
+            g_pool_jobs[i].y1 = ends[i];
+            g_pool_jobs[i].half_scale = half_scale;
+            SetEvent(g_pool_start[i]);
+        }
+        if (half_scale) bgra_to_nv12_half_strip(bgra, pitch, y_plane, uv_plane, dw, 0, q1);
+        else bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, q1);
+        WaitForMultipleObjects(3, g_pool_done, TRUE, INFINITE);
+    } else {
+        if (half_scale) bgra_to_nv12_half_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh);
+        else bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh);
+    }
+}
+#else
+static void strip_pool_shutdown(void) {}
 #endif
 
 static void bgra_to_nv12(
@@ -809,30 +1008,7 @@ static void bgra_to_nv12(
     if (sw == dw && sh == dh) {
 #ifdef BD_HAVE_SSE2
         if (dh >= 480u) {
-            uint32_t q1 = (dh / 4u) & ~1u;
-            uint32_t q2 = (dh / 2u) & ~1u;
-            uint32_t q3 = ((dh * 3u) / 4u) & ~1u;
-            StripJob jobs[3] = {
-                { bgra, pitch, y_plane, uv_plane, dw, q1, q2 },
-                { bgra, pitch, y_plane, uv_plane, dw, q2, q3 },
-                { bgra, pitch, y_plane, uv_plane, dw, q3, dh },
-            };
-            HANDLE hs[3];
-            int n_spawned = 0;
-            for (int i = 0; i < 3; i++) {
-                hs[i] = CreateThread(NULL, 0, strip_worker_proc, &jobs[i], 0, NULL);
-                if (hs[i]) n_spawned++;
-            }
-            bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, q1);
-            for (int i = 0; i < 3; i++) {
-                if (hs[i]) {
-                    WaitForSingleObject(hs[i], INFINITE);
-                    CloseHandle(hs[i]);
-                } else {
-                    bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, jobs[i].y0, jobs[i].y1);
-                }
-            }
-            (void)n_spawned;
+            strip_pool_dispatch(bgra, pitch, y_plane, uv_plane, dw, dh, 0);
         } else {
             bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh);
         }
@@ -861,6 +1037,13 @@ static void bgra_to_nv12(
         }
 #endif
     } else if (sw >= dw * 2u && sh >= dh * 2u && sw <= dw * 2u + 1u && sh <= dh * 2u + 1u) {
+#ifdef BD_HAVE_SSE2
+        if (dh >= 480u) {
+            strip_pool_dispatch(bgra, pitch, y_plane, uv_plane, dw, dh, 1);
+        } else {
+            bgra_to_nv12_half_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh);
+        }
+#else
         for (uint32_t y = 0; y < dh; y += 2) {
             const uint8_t *s0 = bgra + (size_t)(y * 2u) * pitch;
             const uint8_t *s1 = s0 + pitch;
@@ -900,6 +1083,7 @@ static void bgra_to_nv12(
                 duv[x + 1] = rgb_to_v(cr, cg, cb);
             }
         }
+#endif
     } else {
         for (uint32_t y = 0; y < dh; y += 2) {
             uint32_t sy0 = (uint32_t)(((uint64_t)y * sh) / dh);
