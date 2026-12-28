@@ -1667,7 +1667,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         cancelReconnect();
         reconnectAttempt = 0;
         pendingDevice = dev;
-        qualityPreset = dev.tls ? BdkClient.QUALITY_4G : BdkClient.QUALITY_HD;
+        // Default mobile sessions to smooth 60 FPS <=1080p hardware decode (avoids 3440x1440 Wi-Fi/MediaCodec stutter; Sharp is 1 tap in radial menu).
+        qualityPreset = BdkClient.QUALITY_4G;
         showHomeError(I18n.t("Conectando con ", "Connecting to ") + dev.name + "...");
         surfaceView.resetDecoder();
         client.disconnect();

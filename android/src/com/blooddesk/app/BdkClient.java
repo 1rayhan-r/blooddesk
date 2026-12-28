@@ -758,14 +758,14 @@ public final class BdkClient {
                     } catch (SocketTimeoutException ignored) {
                     }
 
-                    // Flush ready frames in strict order (with 24 ms reorder grace for jittery WAN shards!).
+                    // Flush ready frames in strict order (with 45 ms reorder grace for Wi-Fi / WAN jitter!).
                     long flushNow = System.nanoTime();
                     while (!window.isEmpty()) {
                         Map.Entry<Integer, UdpFrameSlot> first = window.firstEntry();
                         UdpFrameSlot s = first.getValue();
                         boolean inOrder = (lastDeliveredId == 0) || (s.frameId == lastDeliveredId + 1);
                         boolean ready = s.decoded && s.h264Bdk != null;
-                        boolean agedOut = (flushNow - s.firstSeenNs) > 24_000_000L;
+                        boolean agedOut = (flushNow - s.firstSeenNs) > 45_000_000L;
 
                         if (ready && (inOrder || s.isKey || agedOut)) {
                             window.remove(first.getKey());
@@ -807,7 +807,7 @@ public final class BdkClient {
                                 winRec = 0L;
                             }
                             lastDeliveredId = Math.max(lastDeliveredId, s.frameId);
-                            if (flushNow - lastKeyReqNs > 300_000_000L) {
+                            if (flushNow - lastKeyReqNs > 800_000_000L) {
                                 lastKeyReqNs = flushNow;
                                 byte[] kreq = new byte[12];
                                 kreq[0] = 'B'; kreq[1] = 'D'; kreq[2] = 'U'; kreq[3] = '1';

@@ -495,8 +495,35 @@ int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
     return 0;
 }
 
-// Automatically attaches thread to active input desktop (Winlogon Lock Screen / UAC Secure Desktop) when running as SYSTEM.
+static int g_is_system_cached = -1;
+static ULONGLONG g_last_desk_sync_ms = 0;
+
+static int is_running_as_system(void) {
+    if (g_is_system_cached >= 0) return g_is_system_cached;
+    int is_sys = 0;
+    HANDLE tok = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        uint8_t ubuf[128];
+        DWORD len = 0;
+        if (GetTokenInformation(tok, TokenUser, ubuf, sizeof(ubuf), &len)) {
+            uint8_t sbuf[SECURITY_MAX_SID_SIZE];
+            DWORD ssz = sizeof(sbuf);
+            if (CreateWellKnownSid(WinLocalSystemSid, NULL, sbuf, &ssz)) {
+                is_sys = EqualSid(((TOKEN_USER *)ubuf)->User.Sid, sbuf) ? 1 : 0;
+            }
+        }
+        CloseHandle(tok);
+    }
+    g_is_system_cached = is_sys;
+    return is_sys;
+}
+
+// Automatically attaches thread to active input desktop (Winlogon Lock Screen / UAC) ONLY when running as SYSTEM.
 static void sync_input_desktop(void) {
+    if (!is_running_as_system()) return;
+    ULONGLONG now = GetTickCount64();
+    if (now - g_last_desk_sync_ms < 250u) return;
+    g_last_desk_sync_ms = now;
     HDESK hDesk = OpenInputDesktop(0, FALSE,
         DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_SWITCHDESKTOP | GENERIC_ALL);
     if (!hDesk) hDesk = OpenInputDesktop(0, FALSE, GENERIC_READ);
@@ -508,7 +535,6 @@ static void sync_input_desktop(void) {
         if (cur) GetUserObjectInformationW(cur, UOI_NAME, n2, sizeof(n2), &l2);
         if (wcscmp(n1, n2) != 0) {
             if (SetThreadDesktop(hDesk)) {
-                // Force capture re-init across desktop switch (Default <-> Winlogon UAC/Lock Screen)
                 dxgi_shutdown();
                 g_dxgi_tried = 0;
                 gdi_shutdown();

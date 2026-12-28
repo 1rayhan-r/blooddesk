@@ -45,7 +45,7 @@
 #define WM_UPD_READY    (WM_USER + 3)
 #define WM_UPD_DONE     (WM_USER + 4)
 
-#define BD_CUR_VERSION  "3.1.1"
+#define BD_CUR_VERSION  "3.1.2"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 // ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
@@ -1045,17 +1045,24 @@ static DWORD WINAPI wait_wan_dns_thread(LPVOID param) {
     WSADATA wsa;
     int wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
     int resolved = 0;
-    Sleep(2000);
-    for (int i = 0; i < 30; i++) {
-        if (wsa_ok && (dns_a_live(host, htonl(0x01010101u)) || dns_a_live(host, htonl(0x08080808u)))) {
+    // Wait 8s BEFORE the first recursive lookup so trycloudflare.com publishes before 1.1.1.1 caches a 60s NXDOMAIN!
+    Sleep(8000);
+    for (int i = 0; i < 18; i++) {
+        if (!IsWindow(target) || g_app.wan_host[0] == '\0' || strcmp(g_app.wan_host, host) != 0) break;
+        if (wsa_ok && (dns_a_live(host, htonl(0x01010101u))
+                || dns_a_live(host, htonl(0x08080808u))
+                || dns_a_live(host, htonl(0x09090909u)))) {
             resolved = 1;
-            Sleep(1500);
+            Sleep(1200);
             break;
         }
-        Sleep(1000);
+        // Poll every 5s up to ~98s total (outlasts Cloudflare's 60s negative SOA cache TTL cleanly!).
+        Sleep(5000);
     }
     if (wsa_ok) WSACleanup();
-    if (IsWindow(target)) PostMessageW(target, WM_WAN_LIVE, (WPARAM)resolved, 0);
+    if (IsWindow(target) && strcmp(g_app.wan_host, host) == 0) {
+        PostMessageW(target, WM_WAN_LIVE, (WPARAM)resolved, 0);
+    }
     return 0;
 }
 
@@ -1822,10 +1829,9 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app.wan_ready = 1;
                 start_host_process();
             } else {
-                // Keep host on working LAN / Tailscale QR instead of advertising an unresolved tunnel host.
+                // Keep cloudflared alive and leave host on working LAN / Tailscale QR until DNS resolves.
                 g_app.wan_ready = 0;
                 g_app.wan_registered = 0;
-                g_app.wan_host[0] = '\0';
             }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
