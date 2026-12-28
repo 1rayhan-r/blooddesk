@@ -94,6 +94,7 @@ public final class BdkClient {
         void onJpegRect(int x, int y, int w, int h, byte[] data, int off, int len);
         void onH264Frame(int w, int h, boolean isKey, byte[] data, int off, int len);
         void onFrameComplete(int width, int height, int dirtyTiles, int decodeUs, int wireBytes);
+        default void runTileBatch(Runnable decode) { decode.run(); }
     }
 
     public interface Listener extends TileSink {
@@ -342,6 +343,11 @@ public final class BdkClient {
         enqueueBdk(KIND_SET_QUALITY, new byte[] { (byte) clamped });
     }
 
+    /** Requests an immediate IDR keyframe without resetting the encoder or congestion bitrate. */
+    public void requestKeyframe() {
+        enqueueBdk(KIND_KEY_REQ, new byte[0]);
+    }
+
     public void sendFrameAck(int frameSeq) {
         byte[] b = new byte[4];
         putU32LE(b, 0, frameSeq);
@@ -574,10 +580,10 @@ public final class BdkClient {
                         if (listener != null) listener.onFrameComplete(fbW, fbH, 1, decodeUs, data.length);
                     }
                 } else if (kind == KIND_JPEG_FRAME) {
-                    sendFrameAck(pktSeq);
                     long t0 = System.nanoTime();
                     int rects = decodeJpegFrame(data, 16, plen, listener);
                     int decodeUs = (int) ((System.nanoTime() - t0) / 1000L);
+                    sendFrameAck(pktSeq);
                     if (rects >= 0) {
                         frames++;
                         lastDirty = rects;
@@ -585,10 +591,25 @@ public final class BdkClient {
                         if (listener != null) listener.onFrameComplete(fbW, fbH, rects, decodeUs, data.length);
                     }
                 } else if (kind == KIND_KEYFRAME || kind == KIND_TILE_DELTA) {
-                    sendFrameAck(pktSeq);
                     long t0 = System.nanoTime();
-                    int dirty = decodeTileFrame(data, 16, plen, listener);
+                    final byte[] fData = data;
+                    final int fPlen = plen;
+                    final int[] dirtyOut = new int[] { -1 };
+                    final DataFormatException[] errOut = new DataFormatException[1];
+                    Runnable job = () -> {
+                        try {
+                            dirtyOut[0] = decodeTileFrame(fData, 16, fPlen, listener);
+                        } catch (DataFormatException e) {
+                            errOut[0] = e;
+                        }
+                    };
+                    if (listener != null) listener.runTileBatch(job);
+                    else job.run();
+                    if (errOut[0] != null) throw errOut[0];
+                    int dirty = dirtyOut[0];
                     int decodeUs = (int) ((System.nanoTime() - t0) / 1000L);
+                    // Send ACK after decoding so host throttles lossless RAW to the phone's real decode speed.
+                    sendFrameAck(pktSeq);
                     if (dirty >= 0) {
                         frames++;
                         lastDirty = dirty;
@@ -758,14 +779,14 @@ public final class BdkClient {
                     } catch (SocketTimeoutException ignored) {
                     }
 
-                    // Flush ready frames in strict order (with 45 ms reorder grace for Wi-Fi / WAN jitter!).
+                    // Flush ready frames in strict order (28 ms reorder grace balances Wi-Fi jitter vs tail lag).
                     long flushNow = System.nanoTime();
                     while (!window.isEmpty()) {
                         Map.Entry<Integer, UdpFrameSlot> first = window.firstEntry();
                         UdpFrameSlot s = first.getValue();
                         boolean inOrder = (lastDeliveredId == 0) || (s.frameId == lastDeliveredId + 1);
                         boolean ready = s.decoded && s.h264Bdk != null;
-                        boolean agedOut = (flushNow - s.firstSeenNs) > 45_000_000L;
+                        boolean agedOut = (flushNow - s.firstSeenNs) > 28_000_000L;
 
                         if (ready && (inOrder || s.isKey || agedOut)) {
                             window.remove(first.getKey());

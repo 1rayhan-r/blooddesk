@@ -82,6 +82,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     private byte[] pendingKeyData;
     private int pendingKeyW = 0;
     private int pendingKeyH = 0;
+    private long lastKeyReqMs = 0L;
 
     // Fallback bitmap state (used only in RAW lossless / JPEG fallback mode)
     private Bitmap bitmap;
@@ -376,7 +377,8 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     private boolean startCodecLocked(int w, int h, byte[] keyData, int keyOff, int keyLen) {
         releaseCodecLocked();
         if (videoSurface == null) return false;
-        for (int attempt = 0; attempt < 2; attempt++) {
+        // Tier 0: low-latency + 120Hz + vendor hints; Tier 1: standard low-latency 60Hz (keeps KEY_LOW_LATENCY=1!); Tier 2: bare fallback.
+        for (int attempt = 0; attempt < 3; attempt++) {
             MediaCodec codec = null;
             try {
                 codec = MediaCodec.createDecoderByType("video/avc");
@@ -384,16 +386,17 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                 if (keyData != null && keyLen > 8) {
                     extractAndSetCsd(fmt, keyData, keyOff, keyLen);
                 }
-                if (attempt == 0) {
+                if (attempt <= 1) {
                     fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(512 * 1024, w * h / 2));
                     fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
+                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, attempt == 0 ? 120 : 60);
                     if (Build.VERSION.SDK_INT >= 30) {
                         fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                     }
-                    // Vendor low-latency decoder flags (Qualcomm/MediaTek); attempt 1 falls back cleanly if unsupported.
-                    fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
-                    fmt.setInteger("vendor.low-latency.enable", 1);
+                    if (attempt == 0) {
+                        fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
+                        fmt.setInteger("vendor.low-latency.enable", 1);
+                    }
                 }
                 codec.configure(fmt, videoSurface, null, 0);
                 codec.start();
@@ -429,6 +432,13 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                     codec.queueInputBuffer(inIdx, 0, len, decPtsUs, flags);
                 } else {
                     codec.queueInputBuffer(inIdx, 0, 0, 0L, 0);
+                }
+            } else {
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - lastKeyReqMs > 600L) {
+                    lastKeyReqMs = nowMs;
+                    decWaitingKey = true;
+                    sink.onRequestKeyframe();
                 }
             }
         } catch (Throwable t) {
@@ -613,6 +623,12 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                 backCanvas = new Canvas(bitmap);
                 srcRect.set(0, 0, w, h);
             }
+        }
+    }
+
+    public void runWithFrameLock(Runnable work) {
+        synchronized (frameLock) {
+            work.run();
         }
     }
 

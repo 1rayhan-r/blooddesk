@@ -238,6 +238,8 @@ static int try_activate_mft(IMFActivate *act, int is_hevc, int is_hdr10, uint32_
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonRateControlMode, &v);
         v.vt = VT_UI4; v.ulVal = (ULONG)bitrate;
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
+        v.vt = VT_UI4; v.ulVal = (ULONG)(bitrate + (bitrate >> 2));
+        ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMaxBitRate, &v);
         v.vt = VT_UI4; v.ulVal = (ULONG)(fps * 2u);
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncMPVGOPSize, &v);
     }
@@ -364,6 +366,8 @@ static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h,
         if (g_capi && g_enc_bitrate != bitrate_bps) {
             VARIANT v; v.vt = VT_UI4; v.ulVal = (ULONG)bitrate_bps;
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
+            v.ulVal = (ULONG)(bitrate_bps + (bitrate_bps >> 2));
+            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMaxBitRate, &v);
             g_enc_bitrate = bitrate_bps;
         }
         return 0;
@@ -576,6 +580,8 @@ int32_t bd_h264_encode_rgba(
         if (bitrate_bps >= 400000u && bitrate_bps != g_enc_bitrate) {
             VARIANT vb; vb.vt = VT_UI4; vb.ulVal = (ULONG)bitrate_bps;
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &vb);
+            vb.ulVal = (ULONG)(bitrate_bps + (bitrate_bps >> 2));
+            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMaxBitRate, &vb);
             g_enc_bitrate = bitrate_bps;
         }
         if (force_key) {
@@ -1033,6 +1039,8 @@ static int32_t encode_nv12_buffer(
         if (bitrate_bps >= 400000u && bitrate_bps != g_enc_bitrate) {
             VARIANT vb; vb.vt = VT_UI4; vb.ulVal = (ULONG)bitrate_bps;
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &vb);
+            vb.ulVal = (ULONG)(bitrate_bps + (bitrate_bps >> 2));
+            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMaxBitRate, &vb);
             g_enc_bitrate = bitrate_bps;
         }
         if (force_key) {

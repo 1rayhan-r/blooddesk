@@ -487,7 +487,7 @@ pub fn run_host(cfg: HostConfig) needs {
         let hdr_tag = if allow_hdr { " + HDR10" } else { "" }
         let banner = """
 ====================================================================
-  BloodDesk v3.1.2 LIVE (BloodRTC H.265/H.264${hdr_tag} + TWCC + FlexFEC-03 · 120 FPS)
+  BloodDesk v3.1.3 LIVE (BloodRTC H.265/H.264${hdr_tag} + TWCC + FlexFEC-03 · 120 FPS)
 --------------------------------------------------------------------
   Device ID   : $device_id_label (persistent)
   Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (GPU H.265/H.264${hdr_tag})
@@ -687,7 +687,7 @@ priv fn handle_bloodhttp_request(
             return
         }
         let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
-        let body = "{\"version\":\"3.1.2\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let body = "{\"version\":\"3.1.3\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
         let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
         let _ = send_bytes_quiet(fd, std.bytes.of_str(r200).view_of())
         return
@@ -962,7 +962,7 @@ priv fn serve_ws_session(
     let last_sent_q: u8 = dyn_jpg_q
     let h264_w: u32 = compute_h264_w(full_w, full_h, quality)
     let h264_h: u32 = compute_h264_h(full_w, full_h, quality)
-    let h264_bitrate: u32 = if quality == 2 { 3_500_000 } else { 8_000_000 }
+    let h264_bitrate: u32 = if quality == 2 { 3_500_000 } else { 5_000_000 }
     // Defer GPU H.264 init until auth succeeds so unauthenticated probes allocate 0 GPU/MFT memory.
     let h264_active: bool = false
     defer blooddesk.platform.DeskPlatform.h264_close()
@@ -1280,8 +1280,8 @@ priv fn serve_ws_session(
                                                     ewma_ack_ms = (ewma_ack_ms * 3 + sample_ms) / 4
                                                     let queue_ms: u64 = if ewma_ack_ms > min_rtt_ms { ewma_ack_ms - min_rtt_ms } else { 0 }
                                                     if h264_active {
-                                                        let min_br: u32 = if quality == 2 { 1_000_000 } else { 3_000_000 }
-                                                        let max_br: u32 = if quality == 2 { 6_000_000 } else { 14_000_000 }
+                                                        let min_br: u32 = if quality == 2 { 1_000_000 } else { 2_000_000 }
+                                                        let max_br: u32 = if quality == 2 { 6_000_000 } else { 8_000_000 }
                                                         h264_bitrate = adapt_h264_bitrate(h264_bitrate, queue_ms, min_br, max_br)
                                                     } else {
                                                         if queue_ms > 60 {
@@ -1388,7 +1388,7 @@ priv fn serve_ws_session(
                                                         blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, h264_bitrate)
                                                     }
                                                 } else {
-                                                    h264_bitrate = if q == 2 { 3_500_000 } else { 8_000_000 }
+                                                    h264_bitrate = if q == 2 { 3_500_000 } else { 5_000_000 }
                                                     h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
                                                 }
                                                 force_h264_key = true
@@ -1698,8 +1698,8 @@ priv fn serve_ws_session(
                                     ewma_ack_ms = (ewma_ack_ms * 3 + sample_ms) / 4
                                     let queue_ms: u64 = if ewma_ack_ms > min_rtt_ms { ewma_ack_ms - min_rtt_ms } else { 0 }
                                     if h264_active {
-                                        let min_br: u32 = if quality == 2 { 1_000_000 } else { 3_000_000 }
-                                        let max_br: u32 = if quality == 2 { 6_000_000 } else { 14_000_000 }
+                                        let min_br: u32 = if quality == 2 { 1_000_000 } else { 2_000_000 }
+                                        let max_br: u32 = if quality == 2 { 6_000_000 } else { 8_000_000 }
                                         h264_bitrate = adapt_h264_bitrate(h264_bitrate, queue_ms, min_br, max_br)
                                     }
                                 }
@@ -1755,11 +1755,14 @@ priv fn serve_ws_session(
         // 2. BDP-adaptive pipelining (Little's Law) + monotonic steady frame clock:
         // sustains locked 60-120 FPS with 0 freezes across LAN, 4G, and 240 ms intercontinental WAN!
         let in_flight: u32 = if sent_video_id >= acked_video_id { sent_video_id - acked_video_id } else { 0 }
-        let max_in_flight: u32 = if h264_active && quality != 0 {
+        let max_in_flight: u32 = if quality == 0 {
+            // Keep lossless RAW tightly bounded to avoid multi-MB TCP bufferbloat & ping spikes.
+            2
+        } else if h264_active {
             compute_bdp_window(ewma_ack_ms, target_fps)
         } else {
             let w_alt = compute_bdp_window(ewma_ack_ms, target_fps) / 2
-            if w_alt < 2 { 2 } else if w_alt > 8 { 8 } else { w_alt }
+            if w_alt < 2 { 2 } else if w_alt > 6 { 6 } else { w_alt }
         }
         let ack_timeout_ms: u64 = if min_rtt_ms + 180 > 300 { min_rtt_ms + 180 } else { 300 }
         let ack_timed_out = last_video_send_ns == 0 || (now_loop > last_video_send_ns && (now_loop - last_video_send_ns) >= ack_timeout_ms * 1_000_000)

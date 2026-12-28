@@ -1808,6 +1808,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     @Override public void onResize(int w, int h) { surfaceView.resizeBitmap(w, h); }
     @Override public void onTile(int x0, int y0, int tw, int th, int[] argb) { surfaceView.blitTile(x0, y0, tw, th, argb); }
+    @Override public void runTileBatch(Runnable decode) { surfaceView.runWithFrameLock(decode); }
     @Override public void onJpegRect(int x, int y, int w, int h, byte[] d, int o, int l) { surfaceView.blitJpegRect(x, y, d, o, l); }
     @Override public void onH264Frame(int w, int h, boolean isKey, byte[] d, int o, int l) { surfaceView.submitH264Frame(w, h, isKey, d, o, l); }
     @Override public void onFrameComplete(int w, int h, int d, int us, int b) { surfaceView.present(); }
@@ -1828,7 +1829,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     @Override
     public void onRequestKeyframe() {
         if (client != null && client.isConnected()) {
-            client.setQuality(qualityPreset);
+            client.requestKeyframe();
         }
     }
 
