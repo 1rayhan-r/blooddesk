@@ -191,8 +191,9 @@ static int dxgi_try_init(void) {
 
     D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
     D3D_FEATURE_LEVEL got_level;
+    // Host capture runs on a single thread; SINGLETHREADED avoids D3D11 immediate-context mutex per frame.
     HRESULT hr = D3D11CreateDevice(
-        NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+        NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_SINGLETHREADED,
         levels, 2, D3D11_SDK_VERSION,
         &g_d3d_dev, &got_level, &g_d3d_ctx);
     if (FAILED(hr) || !g_d3d_dev || !g_d3d_ctx) {
@@ -402,6 +403,21 @@ int32_t bd_win_dxgi_read_bgra(
             g_cur_saved = 0;
         }
         return -1;
+    }
+
+    // Pointer-only DWM update (LastPresentTime == 0): desktop pixels did NOT change — skip 19.8 MB GPU->CPU CopyResource!
+    if (g_dxgi_has_img && info.LastPresentTime.QuadPart == 0) {
+        IDXGIResource_Release(res);
+        IDXGIOutputDuplication_ReleaseFrame(g_dupl);
+        if (!force_read && !cur_moved) return 0;
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        hr = ID3D11DeviceContext_Map(g_d3d_ctx, (ID3D11Resource *)g_staging, 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr) || !mapped.pData) return -1;
+        int32_t rc = cb((const uint8_t *)mapped.pData, mapped.RowPitch, (uint32_t)g_dxgi_w, (uint32_t)g_dxgi_h, cur_x, cur_y, cur_vis, ud);
+        ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
+        s_last_cx = cur_x; s_last_cy = cur_y; s_last_cv = cur_vis;
+        if (cur_moved) g_bd_win_frame_gen++;
+        return rc >= 0 ? 1 : rc;
     }
 
     ID3D11Texture2D *tex = NULL;

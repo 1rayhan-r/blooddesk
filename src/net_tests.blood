@@ -92,10 +92,10 @@ test "bidirectional relay pair bridges bytes between two peer sockets" {
 }
 
 test "BDP pacing window and BBR queueing-delay bitrate adaptation" {
-    // LAN (5ms @ 60fps) -> minimum 8 frames; 240ms intercontinental WAN @ 60fps -> 19 frames (>14.4 BDP).
-    assert compute_bdp_window(5, 60) == 8
-    assert compute_bdp_window(60, 60) == 8
-    assert compute_bdp_window(240, 60) == 19
+    // LAN (5ms @ 60fps) -> tight 4-frame window (halves bufferbloat); 240ms WAN @ 60fps -> 18 frames (>14.4 BDP).
+    assert compute_bdp_window(5, 60) == 4
+    assert compute_bdp_window(60, 60) == 7
+    assert compute_bdp_window(240, 60) == 18
     assert compute_bdp_window(240, 120) == 28
 
     // Clean 240ms fiber (queue_ms == 4ms) ramps bitrate UP instead of falsely choking!

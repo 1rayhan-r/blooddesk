@@ -441,9 +441,13 @@ pub fn run_host(cfg: HostConfig) needs {
         "blooddesk://p/$direct_compact?id=$compact_id"
     }
     let qr_opt = blooddesk.qr.encode_qr(qr_uri)
-    let qr_term = match qr_opt {
-        .Some(q) => blooddesk.qr.render_qr_terminal(q, "  ")
-        .None => ""
+    let qr_term = if gui_ipc {
+        ""
+    } else {
+        match qr_opt {
+            .Some(q) => blooddesk.qr.render_qr_terminal(q, "  ")
+            .None => ""
+        }
     }
     let qr_svg = match qr_opt {
         .Some(q) => blooddesk.qr.render_qr_svg(q)
@@ -492,7 +496,7 @@ pub fn run_host(cfg: HostConfig) needs {
         let hdr_tag = if allow_hdr { " + HDR10" } else { "" }
         let banner = """
 ====================================================================
-  BloodDesk v3.1.5 LIVE (BloodRTC H.265/H.264${hdr_tag} + TWCC + FlexFEC-03 · 120 FPS)
+  BloodDesk v3.1.6 LIVE (BloodRTC H.265/H.264${hdr_tag} + TWCC + FlexFEC-03 · 120 FPS)
 --------------------------------------------------------------------
   Device ID   : $device_id_label (persistent)
   Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (GPU H.265/H.264${hdr_tag})
@@ -692,7 +696,7 @@ priv fn handle_bloodhttp_request(
             return
         }
         let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
-        let body = "{\"version\":\"3.1.5\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let body = "{\"version\":\"3.1.6\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
         let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
         let _ = send_bytes_quiet(fd, std.bytes.of_str(r200).view_of())
         return
@@ -1789,8 +1793,8 @@ priv fn serve_ws_session(
         if alive && sess.can_receive_frames() && can_send_video {
             let t0 = std.perf.now_ns()
             if h264_active && quality != 0 {
-                // Fast 1-pass direct DXGI BGRA -> NV12 -> GPU H.264 (zero 20 MB RGBA copy!).
-                let key_int: u32 = if rtc.ready { 300 } else { 180 }
+                // Fast 1-pass direct DXGI BGRA -> NV12 -> GPU H.264 (long GOP + instant KEY_REQ/PLI recovery eliminates periodic IDR spikes!).
+                let key_int: u32 = 600
                 let want_key = force_h264_key || h264_since_key >= key_int
                 let (n1, f1) = blooddesk.platform.DeskPlatform.h264_capture_and_encode(
                     want_key,
@@ -2032,12 +2036,12 @@ priv fn serve_ws_session(
 }
 
 /// Computes the Bandwidth-Delay Product (BDP) in-flight frame window (Little's Law)
-/// so high-RTT intercontinental WAN links sustain full 60-120 FPS without stalling.
+/// so LAN/Wi-Fi stays ultra-low-latency (min 4 frames) while 240 ms WAN sustains full 60-120 FPS.
 pub fn compute_bdp_window(rtt_ms: u64, target_fps: u32) -> u32 {
     let fps: u64 = if target_fps < 5 { 60 } else { target_fps.to_u64() }
-    let bdp = (rtt_ms * fps) / 1000 + 5
-    if bdp < 8 {
-        8
+    let bdp = (rtt_ms * fps) / 1000 + 4
+    if bdp < 4 {
+        4
     } else if bdp > 28 {
         28
     } else {

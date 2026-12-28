@@ -247,7 +247,7 @@ static int try_activate_mft(IMFActivate *act, int is_hevc, int is_hdr10, uint32_
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMaxBitRate, &v);
         v.vt = VT_UI4; v.ulVal = (ULONG)(bitrate >> 2);
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonBufferSize, &v);
-        v.vt = VT_UI4; v.ulVal = (ULONG)(fps * 2u);
+        v.vt = VT_UI4; v.ulVal = (ULONG)(fps * 10u);
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncMPVGOPSize, &v);
     }
 

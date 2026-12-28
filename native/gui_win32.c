@@ -19,6 +19,15 @@
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
+#endif
 
 // ---- Quiet Obsidian Graphite Ramp + Single Blood Crimson Accent (unslop darkroom craft) ----
 #define C_BG          0x0B0C0Eu
@@ -27,7 +36,8 @@
 #define C_SURFACE_HI  0x1E2029u
 #define C_SURFACE_PR  0x252833u
 #define C_BORDER      0x21232Cu
-#define C_BORDER_HI   0x313441u
+#define C_BORDER_HI   0x323644u
+#define C_FOCUS       0x9E1934u
 #define C_TEXT        0xF2F3F5u
 #define C_SEC         0x9B9FABu
 #define C_MUTED       0x666A77u
@@ -45,7 +55,7 @@
 #define WM_UPD_READY    (WM_USER + 3)
 #define WM_UPD_DONE     (WM_USER + 4)
 
-#define BD_CUR_VERSION  "3.1.5"
+#define BD_CUR_VERSION  "3.1.6"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 // ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
@@ -100,12 +110,12 @@ typedef struct {
 
 static const LangPack LANGS[LANG_COUNT] = {
     // 0: Español
-    { "ES", "En sesión", "En línea · 4G", "Tailscale P2P", "Conectando...", "Listo",
-      "Cargando QR...", "Escanea desde BloodDesk Android", "Copiar código de acceso", "Nuevo",
-      "Conectar a otro PC", "Pega el código de acceso o IP...", "Conectar",
+    { "ES", "En sesión", "En línea · 4G", "Tailscale P2P", "Iniciando...", "Listo · Wi-Fi",
+      "Generando QR...", "Escanea desde BloodDesk Android", "Copiar código de acceso", "Nuevo",
+      "Conectar a otro PC", "Pega el código de acceso o IP", "Conectar",
       "Acceso fijo sin asistencia", "Activa", "Desactivada",
-      "Contraseña permanente (mín. 4)...", "Guardar", "Quitar", "Iniciar con Windows",
-      "Recientes", "Aquí aparecerán los equipos a los que te conectes.",
+      "Contraseña permanente (mín. 4)", "Guardar", "Quitar", "Iniciar con Windows",
+      "Recientes", "Los equipos a los que te conectes aparecerán aquí",
       "Abrir visor web", "Copiar enlace", "Copiar Tailscale",
       "Código copiado", "ID permanente copiado", "PIN actualizado", "Enlace copiado",
       "Código Tailscale copiado", "Pega un código de acceso", "Abriendo sesión...",
@@ -113,12 +123,12 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Inicio con Windows activado", "Inicio con Windows desactivado", "Modo %d FPS activado", "PC Remoto",
       "Actualizar %s", "Actualizando...", "Abriendo página de descarga..." },
     // 1: English
-    { "EN", "In session", "Online · 4G", "Tailscale P2P", "Connecting...", "Ready",
-      "Loading QR...", "Scan with BloodDesk Android", "Copy access code", "New",
-      "Connect to another PC", "Paste access code or IP...", "Connect",
+    { "EN", "In session", "Online · 4G", "Tailscale P2P", "Starting...", "Ready · Wi-Fi",
+      "Generating QR...", "Scan with BloodDesk Android", "Copy access code", "New",
+      "Connect to another PC", "Paste access code or IP", "Connect",
       "Unattended persistent access", "Active", "Off",
-      "Permanent password (min 4)...", "Save", "Clear", "Start with Windows",
-      "Recent", "Computers you connect to will appear here.",
+      "Permanent password (min 4)", "Save", "Clear", "Start with Windows",
+      "Recent", "Computers you connect to will appear here",
       "Open web viewer", "Copy link", "Copy Tailscale",
       "Code copied", "Permanent ID copied", "PIN refreshed", "Link copied",
       "Tailscale code copied", "Paste an access code", "Opening session...",
@@ -272,8 +282,10 @@ typedef enum {
     ACT_NONE = 0,
     ACT_COPY_CODE,
     ACT_COPY_ID,
+    ACT_COPY_PIN,
     ACT_REGEN_PIN,
-    ACT_TOGGLE_FPS,
+    ACT_FPS_60,
+    ACT_FPS_120,
     ACT_CYCLE_LANG,
     ACT_CONNECT,
     ACT_SAVE_PASS,
@@ -317,6 +329,9 @@ typedef struct {
     int hit_count;
     ActionId hover_id;
     ActionId press_id;
+    int tracking_mouse;
+    int focus_ctrl; // 0=none, 1=remote, 2=pass
+    int fast_poll;
 
     int lang;
     int target_fps;
@@ -328,6 +343,7 @@ typedef struct {
     int wan_ready;
     int wan_connecting;
     int wan_registered;
+    int wan_restart_pending;
     int viewer_connected;
     int host_running;
 
@@ -465,6 +481,88 @@ static void fill_circle(float cx, float cy, float rad, uint32_t col) {
             }
         }
     }
+}
+
+// Anti-aliased line segment & crisp 1.25px vector icons drawn directly onto our 32-bit DIB.
+static void draw_line_aa(float x0, float y0, float x1, float y1, float thick, uint32_t col) {
+    float dx = x1 - x0, dy = y1 - y0;
+    float len2 = dx * dx + dy * dy;
+    float half = thick * 0.5f;
+    int bx0 = (int)floorf((x0 < x1 ? x0 : x1) - half - 1.0f);
+    int by0 = (int)floorf((y0 < y1 ? y0 : y1) - half - 1.0f);
+    int bx1 = (int)ceilf((x0 > x1 ? x0 : x1) + half + 1.0f);
+    int by1 = (int)ceilf((y0 > y1 ? y0 : y1) + half + 1.0f);
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > g_app.w) bx1 = g_app.w;
+    if (by1 > g_app.h) by1 = g_app.h;
+    for (int py = by0; py < by1; py++) {
+        uint32_t *row = g_app.px + (size_t)py * (size_t)g_app.w;
+        float fy = (float)py + 0.5f;
+        for (int px = bx0; px < bx1; px++) {
+            float fx = (float)px + 0.5f;
+            float t = len2 > 0.0001f ? (((fx - x0) * dx + (fy - y0) * dy) / len2) : 0.0f;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            float cx = x0 + t * dx, cy = y0 + t * dy;
+            float dist = sqrtf((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy)) - half;
+            if (dist < 0.7f) {
+                float cov = 0.5f - dist;
+                if (cov > 1.0f) cov = 1.0f;
+                if (cov > 0.0f) blend_px(&row[px], col, cov);
+            }
+        }
+    }
+}
+
+static void stroke_rect_aa(float x, float y, float w, float h, float t, uint32_t col) {
+    draw_line_aa(x, y, x + w, y, t, col);
+    draw_line_aa(x + w, y, x + w, y + h, t, col);
+    draw_line_aa(x + w, y + h, x, y + h, t, col);
+    draw_line_aa(x, y + h, x, y, t, col);
+}
+
+static void draw_icon_copy(float cx, float cy, float s, uint32_t col) {
+    float t = 1.25f * g_app.dpi;
+    stroke_rect_aa(cx - s * 0.25f, cy - s * 0.25f, s * 0.72f, s * 0.78f, t, col);
+    draw_line_aa(cx - s * 0.52f, cy - s * 0.52f, cx + s * 0.16f, cy - s * 0.52f, t, col);
+    draw_line_aa(cx - s * 0.52f, cy - s * 0.52f, cx - s * 0.52f, cy + s * 0.22f, t, col);
+}
+
+static void draw_icon_globe(float cx, float cy, float s, uint32_t col) {
+    float t = 1.25f * g_app.dpi;
+    stroke_rect_aa(cx - s * 0.50f, cy - s * 0.42f, s, s * 0.84f, t, col);
+    draw_line_aa(cx - s * 0.50f, cy - s * 0.12f, cx + s * 0.50f, cy - s * 0.12f, t, col);
+}
+
+static void draw_icon_link(float cx, float cy, float s, uint32_t col) {
+    float t = 1.25f * g_app.dpi;
+    draw_line_aa(cx - s * 0.45f, cy + s * 0.18f, cx - s * 0.05f, cy - s * 0.22f, t, col);
+    draw_line_aa(cx + s * 0.05f, cy + s * 0.22f, cx + s * 0.45f, cy - s * 0.18f, t, col);
+    draw_line_aa(cx - s * 0.22f, cy + s * 0.02f, cx + s * 0.22f, cy - s * 0.02f, t, col);
+}
+
+static void draw_icon_clock(float cx, float cy, float r, uint32_t col) {
+    float t = 1.25f * g_app.dpi;
+    for (int i = 0; i < 16; i++) {
+        float a0 = (float)i * (6.2831853f / 16.0f);
+        float a1 = (float)(i + 1) * (6.2831853f / 16.0f);
+        draw_line_aa(cx + cosf(a0) * r, cy + sinf(a0) * r, cx + cosf(a1) * r, cy + sinf(a1) * r, t, col);
+    }
+    draw_line_aa(cx, cy, cx, cy - r * 0.52f, t, col);
+    draw_line_aa(cx, cy, cx + r * 0.42f, cy + r * 0.18f, t, col);
+}
+
+static int measure_text_utf8(const char *utf8, HFONT f) {
+    if (!utf8 || !utf8[0]) return 0;
+    wchar_t wbuf[256];
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, 256);
+    if (n <= 1) return 0;
+    HFONT old = (HFONT)SelectObject(g_app.mem_dc, f);
+    SIZE sz = {0, 0};
+    GetTextExtentPoint32W(g_app.mem_dc, wbuf, n - 1, &sz);
+    SelectObject(g_app.mem_dc, old);
+    return sz.cx;
 }
 
 // Real anti-aliased toggle switch (replaces clunky ASCII circle buttons).
@@ -995,11 +1093,13 @@ static DWORD WINAPI download_cf_thread(LPVOID param) {
     return 0;
 }
 
-static int dns_a_live(const char *host, uint32_t dns_ip_be) {
+static int dns_a_live(const char *host, uint32_t dns_ip_be, int recursive) {
     uint8_t pkt[256];
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0xBD; pkt[1] = 0x01;
-    pkt[2] = 0x01; pkt[3] = 0x00;
+    // RD=0 for direct authoritative Cloudflare NS probes (zero 60s negative-cache poisoning!).
+    pkt[2] = recursive ? 0x01 : 0x00;
+    pkt[3] = 0x00;
     pkt[4] = 0x00; pkt[5] = 0x01;
     int pos = 12;
     const char *p = host;
@@ -1019,7 +1119,7 @@ static int dns_a_live(const char *host, uint32_t dns_ip_be) {
 
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return 0;
-    DWORD tv = 1200;
+    DWORD tv = 900;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
@@ -1045,19 +1145,30 @@ static DWORD WINAPI wait_wan_dns_thread(LPVOID param) {
     WSADATA wsa;
     int wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
     int resolved = 0;
-    // Wait 8s BEFORE the first recursive lookup so trycloudflare.com publishes before 1.1.1.1 caches a 60s NXDOMAIN!
-    Sleep(8000);
-    for (int i = 0; i < 18; i++) {
+    // Direct non-recursive (RD=0) probes against trycloudflare.com authoritative NS
+    // (kevin.ns.cloudflare.com = 172.64.33.191, marjory.ns.cloudflare.com = 108.162.192.193):
+    // detects DNS publication in ~1.5-4s with ZERO 60s recursive NXDOMAIN negative-cache poisoning!
+    Sleep(500);
+    int auth_live = 0;
+    for (int i = 0; i < 12 && !auth_live; i++) {
         if (!IsWindow(target) || g_app.wan_host[0] == '\0' || strcmp(g_app.wan_host, host) != 0) break;
-        if (wsa_ok && (dns_a_live(host, htonl(0x01010101u))
-                || dns_a_live(host, htonl(0x08080808u))
-                || dns_a_live(host, htonl(0x09090909u)))) {
-            resolved = 1;
-            Sleep(1200);
+        if (wsa_ok && (dns_a_live(host, htonl(0xAC4021BFu), 0) || dns_a_live(host, htonl(0x6CA2C0C1u), 0))) {
+            auth_live = 1;
             break;
         }
-        // Poll every 5s up to ~98s total (outlasts Cloudflare's 60s negative SOA cache TTL cleanly!).
-        Sleep(5000);
+        Sleep(1000);
+    }
+    // Verify via public recursive resolvers (warm-up caches positive A record cleanly once authoritative is live!).
+    for (int i = 0; i < 15; i++) {
+        if (!IsWindow(target) || g_app.wan_host[0] == '\0' || strcmp(g_app.wan_host, host) != 0) break;
+        if (wsa_ok && (dns_a_live(host, htonl(0x01010101u), 1)
+                || dns_a_live(host, htonl(0x08080808u), 1)
+                || dns_a_live(host, htonl(0x09090909u), 1))) {
+            resolved = 1;
+            Sleep(400);
+            break;
+        }
+        Sleep(auth_live ? 1200 : 4000);
     }
     if (wsa_ok) WSACleanup();
     if (IsWindow(target) && strcmp(g_app.wan_host, host) == 0) {
@@ -1280,12 +1391,20 @@ static void handle_host_line(const char *line) {
             if (!bar) break;
             p = bar + 1;
         }
+        if (g_app.fast_poll && g_app.qr_size > 0) {
+            g_app.fast_poll = 0;
+            SetTimer(g_app.hwnd, ID_TIMER_POLL, 60, NULL);
+        }
         InvalidateRect(g_app.hwnd, NULL, FALSE);
     } else if (strstr(line, "Viewer authenticated")) {
         g_app.viewer_connected = 1;
         InvalidateRect(g_app.hwnd, NULL, FALSE);
     } else if (strstr(line, "Viewer disconnected")) {
         g_app.viewer_connected = 0;
+        if (g_app.wan_restart_pending) {
+            g_app.wan_restart_pending = 0;
+            start_host_process();
+        }
         InvalidateRect(g_app.hwnd, NULL, FALSE);
     }
 }
@@ -1503,25 +1622,32 @@ static void paint_app(HDC hdc) {
 
     draw_wordmark(sx, dp(20), dp(28));
 
+    // Instant Wi-Fi ready feedback (<300 ms once qr_size > 0) + flush right-aligned live status dot
     int has_ts = g_app.ts_ip[0] != '\0';
+    int qr_live = g_app.qr_size > 0;
     uint32_t dot_c = g_app.viewer_connected ? C_CRIMSON_HI
-        : (has_ts ? C_EMERALD : (g_app.wan_ready ? C_EMERALD : (g_app.wan_connecting ? C_AMBER : C_EMERALD)));
+        : (qr_live ? C_EMERALD : C_AMBER);
     const char *st_txt = g_app.viewer_connected ? lp->st_session
-        : (has_ts && !g_app.wan_ready ? lp->st_ts
-        : (g_app.wan_ready ? lp->st_online : (g_app.wan_connecting ? lp->st_conn : lp->st_ready)));
+        : (g_app.wan_ready ? lp->st_online
+        : (has_ts ? lp->st_ts : (qr_live ? lp->st_ready : lp->st_conn)));
 
-    int st_w = dp(104);
-    int st_x = sx + sw - st_w;
-    fill_circle((float)(st_x + dp(5)), (float)dp(34), (float)dp(3.5f), dot_c);
-    draw_text_utf8(st_txt, st_x + dp(14), dp(22), st_w - dp(14), dp(24), g_app.f_small, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    int st_tw = measure_text_utf8(st_txt, g_app.f_small);
+    if (st_tw > dp(128)) st_tw = dp(128);
+    int st_tx = sx + sw - st_tw;
+    fill_circle((float)(st_tx - dp(8)), (float)dp(34), (float)dp(3.5f), dot_c);
+    draw_text_utf8(st_txt, st_tx, dp(22), st_tw + dp(2), dp(24), g_app.f_small, C_SEC, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Crisp pure-white QR centerpiece (zero HUD corner brackets, zero glow)
-    int qr_box = dp(188);
+    // Precision darkroom QR instrument frame (nested 12px outer card -> 8px ivory QR tray)
+    int card_y = dp(64);
+    int card_h = dp(224);
+    fill_round_rect(sx, card_y, sw, card_h, (float)dp(12), C_SURFACE, C_BORDER);
+
+    int qr_box = dp(172);
     int qr_x = sx + (sw - qr_box) / 2;
-    int qr_y = dp(68);
-    fill_round_rect(qr_x, qr_y, qr_box, qr_box, (float)dp(10), 0xF7F7F8u, C_BORDER_HI);
+    int qr_y = card_y + dp(14);
+    fill_round_rect(qr_x, qr_y, qr_box, qr_box, (float)dp(8), 0xF4F5F7u, 0xF4F5F7u);
     if (g_app.qr_size > 0) {
-        int quiet_pad = dp(12);
+        int quiet_pad = dp(10);
         int inner = qr_box - quiet_pad * 2;
         int mod_px = inner / g_app.qr_size;
         if (mod_px < 1) mod_px = 1;
@@ -1538,35 +1664,75 @@ static void paint_app(HDC hdc) {
     } else {
         draw_text_utf8(lp->qr_loading, qr_x, qr_y, qr_box, qr_box, g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
+    draw_text_utf8(lp->scan_hint, sx + dp(8), qr_y + qr_box + dp(10), sw - dp(16), dp(18),
+        g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    draw_text_utf8(lp->scan_hint, sx, qr_y + qr_box + dp(12), sw, dp(20), g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    // Full-width copy code control
-    int copy_y = qr_y + qr_box + dp(40);
-    draw_button(sx, copy_y, sw, dp(36), lp->copy_code, ACT_COPY_CODE, 0, g_app.f_body);
+    // Full-width Copy Access Code control with crisp 1.25px vector icon
+    int copy_y = card_y + card_h + dp(12);
+    {
+        int hov = (g_app.hover_id == ACT_COPY_CODE);
+        int prs = (g_app.press_id == ACT_COPY_CODE);
+        uint32_t bg = prs ? C_SURFACE_PR : (hov ? C_SURFACE_HI : C_SURFACE);
+        uint32_t bd = hov ? C_BORDER_HI : C_BORDER;
+        fill_round_rect(sx, copy_y, sw, dp(36), (float)dp(9), bg, bd);
+        int tw = measure_text_utf8(lp->copy_code, g_app.f_body);
+        int total_w = dp(18) + tw;
+        int ix = sx + (sw - total_w) / 2 + dp(6);
+        draw_icon_copy((float)ix, (float)(copy_y + dp(18)), (float)dp(11), hov ? C_TEXT : C_SEC);
+        draw_text_utf8(lp->copy_code, ix + dp(12), copy_y, tw + dp(6), dp(36), g_app.f_body, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        add_hit(sx, copy_y, sw, dp(36), ACT_COPY_CODE);
+    }
 
     // Structured tabular spec rows (strict 4px grid, aligned columns)
-    int meta_y = copy_y + dp(52);
+    int meta_y = copy_y + dp(48);
     fill_rect(sx, meta_y, sw, 1, C_BORDER);
 
-    int r1_y = meta_y + dp(12);
-    draw_text_utf8("ID", sx, r1_y, dp(48), dp(24), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text_utf8(g_app.device_id[0] ? g_app.device_id : "--- --- ---", sx + dp(48), r1_y, sw - dp(48), dp(24),
+    int r1_y = meta_y + dp(10);
+    if (g_app.hover_id == ACT_COPY_ID) fill_round_rect(sx - dp(6), r1_y, sw + dp(12), dp(26), (float)dp(6), C_SURFACE, C_SURFACE);
+    draw_text_utf8("ID", sx, r1_y, dp(48), dp(26), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(g_app.device_id[0] ? g_app.device_id : "--- --- ---", sx + dp(48), r1_y, sw - dp(48), dp(26),
         g_app.f_mono, (g_app.hover_id == ACT_COPY_ID) ? 0xFFFFFFu : C_TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    add_hit(sx, r1_y, sw, dp(24), ACT_COPY_ID);
+    add_hit(sx, r1_y, sw, dp(26), ACT_COPY_ID);
 
-    int r2_y = r1_y + dp(32);
-    draw_text_utf8("PIN", sx, r2_y, dp(48), dp(24), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text_utf8(g_app.pin[0] ? g_app.pin : "------", sx + dp(48), r2_y, sw - dp(112), dp(24),
-        g_app.f_mono, C_TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    draw_button(sx + sw - dp(56), r2_y, dp(56), dp(24), lp->new_pin, ACT_REGEN_PIN, 0, g_app.f_small);
+    int r2_y = r1_y + dp(30);
+    char pin_fmt[24];
+    if (strlen(g_app.pin) == 6) {
+        snprintf(pin_fmt, sizeof(pin_fmt), "%.3s %.3s", g_app.pin, g_app.pin + 3);
+    } else {
+        snprintf(pin_fmt, sizeof(pin_fmt), "%s", g_app.pin[0] ? g_app.pin : "--- ---");
+    }
+    if (g_app.hover_id == ACT_COPY_PIN) fill_round_rect(sx - dp(6), r2_y, sw - dp(58), dp(26), (float)dp(6), C_SURFACE, C_SURFACE);
+    draw_text_utf8("PIN", sx, r2_y, dp(48), dp(26), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(pin_fmt, sx + dp(48), r2_y, sw - dp(112), dp(26),
+        g_app.f_mono, (g_app.hover_id == ACT_COPY_PIN) ? 0xFFFFFFu : C_TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    add_hit(sx, r2_y, sw - dp(60), dp(26), ACT_COPY_PIN);
+    draw_button(sx + sw - dp(54), r2_y + dp(1), dp(54), dp(24), lp->new_pin, ACT_REGEN_PIN, 0, g_app.f_small);
 
-    int r3_y = r2_y + dp(32);
-    char fps_lbl[32];
-    snprintf(fps_lbl, sizeof(fps_lbl), "UDP \xC2\xB7 %d FPS", g_app.target_fps);
-    draw_text_utf8("Stream", sx, r3_y, dp(64), dp(24), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_button(sx + sw - dp(104), r3_y, dp(104), dp(24), fps_lbl, ACT_TOGGLE_FPS,
-        g_app.target_fps >= 120 ? 1 : 0, g_app.f_small);
+    // Tactile 2-segment [ 60 | 120 ] Hz stream control
+    int r3_y = r2_y + dp(30);
+    draw_text_utf8("FPS", sx, r3_y, dp(56), dp(26), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    int seg_w = dp(104), seg_h = dp(24);
+    int seg_x = sx + sw - seg_w;
+    int seg_y = r3_y + dp(1);
+    fill_round_rect(seg_x, seg_y, seg_w, seg_h, (float)dp(7), C_BG, C_BORDER);
+    int is_120 = (g_app.target_fps >= 120);
+    int h60 = (g_app.hover_id == ACT_FPS_60), h120 = (g_app.hover_id == ACT_FPS_120);
+    if (!is_120) fill_round_rect(seg_x + dp(2), seg_y + dp(2), seg_w / 2 - dp(2), seg_h - dp(4), (float)dp(5), C_SURFACE_HI, C_BORDER_HI);
+    else if (h60) fill_round_rect(seg_x + dp(2), seg_y + dp(2), seg_w / 2 - dp(2), seg_h - dp(4), (float)dp(5), C_SURFACE, C_SURFACE);
+    if (is_120) fill_round_rect(seg_x + seg_w / 2, seg_y + dp(2), seg_w / 2 - dp(2), seg_h - dp(4), (float)dp(5), C_CRIMSON, C_CRIMSON);
+    else if (h120) fill_round_rect(seg_x + seg_w / 2, seg_y + dp(2), seg_w / 2 - dp(2), seg_h - dp(4), (float)dp(5), C_SURFACE, C_SURFACE);
+    draw_text_utf8("60", seg_x, seg_y, seg_w / 2, seg_h, g_app.f_small, !is_120 ? C_TEXT : C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8("120", seg_x + seg_w / 2, seg_y, seg_w / 2, seg_h, g_app.f_small, is_120 ? 0xFFFFFFu : C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    add_hit(seg_x, seg_y, seg_w / 2, seg_h, ACT_FPS_60);
+    add_hit(seg_x + seg_w / 2, seg_y, seg_w / 2, seg_h, ACT_FPS_120);
+
+    // Quiet darkroom footer anchored to sidebar bottom
+    {
+        char foot[64];
+        snprintf(foot, sizeof(foot), "v%s \xC2\xB7 E2EE X25519%s",
+            BD_CUR_VERSION, (!g_app.wan_ready && g_app.wan_connecting) ? " \xC2\xB7 4G..." : "");
+        draw_text_utf8(foot, sx, H - dp(28), sw, dp(18), g_app.f_mono_sm, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
 
     // ==================== RIGHT PANEL: CONNECT + ACCESS + RECENTS ====================
     int mx = sb_w + dp(28);
@@ -1590,35 +1756,57 @@ static void paint_app(HDC hdc) {
     snprintf(lang_lbl, sizeof(lang_lbl), "%s \xE2\x96\xBE", lp->code);
     draw_button(mx + mw - dp(56), dp(22), dp(56), dp(28), lang_lbl, ACT_CYCLE_LANG, 0, g_app.f_small);
 
-    // Primary connect input + single crimson CTA
+    // Primary connect input (with live focus hairline!) + single crimson CTA
     int btn_w = dp(104);
     int inp_w = mw - btn_w - dp(12);
-    fill_round_rect(mx, dp(64), inp_w, dp(40), (float)dp(8), C_SURFACE, C_BORDER_HI);
+    fill_round_rect(mx, dp(64), inp_w, dp(40), (float)dp(8), C_SURFACE, (g_app.focus_ctrl == 1) ? C_FOCUS : C_BORDER_HI);
     draw_button(mx + inp_w + dp(12), dp(64), btn_w, dp(40), lp->connect_btn, ACT_CONNECT, 1, g_app.f_body);
 
-    // Inline subtle session actions flush left under Connect (strict mx alignment)
+    // Secondary session utilities with subtle 1.25px vector icons
     int ql_y = dp(114);
-    draw_button(mx, ql_y, dp(128), dp(28), lp->open_web, ACT_OPEN_WEB, 0, g_app.f_small);
-    draw_button(mx + dp(136), ql_y, dp(112), dp(28), lp->copy_link, ACT_COPY_URL, 0, g_app.f_small);
-    if (has_ts) {
-        char ts_btn[80];
-        snprintf(ts_btn, sizeof(ts_btn), "Tailscale (%s)", g_app.ts_ip);
-        draw_button(mx + dp(256), ql_y, mw - dp(256), dp(28), ts_btn, ACT_COPY_TS, 0, g_app.f_small);
+    {
+        int w1 = dp(138), w2 = dp(118);
+        int h1 = (g_app.hover_id == ACT_OPEN_WEB), p1 = (g_app.press_id == ACT_OPEN_WEB);
+        fill_round_rect(mx, ql_y, w1, dp(28), (float)dp(7), p1 ? C_SURFACE_PR : (h1 ? C_SURFACE_HI : C_SURFACE), h1 ? C_BORDER_HI : C_BORDER);
+        draw_icon_globe((float)(mx + dp(15)), (float)(ql_y + dp(14)), (float)dp(10), h1 ? C_TEXT : C_SEC);
+        draw_text_utf8(lp->open_web, mx + dp(26), ql_y, w1 - dp(32), dp(28), g_app.f_small, h1 ? C_TEXT : C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        add_hit(mx, ql_y, w1, dp(28), ACT_OPEN_WEB);
+
+        int x2 = mx + w1 + dp(8);
+        int h2 = (g_app.hover_id == ACT_COPY_URL), p2 = (g_app.press_id == ACT_COPY_URL);
+        fill_round_rect(x2, ql_y, w2, dp(28), (float)dp(7), p2 ? C_SURFACE_PR : (h2 ? C_SURFACE_HI : C_SURFACE), h2 ? C_BORDER_HI : C_BORDER);
+        draw_icon_link((float)(x2 + dp(15)), (float)(ql_y + dp(14)), (float)dp(10), h2 ? C_TEXT : C_SEC);
+        draw_text_utf8(lp->copy_link, x2 + dp(26), ql_y, w2 - dp(32), dp(28), g_app.f_small, h2 ? C_TEXT : C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        add_hit(x2, ql_y, w2, dp(28), ACT_COPY_URL);
+
+        if (has_ts) {
+            int x3 = x2 + w2 + dp(8);
+            int w3 = mw - (x3 - mx);
+            if (w3 >= dp(90)) {
+                char ts_btn[80];
+                snprintf(ts_btn, sizeof(ts_btn), "Tailscale (%s)", g_app.ts_ip);
+                draw_button(x3, ql_y, w3, dp(28), ts_btn, ACT_COPY_TS, 0, g_app.f_small);
+            }
+        }
     }
 
-    // Hairline divider -> Flat Unattended Access section (zero nested card-inside-card)
+    // Hairline divider -> Flat Unattended Access section
     fill_rect(mx, dp(156), mw, 1, C_BORDER);
 
     int uy = dp(170);
-    draw_text_utf8(lp->unatt_title, mx, uy, mw - dp(96), dp(24), g_app.f_h2, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text_utf8(g_app.has_unattended ? lp->unatt_active : lp->unatt_off,
-        mx + mw - dp(96), uy, dp(96), dp(24), g_app.f_small,
-        g_app.has_unattended ? C_EMERALD : C_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(lp->unatt_title, mx, uy, mw - dp(104), dp(24), g_app.f_h2, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    {
+        const char *ust = g_app.has_unattended ? lp->unatt_active : lp->unatt_off;
+        int utw = measure_text_utf8(ust, g_app.f_small);
+        int utx = mx + mw - utw;
+        fill_circle((float)(utx - dp(7)), (float)(uy + dp(12)), (float)dp(3), g_app.has_unattended ? C_EMERALD : C_MUTED);
+        draw_text_utf8(ust, utx, uy, utw + dp(2), dp(24), g_app.f_small, g_app.has_unattended ? C_EMERALD : C_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
 
     int py = dp(204);
     int right_btns = g_app.has_unattended ? dp(156) : dp(88);
     int pw = mw - right_btns - dp(12);
-    fill_round_rect(mx, py, pw, dp(36), (float)dp(8), C_SURFACE, C_BORDER_HI);
+    fill_round_rect(mx, py, pw, dp(36), (float)dp(8), C_SURFACE, (g_app.focus_ctrl == 2) ? C_FOCUS : C_BORDER_HI);
     if (g_app.has_unattended) {
         draw_button(mx + pw + dp(12), py, dp(84), dp(36), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
         draw_button(mx + pw + dp(104), py, dp(52), dp(36), lp->clear_btn, ACT_CLEAR_PASS, 2, g_app.f_small);
@@ -1638,27 +1826,38 @@ static void paint_app(HDC hdc) {
     fill_rect(mx, dp(296), mw, 1, C_BORDER);
 
     int ry = dp(310);
-    draw_text_utf8(lp->recents_title, mx, ry, mw, dp(24), g_app.f_h2, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(lp->recents_title, mx, ry, mw, dp(24), g_app.f_h2, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     int cy = dp(342);
     if (g_app.recent_count == 0) {
-        draw_text_utf8(lp->recents_empty, mx, cy + dp(4), mw, dp(24), g_app.f_body, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        int well_h = H - cy - dp(24);
+        if (well_h > dp(116)) well_h = dp(116);
+        if (well_h < dp(68)) well_h = dp(68);
+        fill_round_rect(mx, cy, mw, well_h, (float)dp(10), C_SIDEBAR, C_BORDER);
+        draw_icon_clock((float)(mx + mw / 2), (float)(cy + well_h / 2 - dp(12)), (float)dp(9), C_MUTED);
+        draw_text_utf8(lp->recents_empty, mx + dp(16), cy + well_h / 2 + dp(4), mw - dp(32), dp(22),
+            g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else {
         for (int i = 0; i < g_app.recent_count && cy + dp(44) <= H - dp(20); i++) {
             int row_hov = (g_app.hover_id == (ActionId)(ACT_RECENT_BASE + i));
-            fill_round_rect(mx, cy, mw, dp(42), (float)dp(8), row_hov ? C_SURFACE : C_SIDEBAR, C_BORDER);
+            fill_round_rect(mx, cy, mw, dp(42), (float)dp(8), row_hov ? C_SURFACE : C_SIDEBAR, row_hov ? C_BORDER_HI : C_BORDER);
             draw_text_utf8(g_app.recents[i].code, mx + dp(12), cy, mw - dp(148), dp(42), g_app.f_mono_sm, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            draw_button(mx + mw - dp(124), cy + dp(7), dp(80), dp(28), lp->connect_btn, (ActionId)(ACT_RECENT_BASE + i), 0, g_app.f_small);
+            add_hit(mx, cy, mw - dp(40), dp(42), (ActionId)(ACT_RECENT_BASE + i));
+            draw_button(mx + mw - dp(124), cy + dp(7), dp(80), dp(28), lp->connect_btn, (ActionId)(ACT_RECENT_BASE + i), row_hov ? 1 : 0, g_app.f_small);
             draw_button(mx + mw - dp(36), cy + dp(7), dp(28), dp(28), "\xC3\x97", (ActionId)(ACT_RECENT_DEL_BASE + i), 2, g_app.f_body);
             cy += dp(48);
         }
     }
 
     if (g_app.toast_msg[0]) {
-        int tw = dp(248), th = dp(30);
+        int tw = measure_text_utf8(g_app.toast_msg, g_app.f_small) + dp(34);
+        if (tw < dp(156)) tw = dp(156);
+        if (tw > mw) tw = mw;
+        int th = dp(30);
         int ty = H - dp(44);
-        fill_round_rect(mx, ty, tw, th, (float)dp(8), C_SURFACE_HI, C_BORDER_HI);
-        draw_text_utf8(g_app.toast_msg, mx + dp(12), ty, tw - dp(24), th, g_app.f_small, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        fill_round_rect(mx + mw - tw, ty, tw, th, (float)dp(8), C_SURFACE_HI, C_BORDER_HI);
+        fill_circle((float)(mx + mw - tw + dp(12)), (float)(ty + th / 2), (float)dp(3), C_EMERALD);
+        draw_text_utf8(g_app.toast_msg, mx + mw - tw + dp(22), ty, tw - dp(30), th, g_app.f_small, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     BitBlt(hdc, 0, 0, W, H, g_app.mem_dc, 0, 0, SRCCOPY);
@@ -1680,17 +1879,23 @@ static void on_action(ActionId id) {
     } else if (id == ACT_COPY_ID && g_app.device_id[0]) {
         copy_to_clipboard(g_app.device_id);
         show_toast(lp->t_id_copied);
+    } else if (id == ACT_COPY_PIN && g_app.pin[0]) {
+        copy_to_clipboard(g_app.pin);
+        show_toast(lp->t_code_copied);
     } else if (id == ACT_REGEN_PIN) {
         gen_random_pin(g_app.pin);
         start_host_process();
         show_toast(lp->t_pin_updated);
-    } else if (id == ACT_TOGGLE_FPS) {
-        g_app.target_fps = (g_app.target_fps >= 120) ? 60 : 120;
-        save_config();
-        start_host_process();
-        char msg[64];
-        snprintf(msg, sizeof(msg), lp->t_fps_set, g_app.target_fps);
-        show_toast(msg);
+    } else if (id == ACT_FPS_60 || id == ACT_FPS_120) {
+        int want_fps = (id == ACT_FPS_120) ? 120 : 60;
+        if (g_app.target_fps != want_fps) {
+            g_app.target_fps = want_fps;
+            save_config();
+            start_host_process();
+            char msg[64];
+            snprintf(msg, sizeof(msg), lp->t_fps_set, g_app.target_fps);
+            show_toast(msg);
+        }
     } else if (id == ACT_CYCLE_LANG) {
         g_app.lang = (g_app.lang + 1) % LANG_COUNT;
         save_config();
@@ -1788,7 +1993,19 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetBkColor(edc, rgb_to_cref(C_SURFACE));
             return (LRESULT)g_app.edit_brush;
         }
+        case WM_COMMAND: {
+            int cid = LOWORD(wp), code = HIWORD(wp);
+            if ((cid == ID_EDIT_REMOTE || cid == ID_EDIT_PASS) && (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+                g_app.focus_ctrl = (code == EN_SETFOCUS) ? (cid == ID_EDIT_REMOTE ? 1 : 2) : 0;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
         case WM_MOUSEMOVE: {
+            if (!g_app.tracking_mouse) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                if (TrackMouseEvent(&tme)) g_app.tracking_mouse = 1;
+            }
             ActionId h = hit_test((short)LOWORD(lp), (short)HIWORD(lp));
             if (h != g_app.hover_id) {
                 g_app.hover_id = h;
@@ -1796,6 +2013,13 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_MOUSELEAVE:
+            g_app.tracking_mouse = 0;
+            if (g_app.hover_id != ACT_NONE) {
+                g_app.hover_id = ACT_NONE;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT && g_app.hover_id != ACT_NONE) {
                 SetCursor(LoadCursorA(NULL, IDC_HAND));
@@ -1827,7 +2051,12 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app.wan_connecting = 0;
             if (wp == 1) {
                 g_app.wan_ready = 1;
-                start_host_process();
+                // Never disconnect an active viewer who already scanned the instant Wi-Fi QR!
+                if (g_app.viewer_connected) {
+                    g_app.wan_restart_pending = 1;
+                } else {
+                    start_host_process();
+                }
             } else {
                 // Keep cloudflared alive and leave host on working LAN / Tailscale QR until DNS resolves.
                 g_app.wan_ready = 0;
@@ -1915,6 +2144,19 @@ int32_t bd_gui_run(int32_t auto_wan) {
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_app.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    COLORREF cap_col = rgb_to_cref(C_BG);
+    COLORREF bdr_col = rgb_to_cref(C_BORDER);
+    COLORREF txt_col = rgb_to_cref(C_SEC);
+    DwmSetWindowAttribute(g_app.hwnd, DWMWA_CAPTION_COLOR, &cap_col, sizeof(cap_col));
+    DwmSetWindowAttribute(g_app.hwnd, DWMWA_BORDER_COLOR, &bdr_col, sizeof(bdr_col));
+    DwmSetWindowAttribute(g_app.hwnd, DWMWA_TEXT_COLOR, &txt_col, sizeof(txt_col));
+
+    // Start host & internet tunnel BEFORE ShowWindow so QR arrives in ~250 ms!
+    cleanup_old_exe();
+    start_host_process();
+    start_internet_default();
+    g_app.fast_poll = 1;
+    SetTimer(g_app.hwnd, ID_TIMER_POLL, 25, NULL);
 
     g_app.app_icon = create_brand_icon(32);
     if (g_app.app_icon) {
@@ -1943,18 +2185,22 @@ int32_t bd_gui_run(int32_t auto_wan) {
     UpdateWindow(g_app.hwnd);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 
-    cleanup_old_exe();
-    start_host_process();
-    start_internet_default();
     HANDLE uth = CreateThread(NULL, 0, check_update_thread, (LPVOID)g_app.hwnd, 0, NULL);
     if (uth) CloseHandle(uth);
-    SetTimer(g_app.hwnd, ID_TIMER_POLL, 60, NULL);
 
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
-        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN) {
-            if (GetFocus() == g_app.edit_remote) { on_action(ACT_CONNECT); continue; }
-            if (GetFocus() == g_app.edit_pass) { on_action(ACT_SAVE_PASS); continue; }
+        if (m.message == WM_KEYDOWN) {
+            if (m.wParam == VK_RETURN) {
+                if (GetFocus() == g_app.edit_remote) { on_action(ACT_CONNECT); continue; }
+                if (GetFocus() == g_app.edit_pass) { on_action(ACT_SAVE_PASS); continue; }
+            } else if (m.wParam == VK_TAB) {
+                SetFocus(GetFocus() == g_app.edit_remote ? g_app.edit_pass : g_app.edit_remote);
+                continue;
+            } else if (m.wParam == VK_ESCAPE) {
+                SetFocus(g_app.hwnd);
+                continue;
+            }
         }
         TranslateMessage(&m);
         DispatchMessageW(&m);
