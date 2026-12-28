@@ -4,14 +4,14 @@
 
 <p align="center">
   <strong>Control your PC from any browser or phone — fast, private, and ridiculously light.</strong><br/>
-  Pure-Blood <strong>BloodRTC</strong> (WebRTC + <strong>2D Matrix FlexFEC-03</strong> + RTX) in a single <code>1.18 MiB</code> binary, plus a <code>165 KB</code> native Android app.<br/>
+  Pure-Blood <strong>BloodRTC</strong> (WebRTC + <strong>2D Matrix FlexFEC-03</strong> + RTX) in a single <code>1.19 MiB</code> binary, plus a <code>169 KB</code> native Android app.<br/>
   Works over Wi-Fi, 4G/5G, Tailscale, or your own relay — in <strong>8 languages</strong>.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-windows-x86_64.exe"><img src="https://img.shields.io/badge/Download_Windows-1.18_MiB-d9143a?style=for-the-badge" alt="Download Windows" /></a>
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-android.apk"><img src="https://img.shields.io/badge/Download_Android-165_KB-111319?style=for-the-badge" alt="Download Android APK" /></a>
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-linux-x86_64"><img src="https://img.shields.io/badge/Download_Linux-0.96_MiB-111319?style=for-the-badge" alt="Download Linux" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-windows-x86_64.exe"><img src="https://img.shields.io/badge/Download_Windows-1.19_MiB-d9143a?style=for-the-badge" alt="Download Windows" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-android.apk"><img src="https://img.shields.io/badge/Download_Android-169_KB-111319?style=for-the-badge" alt="Download Android APK" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-linux-x86_64"><img src="https://img.shields.io/badge/Download_Linux-0.99_MiB-111319?style=for-the-badge" alt="Download Linux" /></a>
   <a href="https://github.com/Dafenxz0/blooddesk/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-v2.0.0-111319?style=for-the-badge" alt="Release v2.0.0" /></a>
 </p>
 
@@ -23,7 +23,7 @@
 
 | 1. Open on your PC | 2. Open in Browser or Scan QR | 3. Control anything |
 | :--- | :--- | :--- |
-| Download and run [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-windows-x86_64.exe) (no installer). Your permanent 9-digit ID, QR code, and 4G/5G link appear instantly. | Open the link in **any browser** (zero install, automatic **BloodRTC WebRTC** over UDP with seamless WebSocket fallback) or scan with the `165 KB` [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-android.apk). | Locked **60/120 FPS** video at native `3440×1440`, zero freezes on lossy WAN, system audio, multi-monitor switching, clipboard sync, drag-and-drop files, and a **radial wheel + WASD game pad** on mobile. |
+| Download and run [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-windows-x86_64.exe) (no installer). Your permanent 9-digit ID, QR code, and 4G/5G link appear instantly. | Open the link in **any browser** (zero install, automatic **BloodRTC WebRTC** over UDP with seamless WebSocket fallback) or scan with the `169 KB` [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v2.0.0/blooddesk-android.apk). | Locked **60/120 FPS** video at native `3440×1440`, zero freezes on lossy WAN, system audio, multi-monitor switching, clipboard sync, drag-and-drop files, and a **radial wheel + WASD game pad** on mobile. |
 
 <p align="center">
   <img src="assets/blood-showcase.jpg" alt="BloodDesk on Desktop and Android" width="100%" />
@@ -44,11 +44,11 @@ Every number below was measured back-to-back on the **exact same Windows x64 PC*
 | **`240 ms` · `1.5%` loss (`0 ms` jitter)** | **`59.9` pres / `59.8` dec fps · `0 frz · 0 PLI`** (`p99 24.4 ms`, `max 54.5 ms`, `663` pkts dropped) | `33.5` pres / `48.0` dec fps · `13 frz` (`10` PLI, `p99 260.5 ms`, `max 745.4 ms`) | **BloodDesk** — **`1.8×` FPS · `0` freezes · `13.7×` tighter max gap** |
 | **`240 ms` · `1.5%` loss + `±10 ms` jitter** | **`58.9` pres / `59.1` dec fps · `0 frz`** (`p99 30.3 ms`, `max 66.6 ms`, `936` pkts dropped) | `11.8` pres / `19.0` dec fps · `30 frz` (`28` PLI, `p99 727.2 ms`, `max 1,890.9 ms`) | **BloodDesk** — **`5.0×` FPS · `0` freezes · `28.4×` tighter max gap** |
 | **`240 ms` · `2.0%` loss + `±12 ms` jitter** | **`59.7` pres / `59.8` dec fps · `0 frz · 0 PLI`** (`p99 24.4 ms`, **`max 42.4 ms`**, `1,299` pkts dropped) | `3.3` pres / `6.6` dec fps · `20 frz` (`29` PLI, `p99 2,854.7 ms`, `max 4,782.1 ms`) | **BloodDesk** — **`18.1×` FPS · `0` freezes · `112.8×` tighter max gap** |
-| **Native Mobile Client** | **`165 KB` pure-Java Android APK** (`BDU1` UDP + Cauchy GF(256) RS-FEC · `60.0 fps / 0 frz`, QR scanner, CS:GO radial wheel, holdable WASD + PS/2 scancodes) | Browser PWA only (no native Android app or hardware game pad) | **BloodDesk** — native `MediaCodec` + gaming UX |
+| **Native Mobile Client** | **`169 KB` pure-Java Android APK** (`BDU1` UDP + Cauchy GF(256) RS-FEC · `60.0 fps / 0 frz`, QR scanner, CS:GO radial wheel, holdable WASD + PS/2 scancodes) | Browser PWA only (no native Android app or hardware game pad) | **BloodDesk** — native `MediaCodec` + gaming UX |
 | **Idle Host RAM** *(headless, waiting)* | **`0.30 MB` RSS** (`3.46 MB` priv) · Win32 GUI `6.77 MB` RSS | `55.2 MB` RSS (`27.2–36.0 MB` priv) | **BloodDesk** — **`184×` less idle RSS (`8–10×` less priv)** |
 | **Active Streaming RAM** *(`3440×1440`)* | **`107.4–108.8 MB` RSS** (`185–195 MB` priv)* | `108.8–110.2 MB` RSS (`191.6–192.8 MB` priv)* | **Parity** (reclaims to `0.38 MB` RSS on disconnect) |
-| **Windows Desktop Footprint** | **`1.18 MiB`** (`1,232 KB`, **1 single portable `.exe`**, Web UI + WebRTC embedded) | `1.38 MiB` (`1,203 KB` `.exe` + `242 KB` `Web/` + `18 KB` `.com`) | **BloodDesk** — smaller &amp; zero extra files |
-| **Linux Desktop Footprint** | **`0.96 MiB`** single static-style binary (`< 1 MB`) | Linux host supported | **BloodDesk** — sub-1 MB binary |
+| **Windows Desktop Footprint** | **`1.19 MiB`** (`1,245,184 B`, **1 single portable `.exe`**, Web UI + WebRTC embedded) | `1.38 MiB` (`1,203 KB` `.exe` + `242 KB` `Web/` + `18 KB` `.com`) | **BloodDesk** — smaller &amp; zero extra files |
+| **Linux Desktop Footprint** | **`0.99 MiB`** (`1,038,200 B`) single static-style binary (`< 1 MiB`) | Linux host supported | **BloodDesk** — sub-1 MiB binary |
 | **Network Freedom** | **LAN · Tailscale P2P · Built-in Self-Hosted Relay (`blooddesk server`) · Instant 4G/5G Tunnel** | Tailscale required for remote WAN (+ LAN Direct) | **BloodDesk** — works with *or* without Tailscale |
 | **Auth &amp; Wire Security** | **DTLS 1.2 + `SRTP_AEAD_AES_256_GCM`** (browser) · **X25519 + AES-256-GCM + RFC 6479** (native) · Zero-plaintext SHA-256 CR + unattended password + lockout | DTLS/SRTP + Tailscale WireGuard | **Both strong** (BloodDesk adds unattended auth + lockout) |
 | **Languages &amp; Accessibility** | **8 languages** (`EN / ES / FR / DE / PT / IT / JA / ZH`) across Windows GUI, Web &amp; Android | English UI | **BloodDesk** |
@@ -89,7 +89,7 @@ Standard WebRTC remote desktops rely on **RFC 4588 `RTX` (NACK retransmissions)*
 - **Native OS / GPU / Audio / UI ([`native/`](native/))** — Zero-dependency C11:
   - **Windows:** Multi-monitor DXGI Desktop Duplication + persistent GDI fallback, 4-thread SSE2 BGRA→NV12 into MF GPU H.264, non-blocking UDP (`ws2_32`), CNG P-256 ECDSA (`bcrypt.lib`), WASAPI loopback audio (`24 kHz` IMA-ADPCM), PS/2 hardware scancodes, automatic clipboard sync (excluding password-manager clipboard formats), sandboxed file receiver (`Downloads/BloodDesk/`), and pure Win32 darkroom GUI (`6.77 MB` RSS).
   - **Linux:** Runtime `dlopen` X11 MIT-SHM + XTest input + POSIX UDP + runtime `dlopen` `libcrypto` P-256 + `xclip`/`wl-copy` clipboard (compiles cleanly with zero dev headers).
-- **Android Client ([`android/`](android/))** — Pure Java (`165 KB` APK, zero Gradle/AndroidX), hardware `MediaCodec` H.264 decoding onto `TextureView`, Cauchy GF(256) RS-FEC UDP receiver ([`BdkFec.java`](android/src/com/blooddesk/app/BdkFec.java)), RFC 6479 64-bit sliding anti-replay AES-256-GCM, `Camera2` + stripped ZXing QR scanner, `AudioTrack`, radial wheel, and multi-touch holdable WASD pad.
+- **Android Client ([`android/`](android/))** — Pure Java (`169 KB` APK, zero Gradle/AndroidX), hardware `MediaCodec` H.264 decoding onto `TextureView`, Cauchy GF(256) RS-FEC UDP receiver ([`BdkFec.java`](android/src/com/blooddesk/app/BdkFec.java)), RFC 6479 64-bit sliding anti-replay AES-256-GCM, `Camera2` + stripped ZXing QR scanner, `AudioTrack`, radial wheel, and multi-touch holdable WASD pad.
 
 </details>
 
@@ -113,7 +113,7 @@ blood check --all-errors && blood lint && blood test && blood build --release --
 ```
 
 ```powershell
-# Build & sign the 165 KB Android APK (also built automatically in GitHub Actions)
+# Build & sign the 169 KB Android APK (also built automatically in GitHub Actions)
 powershell -ExecutionPolicy Bypass -File android/build.ps1
 ```
 
