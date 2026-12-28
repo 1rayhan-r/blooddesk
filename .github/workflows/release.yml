@@ -108,7 +108,7 @@ jobs:
 
   build-macos:
     name: Build & Upload blooddesk-macos-arm64 (.dmg + binary)
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
