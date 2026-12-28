@@ -161,6 +161,11 @@ jobs:
           java-version: '17'
 
       - name: Run Android Self-Tests & Build APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           set -euo pipefail
           mkdir -p android/build/test android/build/gen android/build/obj android/build/zxing-qr android/build/dex
@@ -211,10 +216,22 @@ jobs:
           "$BT/d8" --min-api 24 --lib "$PLAT" --output android/build/dex android/build/all.jar
           (cd android/build/dex && jar uf ../unaligned.apk classes.dex)
           "$BT/zipalign" -f 4 android/build/unaligned.apk android/build/aligned.apk
-          keytool -genkeypair -v -keystore android/build/ci.keystore -storepass android -alias blooddesk \
-            -keypass android -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=BloodDesk CI,O=BloodDesk,C=US"
-          "$BT/apksigner" sign --ks android/build/ci.keystore --ks-pass pass:android \
-            --ks-key-alias blooddesk --key-pass pass:android --out blooddesk-android.apk android/build/aligned.apk
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > android/build/release.keystore
+            KS_PATH="android/build/release.keystore"
+            KS_PASS="$ANDROID_KEYSTORE_PASS"
+            KS_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="$ANDROID_KEY_PASS"
+          else
+            keytool -genkeypair -v -keystore android/build/ci.keystore -storepass android -alias blooddesk \
+              -keypass android -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=BloodDesk CI,O=BloodDesk,C=US"
+            KS_PATH="android/build/ci.keystore"
+            KS_PASS="android"
+            KS_ALIAS="blooddesk"
+            KEY_PASS="android"
+          fi
+          "$BT/apksigner" sign --ks "$KS_PATH" --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KS_ALIAS" --key-pass "pass:$KEY_PASS" --out blooddesk-android.apk android/build/aligned.apk
           "$BT/apksigner" verify --verbose blooddesk-android.apk
 
       - name: Attach blooddesk-android.apk to Release
