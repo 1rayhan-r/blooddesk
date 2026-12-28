@@ -1814,21 +1814,26 @@ static DWORD WINAPI vw_ws_thread(LPVOID param) {
 
     g_vw.hSession = WinHttpOpen(L"BloodDesk-Native/3.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
     if (!g_vw.hSession) goto fail;
-    WinHttpSetTimeouts(g_vw.hSession, 5000, 6000, 10000, 10000);
+    WinHttpSetTimeouts(g_vw.hSession, 6000, 8000, 10000, 10000);
     g_vw.hConnect = WinHttpConnect(g_vw.hSession, whost, g_vw.tgt.port, 0);
     if (!g_vw.hConnect) goto fail;
 
-    HINTERNET hReq = WinHttpOpenRequest(g_vw.hConnect, L"GET", L"/ws", NULL,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, g_vw.tgt.tls ? WINHTTP_FLAG_SECURE : 0);
-    if (!hReq) goto fail;
-    WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
-    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) ||
-        !WinHttpReceiveResponse(hReq, NULL)) {
+    // On WAN TLS tunnels, transparently retry transient DNS/502/530 edge-warmup errors (up to 3 attempts).
+    HINTERNET hWs = NULL;
+    int max_tries = g_vw.tgt.tls ? 3 : 1;
+    for (int att = 1; att <= max_tries && g_vw.running; att++) {
+        HINTERNET hReq = WinHttpOpenRequest(g_vw.hConnect, L"GET", L"/ws", NULL,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, g_vw.tgt.tls ? WINHTTP_FLAG_SECURE : 0);
+        if (!hReq) break;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
+        if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
+            WinHttpReceiveResponse(hReq, NULL)) {
+            hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+        }
         WinHttpCloseHandle(hReq);
-        goto fail;
+        if (hWs) break;
+        if (att < max_tries && g_vw.running) Sleep((DWORD)(1200 * att));
     }
-    HINTERNET hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
-    WinHttpCloseHandle(hReq);
     if (!hWs) goto fail;
 
     EnterCriticalSection(&g_vw.tx_cs);

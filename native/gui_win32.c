@@ -55,7 +55,7 @@
 #define WM_UPD_READY    (WM_USER + 3)
 #define WM_UPD_DONE     (WM_USER + 4)
 
-#define BD_CUR_VERSION  "3.2.0"
+#define BD_CUR_VERSION  "3.2.1"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 // ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
@@ -344,6 +344,7 @@ typedef struct {
     int wan_connecting;
     int wan_registered;
     int wan_restart_pending;
+    int wan_retries;
     int viewer_connected;
     int host_running;
 
@@ -1025,6 +1026,7 @@ static void launch_cloudflared_now(void) {
     stop_child(&g_app.cf_pi, &g_app.cf_stderr_r);
     g_app.wan_host[0] = '\0';
     g_app.wan_ready = 0;
+    g_app.wan_registered = 0;
     g_app.cf_line_len = 0;
 
     wchar_t cf_path[MAX_PATH];
@@ -1145,30 +1147,38 @@ static DWORD WINAPI wait_wan_dns_thread(LPVOID param) {
     WSADATA wsa;
     int wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
     int resolved = 0;
-    // Direct non-recursive (RD=0) probes against trycloudflare.com authoritative NS
-    // (kevin.ns.cloudflare.com = 172.64.33.191, marjory.ns.cloudflare.com = 108.162.192.193):
-    // detects DNS publication in ~1.5-4s with ZERO 60s recursive NXDOMAIN negative-cache poisoning!
-    Sleep(500);
+    // Direct non-recursive (RD=0) probes across ALL 4 trycloudflare.com authoritative NS IPs
+    // (kevin + marjory.ns.cloudflare.com). NEVER query recursive resolvers (1.1.1.1 / 8.8.8.8)
+    // before authoritative NS publishes A — avoids 60-second NXDOMAIN negative-cache poisoning!
+    static const uint32_t AUTH_NS[4] = {
+        0xAC4021BFu, // 172.64.33.191  (kevin.ns.cloudflare.com)
+        0x6CA2C0C1u, // 108.162.192.193 (marjory.ns.cloudflare.com)
+        0xADF53BBFu, // 173.245.59.191 (kevin.ns.cloudflare.com)
+        0xADF53AC1u  // 173.245.58.193 (marjory.ns.cloudflare.com)
+    };
+    Sleep(800);
     int auth_live = 0;
-    for (int i = 0; i < 12 && !auth_live; i++) {
+    for (int i = 0; i < 42 && !auth_live; i++) {
         if (!IsWindow(target) || g_app.wan_host[0] == '\0' || strcmp(g_app.wan_host, host) != 0) break;
-        if (wsa_ok && (dns_a_live(host, htonl(0xAC4021BFu), 0) || dns_a_live(host, htonl(0x6CA2C0C1u), 0))) {
+        if (wsa_ok && dns_a_live(host, htonl(AUTH_NS[i & 3]), 0)) {
             auth_live = 1;
             break;
         }
-        Sleep(1000);
+        Sleep(850);
     }
-    // Verify via public recursive resolvers (warm-up caches positive A record cleanly once authoritative is live!).
-    for (int i = 0; i < 15; i++) {
-        if (!IsWindow(target) || g_app.wan_host[0] == '\0' || strcmp(g_app.wan_host, host) != 0) break;
-        if (wsa_ok && (dns_a_live(host, htonl(0x01010101u), 1)
-                || dns_a_live(host, htonl(0x08080808u), 1)
-                || dns_a_live(host, htonl(0x09090909u), 1))) {
-            resolved = 1;
-            Sleep(400);
-            break;
+    // Only warm recursive resolvers ONCE authoritative NS confirmed publication (instant 0ms hit!).
+    if (auth_live) {
+        for (int i = 0; i < 10; i++) {
+            if (!IsWindow(target) || g_app.wan_host[0] == '\0' || strcmp(g_app.wan_host, host) != 0) break;
+            if (wsa_ok && (dns_a_live(host, htonl(0x01010101u), 1)
+                    || dns_a_live(host, htonl(0x08080808u), 1))) {
+                resolved = 1;
+                // Brief edge-routing & mobile-carrier propagation settle so first phone scan succeeds cleanly.
+                Sleep(1200);
+                break;
+            }
+            Sleep(900);
         }
-        Sleep(auth_live ? 1200 : 4000);
     }
     if (wsa_ok) WSACleanup();
     if (IsWindow(target) && strcmp(g_app.wan_host, host) == 0) {
@@ -1460,6 +1470,18 @@ static void poll_pipes(void) {
         }
     }
 
+    if (g_app.cf_pi.hProcess && WaitForSingleObject(g_app.cf_pi.hProcess, 0) == WAIT_OBJECT_0) {
+        // Tunnel process exited unexpectedly (sleep/network drop) -> auto-relaunch cleanly!
+        stop_child(&g_app.cf_pi, &g_app.cf_stderr_r);
+        g_app.wan_ready = 0;
+        g_app.wan_registered = 0;
+        if (g_app.wan_retries < 5) {
+            g_app.wan_retries++;
+            launch_cloudflared_now();
+            InvalidateRect(g_app.hwnd, NULL, FALSE);
+        }
+    }
+
     if (g_app.toast_msg[0] && GetTickCount() > g_app.toast_until) {
         g_app.toast_msg[0] = '\0';
         InvalidateRect(g_app.hwnd, NULL, FALSE);
@@ -1639,14 +1661,16 @@ static void paint_app(HDC hdc) {
 
     draw_wordmark(sx, dp(20), dp(28));
 
-    // Instant Wi-Fi ready feedback (<300 ms once qr_size > 0) + flush right-aligned live status dot
+    // Honest status dot: Amber while 4G tunnel is publishing so user never mistakes Wi-Fi-only QR for 4G!
     int has_ts = g_app.ts_ip[0] != '\0';
     int qr_live = g_app.qr_size > 0;
     uint32_t dot_c = g_app.viewer_connected ? C_CRIMSON_HI
-        : (qr_live ? C_EMERALD : C_AMBER);
+        : (g_app.wan_ready || has_ts ? C_EMERALD : (qr_live && !g_app.wan_connecting ? C_EMERALD : C_AMBER));
     const char *st_txt = g_app.viewer_connected ? lp->st_session
         : (g_app.wan_ready ? lp->st_online
-        : (has_ts ? lp->st_ts : (qr_live ? lp->st_ready : lp->st_conn)));
+        : (has_ts ? lp->st_ts
+        : (qr_live && g_app.wan_connecting ? "Wi-Fi · 4G..."
+        : (qr_live ? lp->st_ready : lp->st_conn))));
 
     int st_tw = measure_text_utf8(st_txt, g_app.f_small);
     if (st_tw > dp(128)) st_tw = dp(128);
@@ -2068,16 +2092,22 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app.wan_connecting = 0;
             if (wp == 1) {
                 g_app.wan_ready = 1;
+                g_app.wan_retries = 0;
                 // Never disconnect an active viewer who already scanned the instant Wi-Fi QR!
                 if (g_app.viewer_connected) {
                     g_app.wan_restart_pending = 1;
                 } else {
                     start_host_process();
+                    show_toast(L()->st_online);
                 }
             } else {
-                // Keep cloudflared alive and leave host on working LAN / Tailscale QR until DNS resolves.
+                // Quick Tunnel subdomain failed to publish DNS in 35s -> auto-heal with a fresh tunnel (up to 3 tries)!
                 g_app.wan_ready = 0;
                 g_app.wan_registered = 0;
+                if (g_app.wan_retries < 3) {
+                    g_app.wan_retries++;
+                    launch_cloudflared_now();
+                }
             }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;

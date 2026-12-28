@@ -9,9 +9,11 @@ import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -533,6 +535,89 @@ public final class BdkClient {
         txThread.start();
     }
 
+    /**
+     * Resolves a hostname via HTTPS DNS-over-HTTPS (Cloudflare 1.1.1.1 -> Google 8.8.8.8) when
+     * the phone's 4G carrier DNS has a stale NXDOMAIN negative cache or slow Quick-Tunnel propagation.
+     */
+    public static String resolveViaDoh(String host) {
+        String[] endpoints = new String[] {
+                "https://1.1.1.1/dns-query?name=" + host + "&type=A",
+                "https://8.8.8.8/resolve?name=" + host + "&type=A"
+        };
+        for (String urlStr : endpoints) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(4000);
+                conn.setRequestProperty("Accept", "application/dns-json");
+                if (conn.getResponseCode() != 200) continue;
+                StringBuilder sb = new StringBuilder(512);
+                try (InputStream is = conn.getInputStream()) {
+                    byte[] buf = new byte[512];
+                    int r;
+                    while ((r = is.read(buf)) != -1 && sb.length() < 8192) {
+                        sb.append(new String(buf, 0, r, StandardCharsets.UTF_8));
+                    }
+                }
+                String ip = parseDohIpv4(sb.toString());
+                if (ip != null) return ip;
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return null;
+    }
+
+    /** Parses the first IPv4 A-record from a Cloudflare/Google DNS-over-HTTPS JSON response. */
+    public static String parseDohIpv4(String body) {
+        if (body == null) return null;
+        int ansIdx = body.indexOf("\"Answer\"");
+        if (ansIdx < 0) return null;
+        int p = ansIdx;
+        while ((p = body.indexOf("\"data\"", p)) >= 0) {
+            int q1 = body.indexOf('"', p + 6);
+            int q2 = (q1 >= 0) ? body.indexOf('"', q1 + 1) : -1;
+            if (q2 < 0) break;
+            String cand = body.substring(q1 + 1, q2).trim();
+            if (isIpv4Literal(cand) && cand.indexOf('.') > 0) return cand;
+            p = q2 + 1;
+        }
+        return null;
+    }
+
+    private Socket openConnectedSocket(String host, int port, boolean tls) throws Exception {
+        InetAddress addr;
+        try {
+            addr = InetAddress.getByName(host);
+        } catch (UnknownHostException dnsErr) {
+            if (!tls || isIpv4Literal(host)) throw dnsErr;
+            String dohIp = resolveViaDoh(host);
+            if (dohIp == null) throw dnsErr;
+            addr = InetAddress.getByName(dohIp);
+        }
+        Socket raw = new Socket();
+        raw.setTcpNoDelay(true);
+        raw.setReceiveBufferSize(1024 * 1024);
+        raw.setSendBufferSize(256 * 1024);
+        raw.connect(new InetSocketAddress(addr, port), tls ? 10000 : 5000);
+        if (!tls) return raw;
+
+        SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+        SSLSocket ssl = (SSLSocket) sf.createSocket(raw, host, port, true);
+        ssl.setTcpNoDelay(true);
+        if (!isIpv4Literal(host)) {
+            SSLParameters params = ssl.getSSLParameters();
+            params.setServerNames(Collections.singletonList(new SNIHostName(host)));
+            params.setEndpointIdentificationAlgorithm("HTTPS");
+            ssl.setSSLParameters(params);
+        }
+        ssl.startHandshake();
+        return ssl;
+    }
+
     private void runLoop(String host, int port, String pin, boolean tls) {
         String reason = "Disconnected";
         connHost = host;
@@ -540,30 +625,36 @@ public final class BdkClient {
         connTls = tls;
         httpToken = "";
         try {
-            Socket raw = new Socket();
-            raw.setTcpNoDelay(true);
-            raw.setReceiveBufferSize(1024 * 1024);
-            raw.setSendBufferSize(256 * 1024);
-            raw.connect(new InetSocketAddress(host, port), tls ? 8000 : 5000);
-            Socket s = raw;
-            if (tls) {
-                SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
-                SSLSocket ssl = (SSLSocket) sf.createSocket(raw, host, port, true);
-                ssl.setTcpNoDelay(true);
-                if (!isIpv4Literal(host)) {
-                    SSLParameters params = ssl.getSSLParameters();
-                    params.setServerNames(Collections.singletonList(new SNIHostName(host)));
-                    ssl.setSSLParameters(params);
+            Socket s = null;
+            OutputStream os = null;
+            DataInputStream in = null;
+            // On 4G/WAN TLS tunnels, transparently retry transient DNS/502/530 edge-warmup errors (up to 3 attempts).
+            int maxTries = tls ? 3 : 1;
+            Exception lastErr = null;
+            for (int attempt = 1; attempt <= maxTries && running; attempt++) {
+                try {
+                    s = openConnectedSocket(host, port, tls);
+                    socket = s;
+                    os = s.getOutputStream();
+                    out = os;
+                    in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 131072));
+                    performWsHandshake(host, port, tls, in, os);
+                    lastErr = null;
+                    break;
+                } catch (Exception e) {
+                    lastErr = e;
+                    if (s != null) { try { s.close(); } catch (IOException ignored) {} s = null; }
+                    socket = null;
+                    out = null;
+                    if (attempt < maxTries && running) {
+                        try { Thread.sleep(1200L * attempt); } catch (InterruptedException ie) { break; }
+                    }
                 }
-                ssl.startHandshake();
-                s = ssl;
             }
-            socket = s;
-            OutputStream os = s.getOutputStream();
-            out = os;
-            DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 131072));
-
-            performWsHandshake(host, port, tls, in, os);
+            if (lastErr != null || s == null || in == null || os == null) {
+                if (lastErr != null) throw lastErr;
+                return;
+            }
             // 1 s read timeout keeps Ping RTT & FPS stats live even when the remote desktop is completely idle!
             s.setSoTimeout(1000);
             startTxThread(os);

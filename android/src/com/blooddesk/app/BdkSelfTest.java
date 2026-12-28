@@ -184,6 +184,13 @@ public final class BdkSelfTest {
         assertEq("v3.2.1", AppUpdater.extractTagName("{\"id\":1,\"tag_name\":\"v3.2.1\",\"draft\":false}"), "extract tag_name");
         assertTrue(AppUpdater.extractTagName("{\"tag_name\":\"v3.2;rm -rf /\"}") == null, "reject unsafe tag_name");
 
+        // 7b. DNS-over-HTTPS A-record JSON fallback parser (4G carrier NXDOMAIN cache bypass)
+        assertEq("104.16.231.132", BdkClient.parseDohIpv4(
+                "{\"Status\":0,\"Answer\":[{\"name\":\"demo.trycloudflare.com\",\"type\":1,\"TTL\":300,\"data\":\"104.16.231.132\"}]}"),
+                "DoH IPv4 extraction");
+        assertTrue(BdkClient.parseDohIpv4("{\"Status\":3,\"Authority\":[{\"data\":\"kevin.ns.cloudflare.com.\"}]}") == null,
+                "DoH NXDOMAIN returns null");
+
         System.out.println("PASS: Offline self-tests (RFC 7748 X25519 + AES-256-GCM + 8-lang I18n + BDK1 + PairingCodec + AppUpdater)");
 
         // 7. Optional live E2EE v2 + H.264 + multi-monitor + lockout verification against running blooddesk host
