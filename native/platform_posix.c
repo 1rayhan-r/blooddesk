@@ -1,17 +1,99 @@
-// BloodDesk POSIX/Linux native backend with runtime-loaded X11 + XTest support.
-// Uses dlopen("libX11.so.6") & dlopen("libXtst.so.6") so BloodDesk builds cleanly on any Linux
-// distro or CI without X11 dev headers, and captures real X11 desktops when DISPLAY is active.
+// BloodDesk POSIX/Linux native backend with runtime-loaded X11 MIT-SHM + XTest + persistent config.
+// Uses dlopen("libX11.so.6"), dlopen("libXext.so.6"), and dlopen("libXtst.so.6") so BloodDesk
+// builds cleanly on any Linux distro or CI without X11 dev headers, and delivers zero-copy MIT-SHM
+// screen capture + full keyboard/gaming scancode injection when DISPLAY is active.
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+static void bd_posix_config_path(const char *name, char out[512]) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    char dir[448];
+    if (xdg && xdg[0]) {
+        snprintf(dir, sizeof(dir), "%s/blooddesk", xdg);
+    } else if (home && home[0]) {
+        char base[400];
+        snprintf(base, sizeof(base), "%s/.config", home);
+        mkdir(base, 0700);
+        snprintf(dir, sizeof(dir), "%s/blooddesk", base);
+    } else {
+        snprintf(dir, sizeof(dir), ".blooddesk");
+    }
+    mkdir(dir, 0700);
+    snprintf(out, 512, "%s/%s", dir, name);
+}
+
+int32_t bd_win_load_identity(uint8_t *out_seed, size_t cap) {
+    if (!out_seed || cap < 32u) return 0;
+    char path[512];
+    bd_posix_config_path("identity.bin", path);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(out_seed, 1, 32u, f);
+    fclose(f);
+    return n == 32u ? 32 : 0;
+}
+
+int32_t bd_win_save_identity(const uint8_t *seed, size_t len) {
+    if (!seed || len < 32u) return -1;
+    char path[512];
+    bd_posix_config_path("identity.bin", path);
+    FILE *f = fopen(path, "wb");
+    if (!f) return -2;
+    size_t n = fwrite(seed, 1, 32u, f);
+    fclose(f);
+    chmod(path, 0600);
+    return n == 32u ? 0 : -3;
+}
+
+int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
+    if (!dst || cap < 16u) return 0;
+    char path[512];
+    bd_posix_config_path("config.ini", path);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[256];
+    int32_t res = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "pass_hash=", 10) == 0) {
+            char *val = line + 10;
+            char *nl = strpbrk(val, "\r\n");
+            if (nl) *nl = '\0';
+            size_t len = strlen(val);
+            if (len > 0 && len <= cap) {
+                memcpy(dst, val, len);
+                res = (int32_t)len;
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return res;
+}
 
 #if defined(__linux__)
 #include <dlfcn.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 
 typedef void Display;
+typedef void Visual;
 typedef unsigned long Window;
 typedef unsigned long Drawable;
+typedef unsigned long ShmSeg;
+
+typedef struct {
+    ShmSeg shmseg;
+    int shmid;
+    char *shmaddr;
+    int readOnly;
+} BdXShmSegmentInfo;
+
 typedef struct {
     int width, height;
     int xoffset, format;
@@ -28,6 +110,8 @@ typedef struct {
 typedef Display *(*fn_XOpenDisplay)(const char *);
 typedef int (*fn_XDefaultScreen)(Display *);
 typedef Window (*fn_XRootWindow)(Display *, int);
+typedef Visual *(*fn_XDefaultVisual)(Display *, int);
+typedef int (*fn_XDefaultDepth)(Display *, int);
 typedef int (*fn_XDisplayWidth)(Display *, int);
 typedef int (*fn_XDisplayHeight)(Display *, int);
 typedef BdXImage *(*fn_XGetImage)(Display *, Drawable, int, int, unsigned int, unsigned int, unsigned long, int);
@@ -37,10 +121,18 @@ typedef int (*fn_XTestFakeButtonEvent)(Display *, unsigned int, int, unsigned lo
 typedef int (*fn_XTestFakeKeyEvent)(Display *, unsigned int, int, unsigned long);
 typedef unsigned int (*fn_XKeysymToKeycode)(Display *, unsigned long);
 
+typedef int (*fn_XShmQueryExtension)(Display *);
+typedef BdXImage *(*fn_XShmCreateImage)(Display *, Visual *, unsigned int, int, char *, BdXShmSegmentInfo *, unsigned int, unsigned int);
+typedef int (*fn_XShmAttach)(Display *, BdXShmSegmentInfo *);
+typedef int (*fn_XShmDetach)(Display *, BdXShmSegmentInfo *);
+typedef int (*fn_XShmGetImage)(Display *, Drawable, BdXImage *, int, int, unsigned long);
+
 static int g_x11_inited = 0;
 static Display *g_dpy = NULL;
 static int g_scr = 0;
 static Window g_root = 0;
+static Visual *g_vis = NULL;
+static int g_depth = 24;
 static fn_XDisplayWidth g_dw = NULL;
 static fn_XDisplayHeight g_dh = NULL;
 static fn_XGetImage g_get_img = NULL;
@@ -50,6 +142,89 @@ static fn_XKeysymToKeycode g_ks2kc = NULL;
 static fn_XTestFakeButtonEvent g_btn = NULL;
 static fn_XTestFakeKeyEvent g_key = NULL;
 
+// MIT-SHM fast capture state
+static int g_shm_avail = 0;
+static fn_XShmCreateImage g_shm_create = NULL;
+static fn_XShmAttach g_shm_attach = NULL;
+static fn_XShmDetach g_shm_detach = NULL;
+static fn_XShmGetImage g_shm_get = NULL;
+static BdXImage *g_shm_img = NULL;
+static BdXShmSegmentInfo g_shm_info;
+static int g_shm_w = 0;
+static int g_shm_h = 0;
+
+static void swizzle_bgrx_to_rgba_row(const uint8_t *restrict src_row, uint8_t *restrict dst_row, int w) {
+    const uint64_t *restrict src64 = (const uint64_t *)src_row;
+    uint64_t *restrict dst64 = (uint64_t *)dst_row;
+    int pairs = w >> 1;
+    for (int i = 0; i < pairs; i++) {
+        uint64_t v = src64[i];
+        uint64_t rb = ((v & 0x00FF000000FF0000ull) >> 16)
+                    | ((v & 0x000000FF000000FFull) << 16);
+        uint64_t g  = (v & 0x0000FF000000FF00ull);
+        dst64[i] = rb | g | 0xFF000000FF000000ull;
+    }
+    if (w & 1) {
+        uint32_t px = ((const uint32_t *)src_row)[w - 1];
+        ((uint32_t *)dst_row)[w - 1] =
+            ((px & 0x00FF0000u) >> 16) | (px & 0x0000FF00u) | ((px & 0x000000FFu) << 16) | 0xFF000000u;
+    }
+}
+
+static void shm_teardown(void) {
+    if (g_shm_img) {
+        if (g_dpy && g_shm_detach) g_shm_detach(g_dpy, &g_shm_info);
+        if (g_shm_info.shmaddr && g_shm_info.shmaddr != (char *)-1) shmdt(g_shm_info.shmaddr);
+        g_shm_img->data = NULL;
+        if (g_shm_img->f.destroy_image) g_shm_img->f.destroy_image(g_shm_img);
+        g_shm_img = NULL;
+        g_shm_w = 0;
+        g_shm_h = 0;
+    }
+}
+
+static int ensure_shm_image(int w, int h) {
+    if (!g_shm_avail || !g_vis) return 0;
+    if (g_shm_img && g_shm_w == w && g_shm_h == h) return 1;
+    shm_teardown();
+    memset(&g_shm_info, 0, sizeof(g_shm_info));
+    g_shm_img = g_shm_create(g_dpy, g_vis, (unsigned int)g_depth, 2 /* ZPixmap */, NULL, &g_shm_info, (unsigned int)w, (unsigned int)h);
+    if (!g_shm_img || g_shm_img->bits_per_pixel != 32) {
+        if (g_shm_img && g_shm_img->f.destroy_image) g_shm_img->f.destroy_image(g_shm_img);
+        g_shm_img = NULL;
+        return 0;
+    }
+    size_t sz = (size_t)g_shm_img->bytes_per_line * (size_t)h;
+    g_shm_info.shmid = shmget(IPC_PRIVATE, sz, IPC_CREAT | 0600);
+    if (g_shm_info.shmid < 0) {
+        if (g_shm_img->f.destroy_image) g_shm_img->f.destroy_image(g_shm_img);
+        g_shm_img = NULL;
+        return 0;
+    }
+    g_shm_info.shmaddr = (char *)shmat(g_shm_info.shmid, NULL, 0);
+    if (g_shm_info.shmaddr == (char *)-1) {
+        shmctl(g_shm_info.shmid, IPC_RMID, NULL);
+        if (g_shm_img->f.destroy_image) g_shm_img->f.destroy_image(g_shm_img);
+        g_shm_img = NULL;
+        return 0;
+    }
+    g_shm_img->data = g_shm_info.shmaddr;
+    g_shm_info.readOnly = 0;
+    if (!g_shm_attach(g_dpy, &g_shm_info)) {
+        shmdt(g_shm_info.shmaddr);
+        shmctl(g_shm_info.shmid, IPC_RMID, NULL);
+        g_shm_img->data = NULL;
+        if (g_shm_img->f.destroy_image) g_shm_img->f.destroy_image(g_shm_img);
+        g_shm_img = NULL;
+        return 0;
+    }
+    // Mark segment for automatic kernel cleanup as soon as process exits.
+    shmctl(g_shm_info.shmid, IPC_RMID, NULL);
+    g_shm_w = w;
+    g_shm_h = h;
+    return 1;
+}
+
 static int ensure_x11(void) {
     if (g_x11_inited) return g_dpy != NULL;
     g_x11_inited = 1;
@@ -58,6 +233,8 @@ static int ensure_x11(void) {
     fn_XOpenDisplay open_dpy = (fn_XOpenDisplay)dlsym(libx11, "XOpenDisplay");
     fn_XDefaultScreen def_scr = (fn_XDefaultScreen)dlsym(libx11, "XDefaultScreen");
     fn_XRootWindow root_win = (fn_XRootWindow)dlsym(libx11, "XRootWindow");
+    fn_XDefaultVisual def_vis = (fn_XDefaultVisual)dlsym(libx11, "XDefaultVisual");
+    fn_XDefaultDepth def_dep = (fn_XDefaultDepth)dlsym(libx11, "XDefaultDepth");
     g_dw = (fn_XDisplayWidth)dlsym(libx11, "XDisplayWidth");
     g_dh = (fn_XDisplayHeight)dlsym(libx11, "XDisplayHeight");
     g_get_img = (fn_XGetImage)dlsym(libx11, "XGetImage");
@@ -69,6 +246,20 @@ static int ensure_x11(void) {
     if (!g_dpy) return 0;
     g_scr = def_scr(g_dpy);
     g_root = root_win(g_dpy, g_scr);
+    if (def_vis) g_vis = def_vis(g_dpy, g_scr);
+    if (def_dep) g_depth = def_dep(g_dpy, g_scr);
+
+    void *libxext = dlopen("libXext.so.6", RTLD_LAZY);
+    if (libxext) {
+        fn_XShmQueryExtension qext = (fn_XShmQueryExtension)dlsym(libxext, "XShmQueryExtension");
+        g_shm_create = (fn_XShmCreateImage)dlsym(libxext, "XShmCreateImage");
+        g_shm_attach = (fn_XShmAttach)dlsym(libxext, "XShmAttach");
+        g_shm_detach = (fn_XShmDetach)dlsym(libxext, "XShmDetach");
+        g_shm_get    = (fn_XShmGetImage)dlsym(libxext, "XShmGetImage");
+        if (qext && g_shm_create && g_shm_attach && g_shm_detach && g_shm_get && qext(g_dpy)) {
+            g_shm_avail = 1;
+        }
+    }
 
     void *libxtst = dlopen("libXtst.so.6", RTLD_LAZY);
     if (libxtst) {
@@ -101,19 +292,20 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
     if (out_h) *out_h = (uint32_t)h;
     if (!dst || dst_cap < need || w <= 0 || h <= 0) return -2;
 
+    // Fast path: zero-socket-copy MIT-SHM capture + 64-bit SWAR swizzle.
+    if (ensure_shm_image(w, h) && g_shm_get(g_dpy, g_root, g_shm_img, 0, 0, ~0UL)) {
+        for (int y = 0; y < h; y++) {
+            const uint8_t *srow = (const uint8_t *)g_shm_img->data + (size_t)y * (size_t)g_shm_img->bytes_per_line;
+            swizzle_bgrx_to_rgba_row(srow, dst + (size_t)y * (size_t)w * 4u, w);
+        }
+        return (int32_t)need;
+    }
+
     BdXImage *img = g_get_img(g_dpy, g_root, 0, 0, (unsigned int)w, (unsigned int)h, ~0UL, 2 /* ZPixmap */);
     if (!img || !img->data) return -3;
-
     for (int y = 0; y < h; y++) {
         const uint8_t *srow = (const uint8_t *)img->data + (size_t)y * (size_t)img->bytes_per_line;
-        uint8_t *drow = dst + (size_t)y * (size_t)w * 4u;
-        for (int x = 0; x < w; x++) {
-            // X11 ZPixmap 32-bit little-endian is BGRX -> swizzle to RGBA.
-            drow[x * 4]     = srow[x * 4 + 2];
-            drow[x * 4 + 1] = srow[x * 4 + 1];
-            drow[x * 4 + 2] = srow[x * 4];
-            drow[x * 4 + 3] = 255;
-        }
+        swizzle_bgrx_to_rgba_row(srow, dst + (size_t)y * (size_t)w * 4u, w);
     }
     if (img->f.destroy_image) img->f.destroy_image(img);
     return (int32_t)need;
@@ -144,16 +336,53 @@ int32_t bd_win_mouse_wheel(int16_t delta_y) {
     return 0;
 }
 
+static unsigned long vk_to_keysym(uint16_t vk) {
+    if (vk >= 'A' && vk <= 'Z') return (unsigned long)(vk + 32);
+    if (vk >= '0' && vk <= '9') return (unsigned long)vk;
+    if (vk >= 0x70 && vk <= 0x7B) return (unsigned long)(0xFFBE + (vk - 0x70)); // F1..F12
+    switch (vk) {
+        case 0x08: return 0xFF08; // BackSpace
+        case 0x09: return 0xFF09; // Tab
+        case 0x0D: return 0xFF0D; // Return
+        case 0x10: case 0xA0: return 0xFFE1; // Shift_L
+        case 0xA1: return 0xFFE2; // Shift_R
+        case 0x11: case 0xA2: return 0xFFE3; // Control_L
+        case 0xA3: return 0xFFE4; // Control_R
+        case 0x12: case 0xA4: return 0xFFE9; // Alt_L
+        case 0xA5: return 0xFFEA; // Alt_R
+        case 0x14: return 0xFFE5; // Caps_Lock
+        case 0x1B: return 0xFF1B; // Escape
+        case 0x20: return 0x0020; // space
+        case 0x21: return 0xFF55; // Prior (Page_Up)
+        case 0x22: return 0xFF56; // Next (Page_Down)
+        case 0x23: return 0xFF57; // End
+        case 0x24: return 0xFF50; // Home
+        case 0x25: return 0xFF51; // Left
+        case 0x26: return 0xFF52; // Up
+        case 0x27: return 0xFF53; // Right
+        case 0x28: return 0xFF54; // Down
+        case 0x2D: return 0xFF63; // Insert
+        case 0x2E: return 0xFFFF; // Delete
+        case 0x5B: return 0xFFEB; // Super_L
+        case 0x5C: return 0xFFEC; // Super_R
+        case 0xBA: return 0x003B; // ;
+        case 0xBB: return 0x003D; // =
+        case 0xBC: return 0x002C; // ,
+        case 0xBD: return 0x002D; // -
+        case 0xBE: return 0x002E; // .
+        case 0xBF: return 0x002F; // /
+        case 0xC0: return 0x0060; // `
+        case 0xDB: return 0x005B; // [
+        case 0xDC: return 0x005C; // backslash
+        case 0xDD: return 0x005D; // ]
+        case 0xDE: return 0x0027; // '
+        default: return 0;
+    }
+}
+
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
     if (!ensure_x11() || !g_key || !g_ks2kc || !g_flush) return -1;
-    unsigned long ks = 0;
-    if (vk == 0x0D) ks = 0xFF0D; // Return
-    else if (vk == 0x08) ks = 0xFF08; // BackSpace
-    else if (vk == 0x09) ks = 0xFF09; // Tab
-    else if (vk == 0x1B) ks = 0xFF1B; // Escape
-    else if (vk == 0x20) ks = 0x0020; // Space
-    else if (vk >= 'A' && vk <= 'Z') ks = (unsigned long)(vk + 32);
-    else if (vk >= '0' && vk <= '9') ks = (unsigned long)vk;
+    unsigned long ks = vk_to_keysym(vk);
     if (ks == 0) return -1;
     unsigned int kc = g_ks2kc(g_dpy, ks);
     if (kc == 0) return -1;

@@ -104,24 +104,41 @@ priv fn run_cli() needs {
         blooddesk.net.probe_peer(server, target_id)?
     } else if cmd == "host" {
         let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_HOST_PORT)?
-        let fps = parse_u32_flag(args, "--fps", 60)?
+        let raw_fps = parse_u32_flag(args, "--fps", 60)?
+        let fps = if raw_fps < 5 { 5 } else if raw_fps > 120 { 120 } else { raw_fps }
         let pin = parse_str_flag(args, "--pin", "")
+        let password = parse_str_flag(args, "--password", "")
         let public_host = parse_str_flag(args, "--public", "")
         let gui_ipc = has_flag(args, "--gui-ipc")
         let final_pin = if pin.is_empty() { generate_session_pin()? } else { pin }
-        let id_label = generate_device_id_label()?
-        blooddesk.net.run_host(port, final_pin, fps, id_label, public_host, gui_ipc)?
+        let ident = load_or_create_identity()?
+        let id_label = blooddesk.proto.format_device_id(blooddesk.crypto.device_id_from_pubkey(ident.pubkey))
+        let pass_hash = if !password.is_empty() {
+            let salt_raw = std.sys.Random.bytes(16)?
+            let salt_hex = blooddesk.crypto.bytes_to_hex(salt_raw.view_of())
+            blooddesk.crypto.hash_salted_password(salt_hex, password)
+        } else {
+            blooddesk.platform.DeskPlatform.load_password_hash()
+        }
+        blooddesk.net.run_host(port, final_pin, pass_hash, fps, id_label, public_host, gui_ipc)?
     } else {
         std.sys.Stdio.eprintln("Unknown subcommand: $cmd")
         print_usage()?
     }
 }
 
-priv fn generate_device_id_label() -> str needs { std.sys.Random } fails { std.os.Errno } {
-    let seed = std.crypto.ed25519_keygen()?
-    let ident = blooddesk.crypto.PeerIdentity.from_seed(seed)
-    let id = blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
-    blooddesk.proto.format_device_id(id)
+priv fn load_or_create_identity() -> blooddesk.crypto.PeerIdentity needs {
+    std.sys.Random,
+    blooddesk.platform.DeskPlatform,
+} fails { std.os.Errno } {
+    match blooddesk.platform.DeskPlatform.load_identity() {
+        .Some(seed) => blooddesk.crypto.PeerIdentity.from_seed(seed)
+        .None => {
+            let seed = std.crypto.ed25519_keygen()?
+            let _ = blooddesk.platform.DeskPlatform.save_identity(seed)
+            blooddesk.crypto.PeerIdentity.from_seed(seed)
+        }
+    }
 }
 
 priv fn generate_session_pin() -> str needs { std.sys.Random } fails { std.os.Errno } {
@@ -141,23 +158,24 @@ priv fn print_info() needs {
     std.sys.Random,
     blooddesk.platform.DeskPlatform,
 } fails { std.sys.IoError, std.os.Errno } {
-    let seed = std.crypto.ed25519_keygen()?
-    let ident = blooddesk.crypto.PeerIdentity.from_seed(seed)
+    let ident = load_or_create_identity()?
     let dev_id = blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
     let id_str = blooddesk.proto.format_device_id(dev_id)
     let pk_hex = blooddesk.crypto.pubkey_to_hex(ident.pubkey)
+    let has_pass = !blooddesk.platform.DeskPlatform.load_password_hash().is_empty()
     let mon = match try blooddesk.platform.DeskPlatform.screen_size() {
-        .Ok(sz) => "${sz.width}x${sz.height} RGBA (Win32 native capture active)"
+        .Ok(sz) => "${sz.width}x${sz.height} RGBA (native capture active)"
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v0.9.0 (written in Blood · Native Windows GUI + CLI + Linux + Android APK)
-  Device ID      : $id_str
+BloodDesk v1.0.0 (written in Blood · Windows GUI + Linux MIT-SHM + Android APK)
+  Device ID      : $id_str (persistent Ed25519 identity)
   Ed25519 PubKey : $pk_hex
+  Unattended Auth: $has_pass
   Post-Quantum   : Hybrid X25519 + ML-KEM-768 (NIST FIPS 203, 0 unsafe)
   Transport AEAD : ChaCha20-Poly1305 & AES-256-GCM (HW AES-NI)
   Display        : $mon
-  Wire Protocol  : BDK1 (16B zero-alloc header, 1-pass DXGI->NV12 GPU H.264)
+  Wire Protocol  : BDK1 (16B zero-alloc header, 120 FPS DXGI->NV12 GPU H.264)
   Codecs         : GPU H.264 (NVENC/AMF/QSV) + Solid-RLE (4B) + Zstd + DeflateRaw
 """
     std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
@@ -165,14 +183,14 @@ BloodDesk v0.9.0 (written in Blood · Native Windows GUI + CLI + Linux + Android
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v0.9.0 — Post-Quantum, ultra-fast portable remote desktop written in Blood
+BloodDesk v1.0.0 — 120 FPS, Post-Quantum portable remote desktop written in Blood
 
 USAGE:
-  blooddesk [ui [--wan]]
-      Launch the native Windows Desktop GUI (RustDesk-style layout, live QR & 4G toggle).
+  blooddesk [ui]
+      Launch the native Windows Desktop GUI (live 4G/Tailscale QR, unattended access, 8 languages).
 
-  blooddesk host [--port 21118] [--pin 482917] [--fps 60] [--public https://your-tunnel.example]
-      Start the live desktop host + embedded zero-install browser viewer + LAN/WAN QR.
+  blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--public https://tunnel]
+      Start the live desktop host + embedded zero-install browser viewer + LAN/Tailscale/WAN QR.
 
   blooddesk server [--port 21116]
       Start the unified Rendezvous + Relay server (replaces hbbs + hbbr).
@@ -184,7 +202,7 @@ USAGE:
       Run reproducible 1080p/1440p dirty-tile, AEAD, wire, and live capture benchmarks.
 
   blooddesk info
-      Show generated 9-digit Device ID, Ed25519 fingerprint, and display backend.
+      Show persistent 9-digit Device ID, Ed25519 fingerprint, and display backend.
 """
     std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
 }

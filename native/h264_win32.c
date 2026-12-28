@@ -77,22 +77,17 @@ void bd_h264_close(void) {
     g_nv12_cap = 0;
 }
 
-static inline uint8_t clamp_u8(int v) {
-    if (v < 0) return 0;
-    if (v > 255) return 255;
-    return (uint8_t)v;
-}
-
+// Branchless BT.601 studio-swing RGB->YUV (mathematical output stays strictly in [16..240] for 0..255 inputs -> auto-vectorizes).
 static inline uint8_t rgb_to_y(int r, int g, int b) {
-    return clamp_u8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+    return (uint8_t)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
 }
 
 static inline uint8_t rgb_to_u(int r, int g, int b) {
-    return clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+    return (uint8_t)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
 }
 
 static inline uint8_t rgb_to_v(int r, int g, int b) {
-    return clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+    return (uint8_t)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
 }
 
 // Fast RGBA -> NV12 converter supporting 1:1, crisp 2x2 box downscale, and arbitrary resolution scaling.
@@ -222,6 +217,10 @@ static int try_activate_mft(IMFActivate *act, uint32_t w, uint32_t h, uint32_t f
         v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
         ICodecAPI_SetValue(capi, &CODECAPI_AVLowLatencyMode, &v);
         v.vt = VT_UI4; v.ulVal = 0;
+        ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonQualityVsSpeed, &v);
+        v.vt = VT_UI4; v.ulVal = 1;
+        ICodecAPI_SetValue(capi, &CODECAPI_AVEncVideoMaxNumRefFrame, &v);
+        v.vt = VT_UI4; v.ulVal = 0;
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncMPVDefaultBPictureCount, &v);
         v.vt = VT_UI4; v.ulVal = eAVEncCommonRateControlMode_LowDelayVBR;
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonRateControlMode, &v);
@@ -325,7 +324,7 @@ int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps)
     h &= ~1u;
     if (w < 64u || h < 64u) return -1;
     if (fps < 5u) fps = 30u;
-    if (fps > 120u) fps = 60u;
+    if (fps > 120u) fps = 120u;
     if (bitrate_bps < 400000u) bitrate_bps = 400000u;
 
     if (g_mft && g_enc_w == w && g_enc_h == h && g_enc_fps == fps) {
@@ -755,29 +754,36 @@ static void draw_cursor_nv12(uint8_t *nv12, uint32_t dw, uint32_t dh, uint32_t s
 typedef struct {
     uint32_t dw;
     uint32_t dh;
+    IMFMediaBuffer *mb;
 } BgraConvCtx;
 
+// Converts mapped DXGI GPU staging BGRA directly into a freshly locked IMFMediaBuffer (zero intermediate NV12 copies!).
 static int32_t on_dxgi_bgra(
     const uint8_t *bgra, uint32_t pitch, uint32_t sw, uint32_t sh,
     int32_t cur_x, int32_t cur_y, int32_t cur_vis, void *ud
 ) {
     BgraConvCtx *ctx = (BgraConvCtx *)ud;
-    bgra_to_nv12(bgra, pitch, sw, sh, g_nv12_cur, ctx->dw, ctx->dh);
-    draw_cursor_nv12(g_nv12_cur, ctx->dw, ctx->dh, sw, sh, cur_x, cur_y, cur_vis);
+    size_t nv12_sz = (size_t)ctx->dw * (size_t)ctx->dh * 3u / 2u;
+    IMFMediaBuffer *buf = NULL;
+    if (FAILED(MFCreateMemoryBuffer((DWORD)nv12_sz, &buf)) || !buf) return -1;
+    BYTE *dst = NULL;
+    if (FAILED(IMFMediaBuffer_Lock(buf, &dst, NULL, NULL)) || !dst) {
+        IMFMediaBuffer_Release(buf);
+        return -1;
+    }
+    bgra_to_nv12(bgra, pitch, sw, sh, dst, ctx->dw, ctx->dh);
+    draw_cursor_nv12(dst, ctx->dw, ctx->dh, sw, sh, cur_x, cur_y, cur_vis);
+    IMFMediaBuffer_Unlock(buf);
+    IMFMediaBuffer_SetCurrentLength(buf, (DWORD)nv12_sz);
+    ctx->mb = buf;
     return 0;
 }
 
-// Encodes current g_nv12_cur directly through MF MFT (shared helper).
-static int32_t encode_current_nv12(
+// Encodes an already-populated NV12 IMFMediaBuffer directly through MF MFT (takes ownership of `buf`).
+static int32_t encode_nv12_buffer(
+    IMFMediaBuffer *buf,
     int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
 ) {
-    size_t nv12_sz = (size_t)g_enc_w * (size_t)g_enc_h * 3u / 2u;
-    if (!force_key && g_has_prev && memcmp(g_nv12_cur, g_nv12_prev, nv12_sz) == 0) {
-        return 0;
-    }
-    memcpy(g_nv12_prev, g_nv12_cur, nv12_sz);
-    g_has_prev = 1;
-
     if (g_capi) {
         if (bitrate_bps >= 400000u && bitrate_bps != g_enc_bitrate) {
             VARIANT vb; vb.vt = VT_UI4; vb.ulVal = (ULONG)bitrate_bps;
@@ -795,7 +801,7 @@ static int32_t encode_current_nv12(
         for (int tries = 0; tries < 16; tries++) {
             IMFMediaEvent *ev = NULL;
             HRESULT hr = IMFMediaEventGenerator_GetEvent(g_evg, 0, &ev);
-            if (FAILED(hr) || !ev) return -2;
+            if (FAILED(hr) || !ev) { IMFMediaBuffer_Release(buf); return -2; }
             MediaEventType met = 0;
             IMFMediaEvent_GetType(ev, &met);
             IMFMediaEvent_Release(ev);
@@ -809,17 +815,10 @@ static int32_t encode_current_nv12(
     }
 
     IMFSample *sample = NULL;
-    IMFMediaBuffer *buf = NULL;
-    if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer((DWORD)nv12_sz, &buf))) {
-        if (buf) IMFMediaBuffer_Release(buf);
-        if (sample) IMFSample_Release(sample);
+    if (FAILED(MFCreateSample(&sample)) || !sample) {
+        IMFMediaBuffer_Release(buf);
         return -3;
     }
-    BYTE *dst = NULL;
-    IMFMediaBuffer_Lock(buf, &dst, NULL, NULL);
-    memcpy(dst, g_nv12_cur, nv12_sz);
-    IMFMediaBuffer_Unlock(buf);
-    IMFMediaBuffer_SetCurrentLength(buf, (DWORD)nv12_sz);
     IMFSample_AddBuffer(sample, buf);
     LONGLONG dur = 10000000LL / (LONGLONG)g_enc_fps;
     IMFSample_SetSampleTime(sample, (LONGLONG)g_frame_idx * dur);
@@ -873,8 +872,8 @@ static int32_t encode_current_nv12(
     return produced;
 }
 
-// Zero-copy-RGBA 1-pass DXGI capture + GPU H.264 encode!
-// Returns: >0 bytes encoded, 0 idle skip, -99 DXGI unavailable (caller should fall back to capture_rgba + encode_rgba).
+// Zero-extra-copy 1-pass DXGI BGRA -> IMFMediaBuffer NV12 -> GPU H.264 encode (120 FPS ready)!
+// Returns: >0 bytes encoded, 0 idle skip, -99 DXGI unavailable (caller falls back to capture_rgba + encode_rgba).
 int32_t bd_h264_capture_and_encode(
     int32_t force_key,
     uint32_t bitrate_bps,
@@ -884,9 +883,9 @@ int32_t bd_h264_capture_and_encode(
 ) {
     if (!g_mft || !out_buf || out_cap < 1024u) return -1;
     if (out_flags) *out_flags = 0;
-    BgraConvCtx ctx = { g_enc_w, g_enc_h };
+    BgraConvCtx ctx = { g_enc_w, g_enc_h, NULL };
     int32_t rc = bd_win_dxgi_read_bgra(on_dxgi_bgra, &ctx, force_key);
     if (rc == 0) return 0;      // Desktop + cursor completely idle -> 0.01 ms skip!
-    if (rc < 0) return -99;     // DXGI unavailable -> fallback to GDI RGBA path
-    return encode_current_nv12(force_key, bitrate_bps, out_buf, out_cap, out_flags);
+    if (rc < 0 || !ctx.mb) return -99; // DXGI unavailable -> fallback to GDI RGBA path
+    return encode_nv12_buffer(ctx.mb, force_key, bitrate_bps, out_buf, out_cap, out_flags);
 }

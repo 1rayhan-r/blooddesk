@@ -61,3 +61,14 @@ test "constant time byte equality rejects mismatches and length diffs" {
     assert !ct_eq_bytes(a.view_of(), c.view_of())
     assert !ct_eq_bytes(a.view_of(), d.view_of())
 }
+
+test "unattended persistent password salted sha256 verification" {
+    let stored = hash_salted_password("0123456789abcdef0123456789abcdef", "CrimsonWoW2026!")
+    let good = std.bytes.of_str("CrimsonWoW2026!")
+    let bad = std.bytes.of_str("WrongPass")
+    let empty = std.bytes.of_str("")
+    assert verify_salted_password(stored, good.view_of())
+    assert !verify_salted_password(stored, bad.view_of())
+    assert !verify_salted_password(stored, empty.view_of())
+    assert !verify_salted_password("malformed", good.view_of())
+}

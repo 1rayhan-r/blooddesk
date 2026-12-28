@@ -69,6 +69,9 @@ extern service NativeHost {
     ) -> i32 = "bd_h264_capture_and_encode"
     fn h264_close() = "bd_h264_close"
     fn gui_run(auto_wan: i32) -> i32 = "bd_gui_run"
+    fn load_identity(@ptr mut out_seed: [u8], cap: u64) -> i32 = "bd_win_load_identity"
+    fn save_identity(@ptr seed: [u8], len: u64) -> i32 = "bd_win_save_identity"
+    fn load_password_hash(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_win_load_password_hash"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -111,6 +114,9 @@ pub service DeskPlatform {
     ) -> (i32, u8)
     fn h264_close()
     fn gui_run(auto_wan: bool) -> i32
+    fn load_identity() -> Option<[u8; 32]>
+    fn save_identity(seed: [u8; 32]) -> bool
+    fn load_password_hash() -> str
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -268,6 +274,23 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn gui_run(auto_wan: bool) -> i32 {
         NativeHost.gui_run(if auto_wan { 1 } else { 0 })
+    }
+
+    fn load_identity() -> Option<[u8; 32]> {
+        let buf: [u8; 32] = [0; 32]
+        let n = NativeHost.load_identity(mut buf, 32)
+        if n == 32 { .Some(buf) } else { .None }
+    }
+
+    fn save_identity(seed: [u8; 32]) -> bool {
+        NativeHost.save_identity(seed, 32) == 0
+    }
+
+    fn load_password_hash() -> str {
+        let buf: Vec<u8> = Vec.filled<u8>(256, 0)
+        let n = NativeHost.load_password_hash(mut buf.items.slice_mut(0, 256), 256)
+        if n <= 0 { return "" }
+        std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
     }
 }
 

@@ -252,7 +252,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
 
         this.longPressTask = () -> {
             lpProgressActive = false;
-            if (touchMode && !moved && !multiTouchUsed && this.sink.isControlEnabled()) {
+            if (!moved && !multiTouchUsed && this.sink.isControlEnabled()) {
                 longPressed = true;
                 haptic(HapticFeedbackConstants.LONG_PRESS);
                 this.sink.onMouseButton(1, true);
@@ -387,7 +387,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                 if (attempt == 0) {
                     fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(512 * 1024, w * h / 2));
                     fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);
+                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
                     if (Build.VERSION.SDK_INT >= 30) {
                         fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                     }
@@ -497,6 +497,15 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         } else if (!h264Mode) {
             videoView.setVisibility(View.INVISIBLE);
         }
+    }
+
+    public void triggerRightClickAtCursor() {
+        if (!sink.isControlEnabled()) return;
+        sendCursorNow();
+        haptic(HapticFeedbackConstants.KEYBOARD_TAP);
+        sink.onMouseButton(1, true);
+        sink.onMouseButton(1, false);
+        triggerRipple();
     }
 
     public void moveCursorFromOverlay(float viewX, float viewY) {
@@ -757,9 +766,12 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                 doubleTapDragging = true;
                 sink.onMouseButton(0, true);
                 haptic(HapticFeedbackConstants.KEYBOARD_TAP);
-            } else if (touchMode && sink.isControlEnabled()) {
-                mapDirectPoint(downX, downY);
-                sendCursorNow();
+            } else if (sink.isControlEnabled()) {
+                if (touchMode) {
+                    mapDirectPoint(downX, downY);
+                    sendCursorNow();
+                }
+                // 1-finger long-press triggers Right-Click cleanly in BOTH Touch and Mouse modes!
                 lpProgressActive = true;
                 lpX = downX; lpY = downY;
                 lpStartMs = downTimeMs;

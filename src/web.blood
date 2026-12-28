@@ -457,13 +457,13 @@ pub fn viewer_html(
           <div class="card-sub">$device_id_label · ${screen_w}×${screen_h}</div>
         </div>
       </div>
-      <label class="field-label" for="pinInput">PIN de acceso</label>
-      <input class="pin-input" id="pinInput" type="password" inputmode="numeric" autocomplete="one-time-code" placeholder="••••••" autofocus />
+      <label class="field-label" for="pinInput" data-i18n="pinLabel">PIN o contraseña</label>
+      <input class="pin-input" id="pinInput" type="password" inputmode="text" autocomplete="current-password" placeholder="••••••" autofocus />
       <div id="err" role="alert"></div>
-      <button class="btn primary connect-btn" id="connectBtn" type="button">Conectar</button>
+      <button class="btn primary connect-btn" id="connectBtn" type="button" data-i18n="connect">Conectar</button>
       <div class="card-foot">
-        <span>BDK1 · H.264 GPU</span>
-        <button class="btn solid" id="qrPreBtn" type="button" style="height:28px;font-size:11px">Código QR</button>
+        <button class="btn solid" id="langBtn" type="button" style="height:28px;font-size:11px">ES ▾</button>
+        <button class="btn solid" id="qrPreBtn" type="button" style="height:28px;font-size:11px" data-i18n="qrCode">Código QR</button>
       </div>
     </div>
   </div>
@@ -503,6 +503,55 @@ pub fn viewer_html(
   const qrDialog = document.getElementById('qrDialog');
   const clipText = document.getElementById('clipText');
   const toastEl = document.getElementById('toast');
+
+  const I18N = {
+    es:{pinLabel:'PIN o contraseña',connect:'Conectar',qrCode:'Código QR',view:'Vista',keys:'Atajos',clip:'Portapapeles',kb:'Teclado',fs:'Completa',exit:'Salir',qTitle:'Calidad de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exacto',fit:'Ajustar',ctrl:'Control',viewOnly:'Solo ver',kTitle:'Atajos rápidos',cTitle:'Portapapeles remoto',cSend:'Enviar al PC',cPull:'Traer del PC',qrTitle:'Conectar desde el móvil',qrSub:'Escanea con la app BloodDesk Android',copyCode:'Copiar código',close:'Cerrar',copied:'Código copiado',sent:'Enviado al PC',pulled:'Portapapeles traído del PC',badPin:'PIN o contraseña incorrectos',locked:'Sesión bloqueada tras 3 intentos'},
+    en:{pinLabel:'PIN or password',connect:'Connect',qrCode:'QR Code',view:'View',keys:'Shortcuts',clip:'Clipboard',kb:'Keyboard',fs:'Fullscreen',exit:'Exit',qTitle:'Video quality',q2:'Fast',q1:'Sharp',q0:'Exact',fit:'Fit',ctrl:'Control',viewOnly:'View only',kTitle:'Quick shortcuts',cTitle:'Remote clipboard',cSend:'Send to PC',cPull:'Pull from PC',qrTitle:'Connect from mobile',qrSub:'Scan with BloodDesk Android app',copyCode:'Copy code',close:'Close',copied:'Code copied',sent:'Sent to PC',pulled:'Clipboard pulled from PC',badPin:'Invalid PIN or password',locked:'Session locked after 3 attempts'},
+    fr:{pinLabel:'PIN ou mot de passe',connect:'Connecter',qrCode:'Code QR',view:'Vue',keys:'Raccourcis',clip:'Presse-papiers',kb:'Clavier',fs:'Plein écran',exit:'Quitter',qTitle:'Qualité vidéo',q2:'Rapide',q1:'Net',q0:'Exact',fit:'Ajuster',ctrl:'Contrôle',viewOnly:'Lecture seule',kTitle:'Raccourcis',cTitle:'Presse-papiers',cSend:'Envoyer au PC',cPull:'Récupérer',qrTitle:'Connecter sur mobile',qrSub:'Scannez avec BloodDesk Android',copyCode:'Copier le code',close:'Fermer',copied:'Code copié',sent:'Envoyé au PC',pulled:'Presse-papiers reçu',badPin:'PIN ou mot de passe invalide',locked:'Verrouillé après 3 essais'},
+    de:{pinLabel:'PIN oder Passwort',connect:'Verbinden',qrCode:'QR-Code',view:'Ansicht',keys:'Tasten',clip:'Zwischenablage',kb:'Tastatur',fs:'Vollbild',exit:'Beenden',qTitle:'Videoqualität',q2:'Schnell',q1:'Scharf',q0:'Exakt',fit:'Anpassen',ctrl:'Steuerung',viewOnly:'Nur Ansicht',kTitle:'Kurzbefehle',cTitle:'Zwischenablage',cSend:'An PC senden',cPull:'Vom PC holen',qrTitle:'Per Handy verbinden',qrSub:'Mit BloodDesk Android scannen',copyCode:'Code kopieren',close:'Schließen',copied:'Code kopiert',sent:'An PC gesendet',pulled:'Vom PC geholt',badPin:'PIN oder Passwort falsch',locked:'Nach 3 Versuchen gesperrt'},
+    pt:{pinLabel:'PIN ou senha',connect:'Conectar',qrCode:'Código QR',view:'Tela',keys:'Atalhos',clip:'Área de transf.',kb:'Teclado',fs:'Tela cheia',exit:'Sair',qTitle:'Qualidade de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exato',fit:'Ajustar',ctrl:'Controle',viewOnly:'Só ver',kTitle:'Atalhos rápidos',cTitle:'Área de transferência',cSend:'Enviar ao PC',cPull:'Trazer do PC',qrTitle:'Conectar pelo celular',qrSub:'Escaneie no BloodDesk Android',copyCode:'Copiar código',close:'Fechar',copied:'Código copiado',sent:'Enviado ao PC',pulled:'Texto trazido do PC',badPin:'PIN ou senha incorretos',locked:'Bloqueado após 3 tentativas'},
+    it:{pinLabel:'PIN o password',connect:'Connetti',qrCode:'Codice QR',view:'Vista',keys:'Tasti',clip:'Appunti',kb:'Tastiera',fs:'Schermo intero',exit:'Esci',qTitle:'Qualità video',q2:'Veloce',q1:'Nitido',q0:'Esatto',fit:'Adatta',ctrl:'Controllo',viewOnly:'Solo vista',kTitle:'Scorciatoie',cTitle:'Appunti remoti',cSend:'Invia al PC',cPull:'Prendi dal PC',qrTitle:'Connetti da mobile',qrSub:'Scansiona con BloodDesk Android',copyCode:'Copia codice',close:'Chiudi',copied:'Codice copiato',sent:'Inviato al PC',pulled:'Appunti ricevuti',badPin:'PIN o password errati',locked:'Bloccato dopo 3 tentativi'},
+    ja:{pinLabel:'PIN またはパスワード',connect:'接続',qrCode:'QRコード',view:'表示',keys:'ショートカット',clip:'クリップボード',kb:'キーボード',fs:'全画面',exit:'終了',qTitle:'映像品質',q2:'高速',q1:'鮮明',q0:'原画',fit:'合わせる',ctrl:'操作',viewOnly:'閲覧のみ',kTitle:'クイックキー',cTitle:'クリップボード',cSend:'PCへ送信',cPull:'PCから取得',qrTitle:'スマホから接続',qrSub:'BloodDesk Androidでスキャン',copyCode:'コードをコピー',close:'閉じる',copied:'コピーしました',sent:'PCへ送信しました',pulled:'PCから取得しました',badPin:'PINまたはパスワードが違います',locked:'3回失敗のためロックされました'},
+    zh:{pinLabel:'PIN 码或固定密码',connect:'连接',qrCode:'二维码',view:'画面',keys:'快捷键',clip:'剪贴板',kb:'键盘',fs:'全屏',exit:'退出',qTitle:'画质模式',q2:'流畅',q1:'高清',q0:'无损',fit:'适应',ctrl:'控制',viewOnly:'仅查看',kTitle:'常用快捷键',cTitle:'远程剪贴板',cSend:'发送到电脑',cPull:'从电脑获取',qrTitle:'手机扫码连接',qrSub:'使用 BloodDesk Android 扫码',copyCode:'复制访问码',close:'关闭',copied:'已复制',sent:'已发送到电脑',pulled:'已获取电脑剪贴板',badPin:'PIN 或密码错误',locked:'失败3次已锁定'}
+  };
+  const LANG_LIST = Object.keys(I18N);
+  let curLang = localStorage.getItem('bdk_lang') || ((navigator.language || 'es').slice(0, 2).toLowerCase());
+  if (!I18N[curLang]) curLang = 'en';
+  const T = () => I18N[curLang];
+  function applyLang() {
+    const t = T();
+    document.documentElement.lang = curLang;
+    document.getElementById('langBtn').textContent = curLang.toUpperCase() + ' ▾';
+    document.querySelector('[data-i18n="pinLabel"]').textContent = t.pinLabel;
+    document.getElementById('connectBtn').textContent = t.connect;
+    document.getElementById('qrPreBtn').textContent = t.qrCode;
+    document.getElementById('viewBtn').textContent = t.view;
+    document.getElementById('keysBtn').textContent = t.keys;
+    document.getElementById('clipBtn').textContent = t.clip;
+    document.getElementById('kbBtn').textContent = t.kb;
+    document.getElementById('fsBtn').textContent = t.fs;
+    document.getElementById('discBtn').textContent = t.exit;
+    document.querySelector('#viewPop .pop-title').textContent = t.qTitle;
+    document.querySelector('[data-q="2"]').textContent = t.q2;
+    document.querySelector('[data-q="1"]').textContent = t.q1;
+    document.querySelector('[data-q="0"]').textContent = t.q0;
+    scaleBtn.textContent = actualScale ? '1:1' : t.fit;
+    ctrlBtn.textContent = allowControl ? t.ctrl : t.viewOnly;
+    document.querySelector('#keysPop .pop-title').textContent = t.kTitle;
+    document.querySelector('#clipPop .pop-title').textContent = t.cTitle;
+    document.getElementById('clipSendBtn').textContent = t.cSend;
+    document.getElementById('clipPullBtn').textContent = t.cPull;
+    document.getElementById('qrTitle').textContent = t.qrTitle;
+    document.querySelector('.qr-box p').textContent = t.qrSub;
+    document.getElementById('copyPairBtn').textContent = t.copyCode;
+    document.querySelector('#qrDialog form button').textContent = t.close;
+  }
+  document.getElementById('langBtn').onclick = () => {
+    curLang = LANG_LIST[(LANG_LIST.indexOf(curLang) + 1) % LANG_LIST.length];
+    localStorage.setItem('bdk_lang', curLang);
+    applyLang();
+  };
+  applyLang();
 
   let ws = null, pingTimer = 0, toastTimer = 0;
   let allowControl = true, actualScale = false;
@@ -558,18 +607,18 @@ pub fn viewer_html(
   document.getElementById('copyPairBtn').onclick = () => {
     const code = document.getElementById('pairCodeText').textContent.trim();
     navigator.clipboard?.writeText(code).catch(() => {});
-    showToast('Código copiado');
+    showToast(T().copied);
   };
   ctrlBtn.onclick = () => {
     allowControl = !allowControl;
-    ctrlBtn.textContent = allowControl ? 'Control' : 'Solo ver';
+    ctrlBtn.textContent = allowControl ? T().ctrl : T().viewOnly;
     ctrlBtn.classList.toggle('on', allowControl);
   };
   scaleBtn.onclick = () => {
     actualScale = !actualScale;
     canvas.classList.toggle('scale-actual', actualScale);
     stage.classList.toggle('scroll-stage', actualScale);
-    scaleBtn.textContent = actualScale ? '1:1' : 'Ajustar';
+    scaleBtn.textContent = actualScale ? '1:1' : T().fit;
   };
   document.getElementById('kbBtn').onclick = () => kbTrap.focus();
   document.getElementById('fsBtn').onclick = () => {
@@ -584,7 +633,7 @@ pub fn viewer_html(
       syncQualUI();
       sendPacket(26, new Uint8Array([qualMode]));
       closePop('viewPop');
-      showToast(['Exacto', 'Nítido', 'Rápido'][qualMode]);
+      showToast([T().q0, T().q1, T().q2][qualMode]);
     };
   }
 
@@ -610,7 +659,7 @@ pub fn viewer_html(
   document.getElementById('clipSendBtn').onclick = () => {
     if (!allowControl || !ws || ws.readyState !== 1) return;
     const t = clipText.value;
-    if (t) { sendPacket(24, new TextEncoder().encode(t)); showToast('Enviado al PC'); }
+    if (t) { sendPacket(24, new TextEncoder().encode(t)); showToast(T().sent); }
     closePop('clipPop');
   };
   document.getElementById('clipPullBtn').onclick = () => {
@@ -757,13 +806,13 @@ pub fn viewer_html(
         clearInterval(pingTimer); pingTimer = setInterval(sendPing, 2000);
       } else if (kind === 6) {
         const msg = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
-        errEl.textContent = msg === 'locked' ? 'Sesión bloqueada tras 3 intentos' : 'PIN incorrecto';
+        errEl.textContent = msg === 'locked' ? T().locked : T().badPin;
         dot.classList.add('err'); pinInput.select();
       } else if (kind === 24 && plen > 0) {
         const txt = new TextDecoder().decode(new Uint8Array(ev.data, 16, plen));
         clipText.value = txt;
         navigator.clipboard?.writeText(txt).catch(() => {});
-        showToast('Portapapeles traído del PC');
+        showToast(T().pulled);
       } else if (kind === 41 && plen >= 8) {
         const ms = Math.max(0.1, performance.now() - dv.getFloat64(16, true));
         rttEl.textContent = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
@@ -876,7 +925,11 @@ pub fn viewer_html(
   kbTrap.addEventListener('input', () => {
     if (!allowControl) { kbTrap.value = ''; return; }
     for (const ch of kbTrap.value) {
-      const code = ch.charCodeAt(0), d = new Uint8Array(6), u = new Uint8Array(6);
+      const code = ch.charCodeAt(0);
+      if (code >= 97 && code <= 122) { const vk = code - 32; sendKey(vk, true); sendKey(vk, false); continue; }
+      if (code >= 65 && code <= 90) { sendKey(16, true); sendKey(code, true); sendKey(code, false); sendKey(16, false); continue; }
+      if ((code >= 48 && code <= 57) || code === 32) { sendKey(code, true); sendKey(code, false); continue; }
+      const d = new Uint8Array(6), u = new Uint8Array(6);
       const dd = new DataView(d.buffer), du = new DataView(u.buffer);
       dd.setUint16(0, code, true); dd.setUint16(2, 0xffff, true); d[4] = 1;
       du.setUint16(0, code, true); du.setUint16(2, 0xffff, true); u[4] = 0;

@@ -4,44 +4,48 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 /**
- * Persistent preferences for BloodDesk mobile display, input, and accessibility.
+ * Persistent preferences for BloodDesk v1.0.0 mobile display, input, gaming, and 8-language i18n.
  */
 public final class UiPrefs {
-    private static final String PREF = "blooddesk_ui_prefs_v3";
+    private static final String PREF = "blooddesk_ui_prefs_v4";
 
-    public boolean touchMode = false;          // false = Mouse/Trackpad mode, true = Touch mode
-    public boolean showFloatingMouse = false;  // Optional translucent floating virtual mouse
+    public boolean touchMode = false;          // false = Mouse/Trackpad mode, true = Direct Touch mode
     public boolean lockCanvas = false;         // Lock zoom/pan canvas
     public int pointerSpeed = 1;               // 0 = Precise, 1 = Normal, 2 = Fast
     public boolean autoFollowCursor = true;
     public boolean scrollRail = true;
     public boolean haptics = true;
     public boolean showTelemetry = true;
+    public boolean gamePadEnabled = false;     // Holdable WASD + Space + L/R + 1-4 gaming overlay
+    public String langCode = "";               // "" = auto OS locale, or es/en/fr/de/pt/it/ja/zh
 
     private final SharedPreferences sp;
 
     public UiPrefs(Context ctx) {
         sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
         touchMode = sp.getBoolean("touch_mode", false);
-        showFloatingMouse = sp.getBoolean("floating_mouse", false);
         lockCanvas = sp.getBoolean("lock_canvas", false);
         pointerSpeed = sp.getInt("pointer_speed", 1);
         autoFollowCursor = sp.getBoolean("auto_follow", true);
         scrollRail = sp.getBoolean("scroll_rail", true);
         haptics = sp.getBoolean("haptics", true);
         showTelemetry = sp.getBoolean("show_telemetry", true);
+        gamePadEnabled = sp.getBoolean("gamepad", false);
+        langCode = sp.getString("lang_code", "");
+        I18n.applySavedLang(langCode);
     }
 
     public void save() {
         sp.edit()
                 .putBoolean("touch_mode", touchMode)
-                .putBoolean("floating_mouse", showFloatingMouse)
                 .putBoolean("lock_canvas", lockCanvas)
                 .putInt("pointer_speed", pointerSpeed)
                 .putBoolean("auto_follow", autoFollowCursor)
                 .putBoolean("scroll_rail", scrollRail)
                 .putBoolean("haptics", haptics)
                 .putBoolean("show_telemetry", showTelemetry)
+                .putBoolean("gamepad", gamePadEnabled)
+                .putString("lang_code", langCode)
                 .apply();
     }
 

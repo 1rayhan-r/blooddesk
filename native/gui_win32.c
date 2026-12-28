@@ -1,6 +1,8 @@
-// BloodDesk Native Windows Desktop GUI (v0.9.1 — Unslopped Darkroom Craft).
+// BloodDesk Native Windows Desktop GUI (v1.0.0 — Darkroom Editorial Craft).
 // Pure Win32 C11 + ClearType + 32-bit anti-aliased DIB — zero Electron/Flutter/WebView2.
-// Internet 4G/5G tunnel always ON by default, automatic free-port selection, instant crisp QR.
+// Features: Always-on 4G/5G Internet QR + Tailscale P2P auto-detect, 60/120 FPS toggle,
+// AnyDesk-style Persistent Unattended Password (salted SHA-256) + Auto-Start with Windows,
+// and full 8-language localization (ES, EN, FR, DE, PT, IT, JA, ZH).
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -17,34 +19,250 @@
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
-// ---- Palette: quiet obsidian ramp, soft surfaces, single disciplined crimson accent ----
-#define C_BG          0x0A0B0Fu
-#define C_SIDEBAR     0x11131Au
-#define C_SURFACE     0x161922u
-#define C_SURFACE_HI  0x1E222Fu
-#define C_SURFACE_PR  0x252A39u
-#define C_BORDER      0x212532u
-#define C_BORDER_HI   0x313749u
-#define C_TEXT        0xF3F4F7u
-#define C_SEC         0x949CADu
-#define C_MUTED       0x636B7Eu
+// ---- Darkroom Editorial Palette (A24 cinema obsidian + single disciplined crimson accent) ----
+#define C_BG          0x08090Du
+#define C_SIDEBAR     0x0E1016u
+#define C_SURFACE     0x141720u
+#define C_SURFACE_HI  0x1B1F2Cu
+#define C_SURFACE_PR  0x222736u
+#define C_BORDER      0x1E222Fu
+#define C_BORDER_HI   0x2F3548u
+#define C_TEXT        0xF4F5F8u
+#define C_SEC         0x969EB0u
+#define C_MUTED       0x626A7Du
 #define C_CRIMSON     0xD9143Au
-#define C_CRIMSON_HI  0xEF234Au
-#define C_CRIMSON_PR  0xB80E2Fu
+#define C_CRIMSON_HI  0xF0254Du
+#define C_CRIMSON_PR  0xB30D2Du
 #define C_EMERALD     0x10B981u
 #define C_AMBER       0xF59E0Bu
 
 #define ID_EDIT_REMOTE  1001
+#define ID_EDIT_PASS    1002
 #define ID_TIMER_POLL   2001
 #define WM_CF_READY     (WM_USER + 1)
 #define WM_WAN_LIVE     (WM_USER + 2)
+
+// ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
+enum {
+    L_ES = 0, L_EN, L_FR, L_DE, L_PT, L_IT, L_JA, L_ZH, LANG_COUNT
+};
+
+typedef struct {
+    const char *code;
+    const char *st_session;
+    const char *st_online;
+    const char *st_ts;
+    const char *st_conn;
+    const char *st_ready;
+    const char *qr_loading;
+    const char *scan_hint;
+    const char *copy_code;
+    const char *new_pin;
+    const char *connect_title;
+    const char *connect_ph;
+    const char *connect_btn;
+    const char *unatt_title;
+    const char *unatt_active;
+    const char *unatt_off;
+    const char *pass_ph;
+    const char *save_btn;
+    const char *clear_btn;
+    const char *autostart_lbl;
+    const char *recents_title;
+    const char *recents_empty;
+    const char *open_web;
+    const char *copy_link;
+    const char *copy_ts;
+    const char *t_code_copied;
+    const char *t_id_copied;
+    const char *t_pin_updated;
+    const char *t_link_copied;
+    const char *t_ts_copied;
+    const char *t_paste_code;
+    const char *t_opening;
+    const char *t_pass_saved;
+    const char *t_pass_cleared;
+    const char *t_pass_short;
+    const char *t_auto_on;
+    const char *t_auto_off;
+    const char *t_fps_set;
+    const char *remote_pc;
+} LangPack;
+
+static const LangPack LANGS[LANG_COUNT] = {
+    // 0: Español
+    { "ES", "En sesión", "En línea · 4G", "Tailscale P2P", "Conectando...", "Listo",
+      "Cargando QR...", "Escanea desde BloodDesk Android", "Copiar código de acceso", "Nuevo",
+      "Conectar a otro PC", "Pega el código de acceso o IP...", "Conectar",
+      "Acceso fijo sin asistencia", "Activa", "Desactivada",
+      "Contraseña permanente (mín. 4)...", "Guardar", "Quitar", "Iniciar con Windows",
+      "Recientes", "Aquí aparecerán los equipos a los que te conectes.",
+      "Abrir visor web", "Copiar enlace", "Copiar Tailscale",
+      "Código copiado", "ID permanente copiado", "PIN actualizado", "Enlace copiado",
+      "Código Tailscale copiado", "Pega un código de acceso", "Abriendo sesión...",
+      "Contraseña fija guardada", "Contraseña fija eliminada", "Mínimo 4 caracteres",
+      "Inicio con Windows activado", "Inicio con Windows desactivado", "Modo %d FPS activado", "PC Remoto" },
+    // 1: English
+    { "EN", "In session", "Online · 4G", "Tailscale P2P", "Connecting...", "Ready",
+      "Loading QR...", "Scan with BloodDesk Android", "Copy access code", "New",
+      "Connect to another PC", "Paste access code or IP...", "Connect",
+      "Unattended persistent access", "Active", "Off",
+      "Permanent password (min 4)...", "Save", "Clear", "Start with Windows",
+      "Recent", "Computers you connect to will appear here.",
+      "Open web viewer", "Copy link", "Copy Tailscale",
+      "Code copied", "Permanent ID copied", "PIN refreshed", "Link copied",
+      "Tailscale code copied", "Paste an access code", "Opening session...",
+      "Unattended password saved", "Unattended password cleared", "Minimum 4 characters",
+      "Auto-start enabled", "Auto-start disabled", "%d FPS mode active", "Remote PC" },
+    // 2: Français
+    { "FR", "En session", "En ligne · 4G", "Tailscale P2P", "Connexion...", "Prêt",
+      "Chargement QR...", "Scannez avec BloodDesk Android", "Copier le code d'accès", "Nouveau",
+      "Connecter un autre PC", "Collez le code d'accès ou IP...", "Connecter",
+      "Accès permanent sans présence", "Actif", "Inactif",
+      "Mot de passe permanent (min 4)...", "Enregistrer", "Effacer", "Lancer avec Windows",
+      "Récents", "Les ordinateurs récents apparaîtront ici.",
+      "Ouvrir le lecteur web", "Copier le lien", "Copier Tailscale",
+      "Code copié", "ID permanent copié", "PIN mis à jour", "Lien copié",
+      "Code Tailscale copié", "Collez un code d'accès", "Ouverture...",
+      "Mot de passe enregistré", "Mot de passe supprimé", "4 caractères minimum",
+      "Démarrage auto activé", "Démarrage auto désactivé", "Mode %d FPS actif", "PC Distant" },
+    // 3: Deutsch
+    { "DE", "Verbunden", "Online · 4G", "Tailscale P2P", "Verbinde...", "Bereit",
+      "QR wird geladen...", "Mit BloodDesk Android scannen", "Zugangscode kopieren", "Neu",
+      "Mit anderem PC verbinden", "Zugangscode oder IP einfügen...", "Verbinden",
+      "Unbeaufsichtigter Zugriff", "Aktiv", "Aus",
+      "Dauerhaftes Passwort (min. 4)...", "Speichern", "Löschen", "Mit Windows starten",
+      "Zuletzt genutzt", "Verbundene Computer erscheinen hier.",
+      "Web-Viewer öffnen", "Link kopieren", "Tailscale kopieren",
+      "Code kopiert", "Dauer-ID kopiert", "PIN erneuert", "Link kopiert",
+      "Tailscale-Code kopiert", "Zugangscode einfügen", "Sitzung wird geöffnet...",
+      "Passwort gespeichert", "Passwort entfernt", "Mindestens 4 Zeichen",
+      "Autostart aktiviert", "Autostart deaktiviert", "%d-FPS-Modus aktiv", "Remote-PC" },
+    // 4: Português
+    { "PT", "Em sessão", "Online · 4G", "Tailscale P2P", "Conectando...", "Pronto",
+      "Carregando QR...", "Escaneie no BloodDesk Android", "Copiar código de acesso", "Novo",
+      "Conectar a outro PC", "Cole o código de acesso ou IP...", "Conectar",
+      "Acesso fixo sem assistência", "Ativo", "Desligado",
+      "Senha permanente (mín. 4)...", "Salvar", "Remover", "Iniciar com Windows",
+      "Recentes", "Os computadores conectados aparecerão aqui.",
+      "Abrir visor web", "Copiar link", "Copiar Tailscale",
+      "Código copiado", "ID permanente copiado", "PIN atualizado", "Link copiado",
+      "Código Tailscale copiado", "Cole um código de acesso", "Abrindo sessão...",
+      "Senha permanente salva", "Senha removida", "Mínimo 4 caracteres",
+      "Início automático ativado", "Início automático desativado", "Modo %d FPS ativo", "PC Remoto" },
+    // 5: Italiano
+    { "IT", "In sessione", "Online · 4G", "Tailscale P2P", "Connessione...", "Pronto",
+      "Caricamento QR...", "Scansiona con BloodDesk Android", "Copia codice di accesso", "Nuovo",
+      "Connetti a un altro PC", "Incolla codice di accesso o IP...", "Connetti",
+      "Accesso fisso non presidiato", "Attivo", "Spento",
+      "Password fissa (min. 4)...", "Salva", "Rimuovi", "Avvia con Windows",
+      "Recenti", "I computer a cui ti connetti appariranno qui.",
+      "Apri viewer web", "Copia link", "Copia Tailscale",
+      "Codice copiato", "ID permanente copiato", "PIN aggiornato", "Link copiato",
+      "Codice Tailscale copiato", "Incolla un codice", "Apertura sessione...",
+      "Password fissa salvata", "Password rimossa", "Minimo 4 caratteri",
+      "Avvio con Windows attivo", "Avvio con Windows disattivo", "Modalità %d FPS attiva", "PC Remoto" },
+    // 6: 日本語
+    { "JA", "接続中", "オンライン · 4G", "Tailscale P2P", "接続中...", "待機中",
+      "QR読込中...", "BloodDesk Androidでスキャン", "アクセスコードをコピー", "更新",
+      "他のPCに接続", "アクセスコードまたはIPを入力...", "接続",
+      "常時リモートアクセス", "有効", "無効",
+      "固定パスワード (4文字以上)...", "保存", "削除", "Windows起動時に開始",
+      "最近の接続", "接続したPCがここに表示されます。",
+      "Webビューアを開く", "リンクをコピー", "Tailscaleをコピー",
+      "コードをコピーしました", "固定IDをコピーしました", "PINを更新しました", "リンクをコピーしました",
+      "Tailscaleコードをコピーしました", "コードを入力してください", "セッションを開いています...",
+      "固定パスワードを保存しました", "固定パスワードを削除しました", "4文字以上で入力してください",
+      "自動起動を有効にしました", "自動起動を無効にしました", "%d FPS モード有効", "リモートPC" },
+    // 7: 中文
+    { "ZH", "会话中", "在线 · 4G", "Tailscale 直连", "连接中...", "就绪",
+      "正在生成二维码...", "使用 BloodDesk Android 扫码", "复制访问码", "刷新",
+      "连接到其他电脑", "粘贴访问码或 IP 地址...", "连接",
+      "无人值守固定访问", "已开启", "未开启",
+      "永久密码 (至少4位)...", "保存", "清除", "随 Windows 自动启动",
+      "最近连接", "您连接过的电脑将显示在这里。",
+      "打开网页端", "复制链接", "复制 Tailscale",
+      "访问码已复制", "永久 ID 已复制", "PIN 已更新", "链接已复制",
+      "Tailscale 码已复制", "请输入访问码", "正在打开会话...",
+      "固定密码已保存", "固定密码已清除", "密码至少 4 个字符",
+      "已开启开机自启", "已关闭开机自启", "已切换至 %d FPS", "远程电脑" }
+};
+
+// ==================== COMPACT PURE-C FIPS 180-4 SHA-256 ====================
+static const uint32_t SHA256_K[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+
+static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+static void sha256_block(uint32_t s[8], const uint8_t b[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)b[i*4] << 24) | ((uint32_t)b[i*4+1] << 16) | ((uint32_t)b[i*4+2] << 8) | b[i*4+3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+        uint32_t s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=s[0], bb=s[1], c=s[2], d=s[3], e=s[4], f=s[5], g=s[6], h=s[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + SHA256_K[i] + w[i];
+        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2;
+    }
+    s[0]+=a; s[1]+=bb; s[2]+=c; s[3]+=d; s[4]+=e; s[5]+=f; s[6]+=g; s[7]+=h;
+}
+
+static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    uint32_t s[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    size_t i = 0;
+    while (i + 64u <= len) { sha256_block(s, data + i); i += 64u; }
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    size_t rem = len - i;
+    if (rem > 0) memcpy(tail, data + i, rem);
+    tail[rem] = 0x80u;
+    size_t total = (rem < 56u) ? 64u : 128u;
+    uint64_t bits = (uint64_t)len * 8ull;
+    for (int k = 0; k < 8; k++) tail[total - 1u - (size_t)k] = (uint8_t)((bits >> (k * 8)) & 0xFFu);
+    sha256_block(s, tail);
+    if (total == 128u) sha256_block(s, tail + 64);
+    static const char HEX[] = "0123456789abcdef";
+    for (int k = 0; k < 8; k++) {
+        for (int n = 7; n >= 0; n--) {
+            out_hex[k * 8 + (7 - n)] = HEX[(s[k] >> (n * 4)) & 0xFu];
+        }
+    }
+    out_hex[64] = '\0';
+}
 
 typedef enum {
     ACT_NONE = 0,
     ACT_COPY_CODE,
     ACT_COPY_ID,
     ACT_REGEN_PIN,
+    ACT_TOGGLE_FPS,
+    ACT_CYCLE_LANG,
     ACT_CONNECT,
+    ACT_SAVE_PASS,
+    ACT_CLEAR_PASS,
+    ACT_TOGGLE_AUTOSTART,
+    ACT_COPY_TS,
     ACT_OPEN_WEB,
     ACT_COPY_URL,
     ACT_RECENT_BASE = 100,
@@ -64,10 +282,12 @@ typedef struct {
 typedef struct {
     HWND hwnd;
     HWND edit_remote;
-    WNDPROC orig_edit_proc;
+    HWND edit_pass;
+    WNDPROC orig_remote_proc;
+    WNDPROC orig_pass_proc;
     HBRUSH edit_brush;
     HICON app_icon;
-    HFONT f_brand, f_h1, f_h2, f_body, f_small, f_mono, f_mono_sm;
+    HFONT f_serif, f_h1, f_h2, f_body, f_small, f_mono, f_mono_sm, f_tiny;
     float dpi;
 
     HDC mem_dc;
@@ -75,10 +295,16 @@ typedef struct {
     uint32_t *px;
     int w, h;
 
-    HitBox hits[48];
+    HitBox hits[64];
     int hit_count;
     ActionId hover_id;
     ActionId press_id;
+
+    int lang;
+    int target_fps;
+    int autostart_on;
+    int has_unattended;
+    char pass_hash[128];
 
     int port;
     int wan_ready;
@@ -92,7 +318,9 @@ typedef struct {
     char pair_code[128];
     char web_url[256];
     char wan_host[160];
-    char toast_msg[96];
+    char ts_ip[48];
+    char ts_code[64];
+    char toast_msg[128];
     DWORD toast_until;
 
     int qr_size;
@@ -114,6 +342,7 @@ typedef struct {
 
 static GuiApp g_app;
 
+static const LangPack *L(void) { return &LANGS[g_app.lang % LANG_COUNT]; }
 static int dp(int v) { return (int)roundf((float)v * g_app.dpi); }
 
 static uint32_t rgb_to_bgra(uint32_t c, uint8_t a) {
@@ -150,6 +379,21 @@ static void fill_rect(int x, int y, int rw, int rh, uint32_t col) {
     for (int py = y0; py < y1; py++) {
         uint32_t *row = g_app.px + (size_t)py * (size_t)g_app.w;
         for (int px = x0; px < x1; px++) row[px] = v;
+    }
+}
+
+// Subtle vertical darkroom crimson sheen at top of left panel (editorial cinema depth, zero neon glow).
+static void fill_crimson_sheen(int x, int y, int rw, int rh) {
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + rw > g_app.w ? g_app.w : x + rw;
+    int y1 = y + rh > g_app.h ? g_app.h : y + rh;
+    float inv_h = rh > 0 ? (1.0f / (float)rh) : 0.0f;
+    for (int py = y0; py < y1; py++) {
+        float t = 1.0f - ((float)(py - y) * inv_h);
+        float a = t * t * 0.14f;
+        uint32_t *row = g_app.px + (size_t)py * (size_t)g_app.w;
+        for (int px = x0; px < x1; px++) blend_px(&row[px], C_CRIMSON, a);
     }
 }
 
@@ -216,8 +460,20 @@ static void fill_circle(float cx, float cy, float rad, uint32_t col) {
     }
 }
 
+// Crimson optical corner brackets framing the QR scanner centerpiece.
+static void draw_qr_reticle(int x, int y, int sz, int arm, int th, uint32_t col) {
+    fill_rect(x, y, arm, th, col);
+    fill_rect(x, y, th, arm, col);
+    fill_rect(x + sz - arm, y, arm, th, col);
+    fill_rect(x + sz - th, y, th, arm, col);
+    fill_rect(x, y + sz - th, arm, th, col);
+    fill_rect(x, y + sz - arm, th, arm, col);
+    fill_rect(x + sz - arm, y + sz - th, arm, th, col);
+    fill_rect(x + sz - th, y + sz - arm, th, arm, col);
+}
+
 static void draw_brand_mark(int x, int y, int sz) {
-    fill_round_rect(x, y, sz, sz, (float)sz * 0.25f, 0x0C0D12u, C_BORDER_HI);
+    fill_round_rect(x, y, sz, sz, (float)sz * 0.25f, 0x0A0B0Fu, C_BORDER_HI);
     float cx = (float)x + (float)sz * 0.5f;
     float cy = (float)y + (float)sz * 0.58f;
     float r = (float)sz * 0.26f;
@@ -278,7 +534,7 @@ static HICON create_brand_icon(int sz) {
             float inside0 = dx0 > dy0 ? dx0 : dy0;
             float dist0 = sqrtf(qx0 * qx0 + qy0 * qy0) + (inside0 < 0.0f ? inside0 : 0.0f) - rad;
             if (dist0 > 0.5f) continue;
-            uint32_t col = (dist0 > -1.3f) ? C_BORDER_HI : 0x0C0D12u;
+            uint32_t col = (dist0 > -1.3f) ? C_BORDER_HI : 0x0A0B0Fu;
             int in_drop = 0;
             if (fy >= cy) {
                 float dx = fx - cx, dy = fy - cy;
@@ -306,16 +562,20 @@ static HICON create_brand_icon(int sz) {
 }
 
 static LRESULT CALLBACK edit_subproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    LRESULT r = CallWindowProcW(g_app.orig_edit_proc, hwnd, msg, wp, lp);
+    WNDPROC orig = (hwnd == g_app.edit_pass) ? g_app.orig_pass_proc : g_app.orig_remote_proc;
+    LRESULT r = CallWindowProcW(orig, hwnd, msg, wp, lp);
     if (msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0) {
         HDC hdc = GetDC(hwnd);
         if (hdc) {
             RECT rc;
             GetClientRect(hwnd, &rc);
+            const char *ph = (hwnd == g_app.edit_pass) ? L()->pass_ph : L()->connect_ph;
+            wchar_t wph[128];
+            int n = MultiByteToWideChar(CP_UTF8, 0, ph, -1, wph, 128);
             HFONT old = (HFONT)SelectObject(hdc, g_app.f_body);
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, rgb_to_cref(C_MUTED));
-            DrawTextW(hdc, L"Pega el código de acceso...", -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (n > 1) DrawTextW(hdc, wph, n - 1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, old);
             ReleaseDC(hwnd, hdc);
         }
@@ -324,7 +584,7 @@ static LRESULT CALLBACK edit_subproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }
 
 static void add_hit(int x, int y, int rw, int rh, ActionId id) {
-    if (g_app.hit_count >= 48) return;
+    if (g_app.hit_count >= 64) return;
     HitBox *hb = &g_app.hits[g_app.hit_count++];
     hb->rc.left = x; hb->rc.top = y; hb->rc.right = x + rw; hb->rc.bottom = y + rh;
     hb->id = id;
@@ -344,7 +604,7 @@ static void draw_text_utf8(const char *utf8, int x, int y, int rw, int rh, HFONT
 }
 
 static void draw_button(int x, int y, int rw, int rh, const char *label, ActionId id, int style, HFONT f) {
-    // style: 0 = surface, 1 = primary crimson, 2 = quiet ghost
+    // style: 0 = surface, 1 = primary crimson, 2 = quiet ghost, 3 = emerald tint active
     int hov = (g_app.hover_id == id);
     int prs = (g_app.press_id == id);
     uint32_t bg, bd, fg;
@@ -356,19 +616,23 @@ static void draw_button(int x, int y, int rw, int rh, const char *label, ActionI
         bg = prs ? C_SURFACE_HI : (hov ? C_SURFACE : C_BG);
         bd = hov ? C_BORDER : bg;
         fg = hov ? C_TEXT : C_SEC;
+    } else if (style == 3) {
+        bg = prs ? 0x0C3A2Du : (hov ? 0x104737u : 0x0D3328u);
+        bd = 0x196950u;
+        fg = 0x6EE7B7u;
     } else {
         bg = prs ? C_SURFACE_PR : (hov ? C_SURFACE_HI : C_SURFACE);
         bd = hov ? C_BORDER_HI : C_BORDER;
         fg = C_TEXT;
     }
-    fill_round_rect(x, y, rw, rh, (float)dp(10), bg, bd);
-    draw_text_utf8(label, x + dp(8), y, rw - dp(16), rh, f ? f : g_app.f_body, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    fill_round_rect(x, y, rw, rh, (float)dp(9), bg, bd);
+    draw_text_utf8(label, x + dp(6), y, rw - dp(12), rh, f ? f : g_app.f_body, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     add_hit(x, y, rw, rh, id);
 }
 
 static void show_toast(const char *msg) {
     snprintf(g_app.toast_msg, sizeof(g_app.toast_msg), "%s", msg);
-    g_app.toast_until = GetTickCount() + 2000u;
+    g_app.toast_until = GetTickCount() + 2200u;
     InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
@@ -429,6 +693,114 @@ static void get_data_path_w(const wchar_t *filename, wchar_t out[MAX_PATH]) {
     _snwprintf(out, MAX_PATH, L"%ls\\%ls", dir, filename);
 }
 
+static int detect_os_lang(void) {
+    LANGID id = GetUserDefaultUILanguage();
+    switch (PRIMARYLANGID(id)) {
+        case LANG_SPANISH:    return L_ES;
+        case LANG_ENGLISH:    return L_EN;
+        case LANG_FRENCH:     return L_FR;
+        case LANG_GERMAN:     return L_DE;
+        case LANG_PORTUGUESE: return L_PT;
+        case LANG_ITALIAN:    return L_IT;
+        case LANG_JAPANESE:   return L_JA;
+        case LANG_CHINESE:    return L_ZH;
+        default:              return L_EN;
+    }
+}
+
+static int check_autostart_registry(void) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return 0;
+    }
+    DWORD type = 0, cb = 0;
+    LONG rc = RegQueryValueExW(hk, L"BloodDesk", NULL, &type, NULL, &cb);
+    RegCloseKey(hk);
+    return (rc == ERROR_SUCCESS && cb > 0) ? 1 : 0;
+}
+
+static int set_autostart_registry(int enable) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hk) != ERROR_SUCCESS) {
+        return 0;
+    }
+    LONG rc;
+    if (enable) {
+        wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        _snwprintf(cmd, MAX_PATH + 32, L"\"%ls\" ui", exe);
+        rc = RegSetValueExW(hk, L"BloodDesk", 0, REG_SZ, (const BYTE *)cmd, (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
+    } else {
+        rc = RegDeleteValueW(hk, L"BloodDesk");
+        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+    }
+    RegCloseKey(hk);
+    return rc == ERROR_SUCCESS;
+}
+
+static void save_config(void) {
+    wchar_t path[MAX_PATH];
+    get_data_path_w(L"config.ini", path);
+    FILE *f = _wfopen(path, L"w");
+    if (!f) return;
+    fprintf(f, "lang=%s\n", LANGS[g_app.lang % LANG_COUNT].code);
+    fprintf(f, "fps=%d\n", g_app.target_fps);
+    if (g_app.has_unattended && g_app.pass_hash[0]) {
+        fprintf(f, "pass_hash=%s\n", g_app.pass_hash);
+    }
+    fclose(f);
+}
+
+static void load_config(void) {
+    g_app.lang = detect_os_lang();
+    g_app.target_fps = 60;
+    g_app.has_unattended = 0;
+    g_app.pass_hash[0] = '\0';
+    g_app.autostart_on = check_autostart_registry();
+
+    wchar_t path[MAX_PATH];
+    get_data_path_w(L"config.ini", path);
+    FILE *f = _wfopen(path, L"r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (strncmp(line, "lang=", 5) == 0) {
+            for (int i = 0; i < LANG_COUNT; i++) {
+                if (_stricmp(line + 5, LANGS[i].code) == 0) { g_app.lang = i; break; }
+            }
+        } else if (strncmp(line, "fps=", 4) == 0) {
+            int fv = atoi(line + 4);
+            if (fv == 120 || fv == 60) g_app.target_fps = fv;
+        } else if (strncmp(line, "pass_hash=", 10) == 0) {
+            if (strlen(line + 10) >= 66 && strchr(line + 10, ':')) {
+                snprintf(g_app.pass_hash, sizeof(g_app.pass_hash), "%s", line + 10);
+                g_app.has_unattended = 1;
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void make_salted_pass_hash(const char *password, char out[128]) {
+    // 128-bit salt mixed from QPC + TickCount + PID + address entropy.
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    uint64_t s1 = (uint64_t)qpc.QuadPart ^ ((uint64_t)GetTickCount() << 32) ^ 0x9E3779B97F4A7C15ull;
+    uint64_t s2 = ((uint64_t)GetCurrentProcessId() << 17) ^ (uintptr_t)out ^ 0xBF58476D1CE4E5B9ull;
+    char salt[33];
+    snprintf(salt, sizeof(salt), "%016llx%016llx", (unsigned long long)s1, (unsigned long long)s2);
+
+    char msg[320];
+    int mlen = snprintf(msg, sizeof(msg), "BDK-PASS-V1:%s:%s", salt, password);
+    if (mlen < 0) mlen = 0;
+    if ((size_t)mlen >= sizeof(msg)) mlen = (int)sizeof(msg) - 1;
+    char digest[65];
+    sha256_hex((const uint8_t *)msg, (size_t)mlen, digest);
+    snprintf(out, 128, "%s:%s", salt, digest);
+}
+
 static void load_recents(void) {
     g_app.recent_count = 0;
     wchar_t path[MAX_PATH];
@@ -473,7 +845,7 @@ static void add_recent(const char *code) {
     }
     if (g_app.recent_count == 8) g_app.recent_count = 7;
     memmove(&g_app.recents[1], &g_app.recents[0], (size_t)g_app.recent_count * sizeof(RecentItem));
-    snprintf(g_app.recents[0].label, 64, "PC Remoto");
+    snprintf(g_app.recents[0].label, 64, "%s", L()->remote_pc);
     snprintf(g_app.recents[0].code, 160, "%s", code);
     g_app.recent_count++;
     save_recents();
@@ -506,11 +878,11 @@ static void start_host_process(void) {
     MultiByteToWideChar(CP_UTF8, 0, g_app.pin, -1, pin_w, 32);
     if (g_app.wan_ready && g_app.wan_host[0]) {
         MultiByteToWideChar(CP_UTF8, 0, g_app.wan_host, -1, wan_w, 192);
-        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps 60 --pin %ls --public https://%ls --gui-ipc",
-            exe_path, g_app.port, pin_w, wan_w);
+        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d --pin %ls --public https://%ls --gui-ipc",
+            exe_path, g_app.port, g_app.target_fps, pin_w, wan_w);
     } else {
-        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps 60 --pin %ls --gui-ipc",
-            exe_path, g_app.port, pin_w);
+        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d --pin %ls --gui-ipc",
+            exe_path, g_app.port, g_app.target_fps, pin_w);
     }
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -612,8 +984,8 @@ static int dns_a_live(const char *host, uint32_t dns_ip_be) {
     uint8_t pkt[256];
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0xBD; pkt[1] = 0x01;
-    pkt[2] = 0x01; pkt[3] = 0x00; // standard recursive query
-    pkt[4] = 0x00; pkt[5] = 0x01; // QDCOUNT = 1
+    pkt[2] = 0x01; pkt[3] = 0x00;
+    pkt[4] = 0x00; pkt[5] = 0x01;
     int pos = 12;
     const char *p = host;
     while (*p && pos < 230) {
@@ -627,8 +999,8 @@ static int dns_a_live(const char *host, uint32_t dns_ip_be) {
         p = dot + 1;
     }
     pkt[pos++] = 0;
-    pkt[pos++] = 0; pkt[pos++] = 1; // QTYPE = A
-    pkt[pos++] = 0; pkt[pos++] = 1; // QCLASS = IN
+    pkt[pos++] = 0; pkt[pos++] = 1;
+    pkt[pos++] = 0; pkt[pos++] = 1;
 
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return 0;
@@ -657,7 +1029,6 @@ static DWORD WINAPI wait_wan_dns_thread(LPVOID param) {
     snprintf(host, sizeof(host), "%s", g_app.wan_host);
     WSADATA wsa;
     int wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
-    // Poll 1.1.1.1 / 8.8.8.8 directly over UDP so local Windows DNS cache is never poisoned with premature NXDOMAIN.
     Sleep(2000);
     for (int i = 0; i < 18; i++) {
         if (wsa_ok && (dns_a_live(host, htonl(0x01010101u)) || dns_a_live(host, htonl(0x08080808u)))) {
@@ -701,6 +1072,12 @@ static void handle_host_line(const char *line) {
             } else if (len > 4 && strncmp(p, "url=", 4) == 0) {
                 size_t n = len - 4; if (n > 255) n = 255;
                 memcpy(g_app.web_url, p + 4, n); g_app.web_url[n] = '\0';
+            } else if (len >= 3 && strncmp(p, "ts=", 3) == 0) {
+                size_t n = len - 3; if (n > 47) n = 47;
+                memcpy(g_app.ts_ip, p + 3, n); g_app.ts_ip[n] = '\0';
+            } else if (len >= 7 && strncmp(p, "tscode=", 7) == 0) {
+                size_t n = len - 7; if (n > 63) n = 63;
+                memcpy(g_app.ts_code, p + 7, n); g_app.ts_code[n] = '\0';
             } else if (len > 3 && strncmp(p, "qr=", 3) == 0) {
                 const char *colon = memchr(p + 3, ':', len - 3);
                 if (colon) {
@@ -732,7 +1109,6 @@ static void poll_pipes(void) {
     char chunk[1024];
     DWORD avail = 0;
 
-    // Drain ALL queued host IPC bytes in one tick so the full QR line parses instantaneously!
     while (g_app.host_stdout_r && PeekNamedPipe(g_app.host_stdout_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
         DWORD got = 0;
         if (!ReadFile(g_app.host_stdout_r, chunk, sizeof(chunk) - 1, &got, NULL) || got == 0) break;
@@ -802,7 +1178,7 @@ static void open_remote_target(const char *raw_in) {
     while (*p == ' ' || *p == '\t') p++;
     size_t len = strlen(p);
     while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\r' || p[len - 1] == '\n')) p[--len] = '\0';
-    if (len == 0) { show_toast("Pega un código de acceso"); return; }
+    if (len == 0) { show_toast(L()->t_paste_code); return; }
 
     char url[320] = {0};
     if (_strnicmp(p, "http://", 7) == 0 || _strnicmp(p, "https://", 8) == 0) {
@@ -876,7 +1252,7 @@ static void open_remote_target(const char *raw_in) {
 
     add_recent(raw_in);
     ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
-    show_toast("Abriendo sesión...");
+    show_toast(L()->t_opening);
     InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
@@ -899,19 +1275,29 @@ static void ensure_backbuffer(int w, int h) {
     g_app.h = h;
 }
 
-static void layout_edit_control(void) {
-    if (!g_app.edit_remote) return;
+static void layout_edit_controls(void) {
     RECT cr;
     GetClientRect(g_app.hwnd, &cr);
     int W = cr.right;
-    if (W < dp(400)) return;
-    int sb_w = dp(316);
+    if (W < dp(420)) return;
+    int sb_w = dp(328);
     int mx = sb_w + dp(32);
-    int mr = W - dp(32);
-    int btn_w = dp(112);
-    int inp_w = (mr - mx) - btn_w - dp(12);
-    if (inp_w < dp(120)) inp_w = dp(120);
-    MoveWindow(g_app.edit_remote, mx + dp(14), dp(84), inp_w - dp(28), dp(24), TRUE);
+    int mw = W - mx - dp(32);
+
+    if (g_app.edit_remote) {
+        int btn_w = dp(112);
+        int inp_w = mw - btn_w - dp(12);
+        if (inp_w < dp(120)) inp_w = dp(120);
+        MoveWindow(g_app.edit_remote, mx + dp(14), dp(80), inp_w - dp(28), dp(24), TRUE);
+    }
+    if (g_app.edit_pass) {
+        int ux = mx + dp(16);
+        int uw = mw - dp(32);
+        int right_btns = g_app.has_unattended ? dp(166) : dp(96);
+        int pw = uw - right_btns - dp(10);
+        if (pw < dp(100)) pw = dp(100);
+        MoveWindow(g_app.edit_pass, ux + dp(12), dp(196), pw - dp(24), dp(22), TRUE);
+    }
 }
 
 static void paint_app(HDC hdc) {
@@ -921,33 +1307,40 @@ static void paint_app(HDC hdc) {
     if (W < 64 || H < 64) return;
     ensure_backbuffer(W, H);
     g_app.hit_count = 0;
+    const LangPack *lp = L();
 
-    int sb_w = dp(316);
+    int sb_w = dp(328);
     fill_rect(0, 0, W, H, C_BG);
     fill_rect(0, 0, sb_w, H, C_SIDEBAR);
+    fill_crimson_sheen(0, 0, sb_w, dp(148));
     fill_rect(0, 0, sb_w, dp(2), C_CRIMSON);
     fill_rect(sb_w, 0, 1, H, C_BORDER);
 
-    // ==================== LEFT PANEL: THIS PC (ONE CLEAR MOMENT: THE QR) ====================
+    // ==================== LEFT PANEL: THIS PC (A24 DARKROOM QR CENTERPIECE) ====================
     int sx = dp(28);
     int sw = sb_w - dp(56);
 
-    // Brand + quiet live status dot
-    draw_brand_mark(sx, dp(26), dp(28));
-    draw_text_utf8("BloodDesk", sx + dp(38), dp(26), dp(120), dp(28), g_app.f_brand, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_brand_mark(sx, dp(24), dp(28));
+    draw_text_utf8("BloodDesk", sx + dp(38), dp(22), dp(134), dp(32), g_app.f_serif, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    uint32_t dot_c = g_app.viewer_connected ? C_CRIMSON_HI : (g_app.wan_ready ? C_EMERALD : (g_app.wan_connecting ? C_AMBER : C_EMERALD));
-    const char *st_txt = g_app.viewer_connected ? "En sesión" : (g_app.wan_ready ? "En línea" : (g_app.wan_connecting ? "Conectando..." : "Listo"));
-    int pill_w = dp(92);
+    int has_ts = g_app.ts_ip[0] != '\0';
+    uint32_t dot_c = g_app.viewer_connected ? C_CRIMSON_HI
+        : (has_ts ? C_EMERALD : (g_app.wan_ready ? C_EMERALD : (g_app.wan_connecting ? C_AMBER : C_EMERALD)));
+    const char *st_txt = g_app.viewer_connected ? lp->st_session
+        : (has_ts && !g_app.wan_ready ? lp->st_ts
+        : (g_app.wan_ready ? lp->st_online : (g_app.wan_connecting ? lp->st_conn : lp->st_ready)));
+
+    int pill_w = dp(112);
     int pill_x = sx + sw - pill_w;
-    fill_circle((float)(pill_x + dp(6)), (float)dp(40), (float)dp(3.5f), dot_c);
-    draw_text_utf8(st_txt, pill_x + dp(16), dp(28), pill_w - dp(16), dp(24), g_app.f_small, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    fill_circle((float)(pill_x + dp(6)), (float)dp(38), (float)dp(3.5f), dot_c);
+    draw_text_utf8(st_txt, pill_x + dp(16), dp(26), pill_w - dp(16), dp(24), g_app.f_small, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Crisp large QR centerpiece
-    int qr_box = dp(196);
+    // Crisp 202x202 QR centerpiece framed by crimson optical corner reticles
+    int qr_box = dp(202);
     int qr_x = sx + (sw - qr_box) / 2;
-    int qr_y = dp(78);
-    fill_round_rect(qr_x, qr_y, qr_box, qr_box, (float)dp(16), 0xF6F7F9u, C_BORDER_HI);
+    int qr_y = dp(74);
+    draw_qr_reticle(qr_x - dp(6), qr_y - dp(6), qr_box + dp(12), dp(16), dp(2), C_CRIMSON);
+    fill_round_rect(qr_x, qr_y, qr_box, qr_box, (float)dp(14), 0xF5F6F8u, C_BORDER_HI);
     if (g_app.qr_size > 0) {
         int quiet_pad = dp(14);
         int inner = qr_box - quiet_pad * 2;
@@ -959,77 +1352,130 @@ static void paint_app(HDC hdc) {
         for (int r = 0; r < g_app.qr_size; r++) {
             for (int c = 0; c < g_app.qr_size; c++) {
                 if (g_app.qr_mods[r * g_app.qr_size + c]) {
-                    fill_rect(ox + c * mod_px, oy + r * mod_px, mod_px, mod_px, 0x0A0B0Fu);
+                    fill_rect(ox + c * mod_px, oy + r * mod_px, mod_px, mod_px, 0x08090Du);
                 }
             }
         }
     } else {
-        draw_text_utf8("Cargando QR...", qr_x, qr_y, qr_box, qr_box, g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_text_utf8(lp->qr_loading, qr_x, qr_y, qr_box, qr_box, g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    draw_text_utf8("Escanea desde BloodDesk Android", sx, qr_y + qr_box + dp(12), sw, dp(20), g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(lp->scan_hint, sx, qr_y + qr_box + dp(14), sw, dp(20), g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // One crisp action button to copy the clean alphanumeric access code
+    // Primary copy button
     int copy_y = qr_y + qr_box + dp(44);
-    draw_button(sx, copy_y, sw, dp(42), "Copiar código de acceso", ACT_COPY_CODE, 0, g_app.f_body);
+    draw_button(sx, copy_y, sw, dp(42), lp->copy_code, ACT_COPY_CODE, 0, g_app.f_body);
 
-    // Quiet bottom metadata: ID + PIN (zero clutter, zero extra boxes)
-    int meta_y = copy_y + dp(62);
+    // Quiet bottom metadata: Persistent ID + PIN + 60/120 FPS switch
+    int meta_y = copy_y + dp(60);
     fill_rect(sx, meta_y, sw, 1, C_BORDER);
 
-    int r1_y = meta_y + dp(16);
-    draw_text_utf8("ID", sx, r1_y, dp(40), dp(26), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text_utf8(g_app.device_id[0] ? g_app.device_id : "--- --- ---", sx + dp(40), r1_y, sw - dp(40), dp(26),
+    int r1_y = meta_y + dp(14);
+    draw_text_utf8("ID", sx, r1_y, dp(36), dp(26), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(g_app.device_id[0] ? g_app.device_id : "--- --- ---", sx + dp(36), r1_y, sw - dp(36), dp(26),
         g_app.f_mono, (g_app.hover_id == ACT_COPY_ID) ? 0xFFFFFFu : C_TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     add_hit(sx, r1_y, sw, dp(26), ACT_COPY_ID);
 
     int r2_y = r1_y + dp(34);
-    draw_text_utf8("PIN", sx, r2_y, dp(40), dp(28), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text_utf8(g_app.pin[0] ? g_app.pin : "------", sx + dp(40), r2_y, sw - dp(104), dp(28),
+    draw_text_utf8("PIN", sx, r2_y, dp(36), dp(28), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(g_app.pin[0] ? g_app.pin : "------", sx + dp(36), r2_y, sw - dp(104), dp(28),
         g_app.f_mono, C_TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    draw_button(sx + sw - dp(56), r2_y + dp(1), dp(56), dp(26), "Nuevo", ACT_REGEN_PIN, 0, g_app.f_small);
+    draw_button(sx + sw - dp(62), r2_y + dp(1), dp(62), dp(26), lp->new_pin, ACT_REGEN_PIN, 0, g_app.f_small);
 
-    // ==================== RIGHT PANEL: CONNECT & RECENTS (ZERO TABS, ZERO SLOP) ====================
+    int r3_y = r2_y + dp(38);
+    char fps_lbl[32];
+    snprintf(fps_lbl, sizeof(fps_lbl), "%d FPS", g_app.target_fps);
+    draw_text_utf8("Stream", sx, r3_y, dp(72), dp(26), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_button(sx + sw - dp(76), r3_y, dp(76), dp(26), fps_lbl, ACT_TOGGLE_FPS,
+        g_app.target_fps >= 120 ? 1 : 0, g_app.f_small);
+
+    // ==================== RIGHT PANEL: CONNECT + UNATTENDED ACCESS + RECENTS ====================
     int mx = sb_w + dp(32);
     int mw = W - mx - dp(32);
 
-    draw_text_utf8("Conectar a otro PC", mx, dp(30), mw, dp(28), g_app.f_h1, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // Header + 8-language switcher pill
+    draw_text_utf8(lp->connect_title, mx, dp(26), mw - dp(70), dp(28), g_app.f_h1, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    char lang_lbl[16];
+    snprintf(lang_lbl, sizeof(lang_lbl), "%s \xE2\x96\xBE", lp->code);
+    draw_button(mx + mw - dp(60), dp(24), dp(60), dp(30), lang_lbl, ACT_CYCLE_LANG, 0, g_app.f_small);
 
+    // Connect input bar + crimson CTA
     int btn_w = dp(112);
     int inp_w = mw - btn_w - dp(12);
-    fill_round_rect(mx, dp(72), inp_w, dp(48), (float)dp(10), C_SURFACE, C_BORDER_HI);
-    draw_button(mx + inp_w + dp(12), dp(72), btn_w, dp(48), "Conectar", ACT_CONNECT, 1, g_app.f_body);
+    fill_round_rect(mx, dp(68), inp_w, dp(48), (float)dp(10), C_SURFACE, C_BORDER_HI);
+    draw_button(mx + inp_w + dp(12), dp(68), btn_w, dp(48), lp->connect_btn, ACT_CONNECT, 1, g_app.f_body);
 
-    fill_rect(mx, dp(144), mw, 1, C_BORDER);
+    // ---- Unattended Persistent Access Card (AnyDesk-style + Tailscale P2P direct pill) ----
+    int uy = dp(136);
+    int uh = dp(148);
+    fill_round_rect(mx, uy, mw, uh, (float)dp(12), C_SIDEBAR, C_BORDER);
 
-    draw_text_utf8("Recientes", mx, dp(164), mw, dp(24), g_app.f_h2, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    int ux = mx + dp(16);
+    int uw = mw - dp(32);
+    draw_text_utf8(lp->unatt_title, ux, uy + dp(14), uw - dp(90), dp(24), g_app.f_h2, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // Status tag (emerald Active / muted Off)
+    int tag_w = dp(86);
+    fill_round_rect(ux + uw - tag_w, uy + dp(14), tag_w, dp(24), (float)dp(12),
+        g_app.has_unattended ? 0x0D3328u : C_SURFACE, g_app.has_unattended ? 0x196950u : C_BORDER);
+    draw_text_utf8(g_app.has_unattended ? lp->unatt_active : lp->unatt_off,
+        ux + uw - tag_w, uy + dp(14), tag_w, dp(24), g_app.f_tiny,
+        g_app.has_unattended ? 0x6EE7B7u : C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    int cy = dp(200);
-    if (g_app.recent_count == 0) {
-        draw_text_utf8("Aquí aparecerán los ordenadores a los que te conectes.", mx, cy + dp(8), mw, dp(24), g_app.f_body, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // Password field + Save (+ Clear if active)
+    int py = uy + dp(52);
+    int right_btns = g_app.has_unattended ? dp(166) : dp(96);
+    int pw = uw - right_btns - dp(10);
+    fill_round_rect(ux, py, pw, dp(38), (float)dp(8), C_SURFACE, C_BORDER_HI);
+    if (g_app.has_unattended) {
+        draw_button(ux + pw + dp(10), py, dp(88), dp(38), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
+        draw_button(ux + pw + dp(104), py, dp(62), dp(38), lp->clear_btn, ACT_CLEAR_PASS, 2, g_app.f_small);
     } else {
-        for (int i = 0; i < g_app.recent_count && cy + dp(56) < H - dp(68); i++) {
+        draw_button(ux + pw + dp(10), py, dp(96), dp(38), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
+    }
+
+    // Auto-start with Windows toggle + optional Tailscale direct P2P pill
+    int ay = uy + dp(102);
+    char auto_txt[96];
+    snprintf(auto_txt, sizeof(auto_txt), "%s %s", g_app.autostart_on ? "\xE2\x9C\x93" : "\xE2\x97\x8B", lp->autostart_lbl);
+    int auto_w = has_ts ? dp(218) : uw;
+    draw_button(ux, ay, auto_w, dp(32), auto_txt, ACT_TOGGLE_AUTOSTART, g_app.autostart_on ? 3 : 0, g_app.f_small);
+
+    if (has_ts) {
+        int ts_x = ux + auto_w + dp(10);
+        int ts_w = uw - auto_w - dp(10);
+        char ts_btn[96];
+        snprintf(ts_btn, sizeof(ts_btn), "%s (%s)", lp->copy_ts, g_app.ts_ip);
+        draw_button(ts_x, ay, ts_w, dp(32), ts_btn, ACT_COPY_TS, 3, g_app.f_tiny);
+    }
+
+    // ---- Recents list ----
+    int ry = uy + uh + dp(20);
+    draw_text_utf8(lp->recents_title, mx, ry, mw, dp(24), g_app.f_h2, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    int cy = ry + dp(32);
+    if (g_app.recent_count == 0) {
+        draw_text_utf8(lp->recents_empty, mx, cy + dp(6), mw, dp(24), g_app.f_body, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        for (int i = 0; i < g_app.recent_count && cy + dp(52) < H - dp(62); i++) {
             int row_hov = (g_app.hover_id == (ActionId)(ACT_RECENT_BASE + i));
-            fill_round_rect(mx, cy, mw, dp(54), (float)dp(10), row_hov ? C_SURFACE : C_SIDEBAR, C_BORDER);
-            draw_text_utf8(g_app.recents[i].label, mx + dp(16), cy + dp(7), mw - dp(176), dp(22), g_app.f_body, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            draw_text_utf8(g_app.recents[i].code, mx + dp(16), cy + dp(29), mw - dp(176), dp(18), g_app.f_mono_sm, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            draw_button(mx + mw - dp(138), cy + dp(11), dp(86), dp(32), "Conectar", (ActionId)(ACT_RECENT_BASE + i), 1, g_app.f_small);
-            draw_button(mx + mw - dp(44), cy + dp(11), dp(34), dp(32), "×", (ActionId)(ACT_RECENT_DEL_BASE + i), 0, g_app.f_body);
-            cy += dp(62);
+            fill_round_rect(mx, cy, mw, dp(50), (float)dp(10), row_hov ? C_SURFACE : C_SIDEBAR, C_BORDER);
+            draw_text_utf8(g_app.recents[i].label, mx + dp(14), cy + dp(6), mw - dp(176), dp(20), g_app.f_body, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text_utf8(g_app.recents[i].code, mx + dp(14), cy + dp(26), mw - dp(176), dp(18), g_app.f_mono_sm, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_button(mx + mw - dp(138), cy + dp(9), dp(86), dp(32), lp->connect_btn, (ActionId)(ACT_RECENT_BASE + i), 1, g_app.f_small);
+            draw_button(mx + mw - dp(44), cy + dp(9), dp(34), dp(32), "\xC3\x97", (ActionId)(ACT_RECENT_DEL_BASE + i), 0, g_app.f_body);
+            cy += dp(58);
         }
     }
 
     // Quiet bottom-right web viewer links
-    int foot_y = H - dp(50);
-    draw_button(mx + mw - dp(266), foot_y, dp(132), dp(32), "Abrir visor web", ACT_OPEN_WEB, 2, g_app.f_small);
-    draw_button(mx + mw - dp(126), foot_y, dp(126), dp(32), "Copiar enlace", ACT_COPY_URL, 2, g_app.f_small);
+    int foot_y = H - dp(48);
+    draw_button(mx + mw - dp(274), foot_y, dp(136), dp(32), lp->open_web, ACT_OPEN_WEB, 2, g_app.f_small);
+    draw_button(mx + mw - dp(130), foot_y, dp(130), dp(32), lp->copy_link, ACT_COPY_URL, 2, g_app.f_small);
 
-    // Subtle toast
     if (g_app.toast_msg[0]) {
-        int tw = dp(210), th = dp(34);
-        int tx0 = mx, ty0 = foot_y;
-        fill_round_rect(tx0, ty0, tw, th, (float)dp(8), C_SURFACE_HI, C_BORDER_HI);
-        draw_text_utf8(g_app.toast_msg, tx0 + dp(10), ty0, tw - dp(20), th, g_app.f_small, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        int tw = dp(240), th = dp(32);
+        fill_round_rect(mx, foot_y, tw, th, (float)dp(8), C_SURFACE_HI, C_BORDER_HI);
+        draw_text_utf8(g_app.toast_msg, mx + dp(10), foot_y, tw - dp(20), th, g_app.f_small, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     BitBlt(hdc, 0, 0, W, H, g_app.mem_dc, 0, 0, SRCCOPY);
@@ -1044,25 +1490,70 @@ static ActionId hit_test(int x, int y) {
 }
 
 static void on_action(ActionId id) {
+    const LangPack *lp = L();
     if (id == ACT_COPY_CODE && g_app.pair_code[0]) {
         copy_to_clipboard(g_app.pair_code);
-        show_toast("Código copiado");
+        show_toast(lp->t_code_copied);
     } else if (id == ACT_COPY_ID && g_app.device_id[0]) {
         copy_to_clipboard(g_app.device_id);
-        show_toast("ID copiado");
+        show_toast(lp->t_id_copied);
     } else if (id == ACT_REGEN_PIN) {
         gen_random_pin(g_app.pin);
         start_host_process();
-        show_toast("PIN actualizado");
+        show_toast(lp->t_pin_updated);
+    } else if (id == ACT_TOGGLE_FPS) {
+        g_app.target_fps = (g_app.target_fps >= 120) ? 60 : 120;
+        save_config();
+        start_host_process();
+        char msg[64];
+        snprintf(msg, sizeof(msg), lp->t_fps_set, g_app.target_fps);
+        show_toast(msg);
+    } else if (id == ACT_CYCLE_LANG) {
+        g_app.lang = (g_app.lang + 1) % LANG_COUNT;
+        save_config();
+        InvalidateRect(g_app.edit_remote, NULL, TRUE);
+        InvalidateRect(g_app.edit_pass, NULL, TRUE);
     } else if (id == ACT_CONNECT) {
         char buf[256] = {0};
         GetWindowTextA(g_app.edit_remote, buf, sizeof(buf));
         open_remote_target(buf);
+    } else if (id == ACT_SAVE_PASS) {
+        wchar_t wbuf[128] = {0};
+        GetWindowTextW(g_app.edit_pass, wbuf, 128);
+        char utf8[256] = {0};
+        WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, utf8, sizeof(utf8), NULL, NULL);
+        if (strlen(utf8) < 4) {
+            show_toast(lp->t_pass_short);
+        } else {
+            make_salted_pass_hash(utf8, g_app.pass_hash);
+            g_app.has_unattended = 1;
+            save_config();
+            SetWindowTextW(g_app.edit_pass, L"");
+            layout_edit_controls();
+            start_host_process();
+            show_toast(lp->t_pass_saved);
+        }
+    } else if (id == ACT_CLEAR_PASS) {
+        g_app.has_unattended = 0;
+        g_app.pass_hash[0] = '\0';
+        save_config();
+        layout_edit_controls();
+        start_host_process();
+        show_toast(lp->t_pass_cleared);
+    } else if (id == ACT_TOGGLE_AUTOSTART) {
+        int want = !g_app.autostart_on;
+        if (set_autostart_registry(want)) {
+            g_app.autostart_on = want;
+            show_toast(want ? lp->t_auto_on : lp->t_auto_off);
+        }
+    } else if (id == ACT_COPY_TS && g_app.ts_code[0]) {
+        copy_to_clipboard(g_app.ts_code);
+        show_toast(lp->t_ts_copied);
     } else if (id == ACT_OPEN_WEB && g_app.web_url[0]) {
         ShellExecuteA(NULL, "open", g_app.web_url, NULL, NULL, SW_SHOWNORMAL);
     } else if (id == ACT_COPY_URL && g_app.web_url[0]) {
         copy_to_clipboard(g_app.web_url);
-        show_toast("Enlace copiado");
+        show_toast(lp->t_link_copied);
     } else if (id >= ACT_RECENT_BASE && id < ACT_RECENT_BASE + 8) {
         int idx = (int)(id - ACT_RECENT_BASE);
         if (idx < g_app.recent_count) open_remote_target(g_app.recents[idx].code);
@@ -1089,13 +1580,13 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SIZE:
-            layout_edit_control();
+            layout_edit_controls();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_GETMINMAXINFO: {
             MINMAXINFO *mm = (MINMAXINFO *)lp;
-            mm->ptMinTrackSize.x = dp(740);
-            mm->ptMinTrackSize.y = dp(520);
+            mm->ptMinTrackSize.x = dp(820);
+            mm->ptMinTrackSize.y = dp(560);
             return 0;
         }
         case WM_CTLCOLOREDIT: {
@@ -1161,7 +1652,7 @@ static HFONT make_font(const wchar_t *face, int px, int weight) {
 }
 
 int32_t bd_gui_run(int32_t auto_wan) {
-    (void)auto_wan; // Internet 4G/5G tunnel is always enabled automatically by default!
+    (void)auto_wan;
     DWORD pids[2];
     if (GetConsoleProcessList(pids, 2) == 1) FreeConsole();
     SetProcessDPIAware();
@@ -1172,15 +1663,17 @@ int32_t bd_gui_run(int32_t auto_wan) {
     if (sdc) ReleaseDC(NULL, sdc);
     if (g_app.dpi < 1.0f) g_app.dpi = 1.0f;
 
+    load_config();
     g_app.port = find_free_port(21118);
     gen_random_pin(g_app.pin);
     load_recents();
 
-    g_app.f_brand   = make_font(L"Segoe UI", 17, FW_SEMIBOLD);
+    g_app.f_serif   = make_font(L"Georgia", 19, FW_NORMAL);
     g_app.f_h1      = make_font(L"Segoe UI", 18, FW_SEMIBOLD);
     g_app.f_h2      = make_font(L"Segoe UI", 14, FW_SEMIBOLD);
     g_app.f_body    = make_font(L"Segoe UI", 13, FW_NORMAL);
     g_app.f_small   = make_font(L"Segoe UI", 12, FW_NORMAL);
+    g_app.f_tiny    = make_font(L"Segoe UI", 11, FW_SEMIBOLD);
     g_app.f_mono    = make_font(L"Consolas", 15, FW_BOLD);
     g_app.f_mono_sm = make_font(L"Consolas", 12, FW_NORMAL);
     g_app.edit_brush = CreateSolidBrush(rgb_to_cref(C_SURFACE));
@@ -1195,7 +1688,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
     RegisterClassExW(&wc);
 
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    int ww = dp(860), wh = dp(560);
+    int ww = dp(920), wh = dp(596);
     g_app.hwnd = CreateWindowExW(
         0, wc.lpszClassName, L"BloodDesk",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -1219,23 +1712,29 @@ int32_t bd_gui_run(int32_t auto_wan) {
         0, 0, 200, 24,
         g_app.hwnd, (HMENU)(INT_PTR)ID_EDIT_REMOTE, wc.hInstance, NULL);
     SendMessageW(g_app.edit_remote, WM_SETFONT, (WPARAM)g_app.f_body, TRUE);
-    g_app.orig_edit_proc = (WNDPROC)SetWindowLongPtrW(g_app.edit_remote, GWLP_WNDPROC, (LONG_PTR)edit_subproc);
+    g_app.orig_remote_proc = (WNDPROC)SetWindowLongPtrW(g_app.edit_remote, GWLP_WNDPROC, (LONG_PTR)edit_subproc);
 
-    layout_edit_control();
+    g_app.edit_pass = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD,
+        0, 0, 180, 22,
+        g_app.hwnd, (HMENU)(INT_PTR)ID_EDIT_PASS, wc.hInstance, NULL);
+    SendMessageW(g_app.edit_pass, WM_SETFONT, (WPARAM)g_app.f_body, TRUE);
+    g_app.orig_pass_proc = (WNDPROC)SetWindowLongPtrW(g_app.edit_pass, GWLP_WNDPROC, (LONG_PTR)edit_subproc);
+
+    layout_edit_controls();
     ShowWindow(g_app.hwnd, SW_SHOW);
     UpdateWindow(g_app.hwnd);
 
-    // 1. Start local host immediately -> crisp QR appears in <150ms!
-    // 2. Simultaneously launch Cloudflare 4G/5G tunnel -> seamlessly upgrades QR to Internet!
     start_host_process();
     start_internet_default();
     SetTimer(g_app.hwnd, ID_TIMER_POLL, 60, NULL);
 
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
-        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && GetFocus() == g_app.edit_remote) {
-            on_action(ACT_CONNECT);
-            continue;
+        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN) {
+            if (GetFocus() == g_app.edit_remote) { on_action(ACT_CONNECT); continue; }
+            if (GetFocus() == g_app.edit_pass) { on_action(ACT_SAVE_PASS); continue; }
         }
         TranslateMessage(&m);
         DispatchMessageW(&m);
@@ -1245,8 +1744,8 @@ int32_t bd_gui_run(int32_t auto_wan) {
     if (g_app.dib) DeleteObject(g_app.dib);
     if (g_app.mem_dc) DeleteDC(g_app.mem_dc);
     DeleteObject(g_app.edit_brush);
-    DeleteObject(g_app.f_brand); DeleteObject(g_app.f_h1); DeleteObject(g_app.f_h2);
-    DeleteObject(g_app.f_body); DeleteObject(g_app.f_small);
+    DeleteObject(g_app.f_serif); DeleteObject(g_app.f_h1); DeleteObject(g_app.f_h2);
+    DeleteObject(g_app.f_body); DeleteObject(g_app.f_small); DeleteObject(g_app.f_tiny);
     DeleteObject(g_app.f_mono); DeleteObject(g_app.f_mono_sm);
     return 0;
 }

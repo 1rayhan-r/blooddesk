@@ -11,6 +11,7 @@
 #include <dxgi1_2.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 // ---- Persistent GDI fallback state ----
@@ -498,12 +499,31 @@ int32_t bd_win_mouse_wheel(int16_t delta_y) {
     return SendInput(1, &inp, sizeof(INPUT)) == 1 ? 0 : -1;
 }
 
+static int is_extended_vk(uint16_t vk) {
+    return vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN ||
+           vk == VK_INSERT || vk == VK_DELETE || vk == VK_HOME || vk == VK_END ||
+           vk == VK_PRIOR || vk == VK_NEXT ||
+           vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN ||
+           vk == VK_DIVIDE || vk == VK_NUMLOCK || vk == VK_SNAPSHOT || vk == VK_APPS;
+}
+
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
     INPUT inp;
     memset(&inp, 0, sizeof(inp));
     inp.type = INPUT_KEYBOARD;
-    inp.ki.wVk = (WORD)vk;
-    inp.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+    UINT sc = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC);
+    DWORD flags = down ? 0 : KEYEVENTF_KEYUP;
+    if (is_extended_vk(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
+    // Use real hardware scancodes so DirectInput/RawInput games (e.g. WoW WASD) and desktop apps both work natively.
+    if (sc != 0 && vk != VK_LWIN && vk != VK_RWIN) {
+        inp.ki.wVk = 0;
+        inp.ki.wScan = (WORD)(sc & 0xFFu);
+        flags |= KEYEVENTF_SCANCODE;
+    } else {
+        inp.ki.wVk = (WORD)vk;
+        inp.ki.wScan = (WORD)(sc & 0xFFu);
+    }
+    inp.ki.dwFlags = flags;
     return SendInput(1, &inp, sizeof(INPUT)) == 1 ? 0 : -1;
 }
 
@@ -547,4 +567,60 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     if (!SetClipboardData(CF_UNICODETEXT, hmem)) { CloseClipboard(); GlobalFree(hmem); return -6; }
     CloseClipboard();
     return 0;
+}
+
+static void bd_win_config_path_w(const wchar_t *name, wchar_t out[MAX_PATH]) {
+    wchar_t lad[MAX_PATH] = {0};
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH)) wcscpy(lad, L".");
+    wchar_t dir[MAX_PATH];
+    _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", lad);
+    CreateDirectoryW(dir, NULL);
+    _snwprintf(out, MAX_PATH, L"%ls\\%ls", dir, name);
+}
+
+int32_t bd_win_load_identity(uint8_t *out_seed, size_t cap) {
+    if (!out_seed || cap < 32u) return 0;
+    wchar_t path[MAX_PATH];
+    bd_win_config_path_w(L"identity.bin", path);
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return 0;
+    size_t n = fread(out_seed, 1, 32u, f);
+    fclose(f);
+    return n == 32u ? 32 : 0;
+}
+
+int32_t bd_win_save_identity(const uint8_t *seed, size_t len) {
+    if (!seed || len < 32u) return -1;
+    wchar_t path[MAX_PATH];
+    bd_win_config_path_w(L"identity.bin", path);
+    FILE *f = _wfopen(path, L"wb");
+    if (!f) return -2;
+    size_t n = fwrite(seed, 1, 32u, f);
+    fclose(f);
+    return n == 32u ? 0 : -3;
+}
+
+int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
+    if (!dst || cap < 16u) return 0;
+    wchar_t path[MAX_PATH];
+    bd_win_config_path_w(L"config.ini", path);
+    FILE *f = _wfopen(path, L"r");
+    if (!f) return 0;
+    char line[256];
+    int32_t res = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "pass_hash=", 10) == 0) {
+            char *val = line + 10;
+            char *nl = strpbrk(val, "\r\n");
+            if (nl) *nl = '\0';
+            size_t len = strlen(val);
+            if (len > 0 && len <= cap) {
+                memcpy(dst, val, len);
+                res = (int32_t)len;
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return res;
 }

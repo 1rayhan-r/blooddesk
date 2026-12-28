@@ -61,9 +61,14 @@ pub fn ct_eq_bytes(a: [u8], b: [u8]) -> bool {
 
 /// Formats a 32-byte public key as lowercase hexadecimal.
 pub fn pubkey_to_hex(key: [u8; 32]) -> str {
-    let out = std.bytes.Bytes.with_capacity(64)
-    for i in 0..32 {
-        let b = key[i]
+    bytes_to_hex(key)
+}
+
+/// Formats an arbitrary byte slice as lowercase hexadecimal.
+pub fn bytes_to_hex(src: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len * 2)
+    for i in 0..src.len {
+        let b = src[i]
         out.push_byte(hex_nibble((b >> 4) & 0x0f))
         out.push_byte(hex_nibble(b & 0x0f))
     }
@@ -207,4 +212,36 @@ pub fn device_id_from_pubkey(pubkey: [u8; 32]) -> u32 {
         | (digest[2].to_u64() << 16)
         | (digest[3].to_u64() << 24)
     ((raw % 900_000_000) + 100_000_000).to_u32()
+}
+
+/// Computes `salt_hex:sha256("BDK-PASS-V1:" || salt_hex || ":" || password)` for persistent unattended access.
+pub fn hash_salted_password(salt_hex: str, password: str) -> str {
+    let msg = std.bytes.Bytes.with_capacity(salt_hex.len() + password.len() + 16)
+    msg.push_str("BDK-PASS-V1:")
+    msg.push_str(salt_hex)
+    msg.push_byte(':')
+    msg.push_str(password)
+    let digest = std.crypto.sha256(msg.view_of())
+    let hex = pubkey_to_hex(digest)
+    "$salt_hex:$hex"
+}
+
+/// Constant-time verification of a candidate password against a stored `salt_hex:sha256_hex` string.
+pub fn verify_salted_password(stored_spec: str, candidate: [u8]) -> bool {
+    if candidate.len == 0 || stored_spec.len() < 66 { return false }
+    let colon = stored_spec.find(":") catch { std.NotFound => return false }
+    if colon == 0 || stored_spec.len() - colon - 1 != 64 { return false }
+    let salt: view str = stored_spec[0..colon]
+    let expected_hex: view str = stored_spec[(colon + 1)..]
+
+    let msg = std.bytes.Bytes.with_capacity(salt.len() + candidate.len + 16)
+    msg.push_str("BDK-PASS-V1:")
+    msg.push_str(salt)
+    msg.push_byte(':')
+    msg.push_bytes(candidate)
+    let digest = std.crypto.sha256(msg.view_of())
+    let got_hex = pubkey_to_hex(digest)
+    let got_b = std.bytes.of_str(got_hex)
+    let exp_b = std.bytes.of_str(expected_hex)
+    ct_eq_bytes(got_b.view_of(), exp_b.view_of())
 }

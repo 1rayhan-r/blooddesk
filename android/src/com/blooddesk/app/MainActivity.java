@@ -49,14 +49,14 @@ import android.widget.Toast;
 import java.util.List;
 
 /**
- * BloodDesk v0.8.0 — Hardware H.264 Zero-Copy Mobile Remote Client (~78 KB, 0 dependencies):
- * - Hardware GPU MediaCodec("video/avc") -> TextureView zero-copy 60 FPS video + 120 FPS Matrix zoom/pan
- * - Clean 9:16 full-width darkroom bottom sheets with scrim backdrop, safe insets, bounded height & in-place toggles
- * - 5-item labeled thumb-zone bottom bar + punch-hole-safe telemetry badge + collapsible fullscreen mode
- * - 1024-char invisible IME buffer (flawless Gboard/Spanish/Backspace) + translucent KeyHelpTools bar
+ * BloodDesk v1.0.0 — 120 FPS Hardware H.264 Zero-Copy Mobile Remote Client (~165 KB, 0 dependencies):
+ * - 100% edge-to-edge fullscreen in BOTH landscape & portrait (no cropped bottom bar!)
+ * - CS:GO-style 6-wedge Radial Command Wheel launched from draggable translucent Blood Orb
+ * - Multi-touch holdable WoW / Gaming WASD + Space + L/R camera overlay + hardware scancode typing
+ * - Full 8-language localization (ES, EN, FR, DE, PT, IT, JA, ZH) + persistent unattended password auth
  */
 public final class MainActivity extends Activity implements BdkClient.Listener,
-        RemoteSurfaceView.InputSink, FloatingMouseView.Callback {
+        RemoteSurfaceView.InputSink, RadialMenuView.Listener, GamePadOverlayView.Listener {
 
     private static final int COL_BG = Color.rgb(9, 9, 12);
     private static final int COL_SURFACE = Color.rgb(18, 20, 26);
@@ -140,12 +140,20 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private int insetTopPx = 0;
     private int insetBottomPx = 0;
 
-    // Immersive Remote Session views
+    // Immersive Remote Session views (100% fullscreen, CS:GO Radial Wheel + WoW GamePad)
     private RemoteSurfaceView surfaceView;
-    private FloatingMouseView floatingMouse;
+    private GamePadOverlayView gamePadOverlay;
+    private RadialMenuView radialMenu;
+    private ImageButton bloodOrb;
     private LinearLayout telemetryPill;
     private View telemetryDot;
     private TextView telemetryText;
+    private final Runnable dimOrbTask = () -> {
+        if (bloodOrb != null && (radialMenu == null || !radialMenu.isOpen())) {
+            bloodOrb.animate().alpha(0.46f).setDuration(260L).start();
+        }
+    };
+    private boolean orbFlickActive = false;
 
     // 1024-char hidden EditText + single-row adapted keyboard bar
     private EditText hiddenImeInput;
@@ -158,13 +166,6 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private View keyFnScroll;
     private boolean keyBarPinned = false;
     private boolean showFnRow = false;
-
-    // 5-item labeled 9:16 Bottom Bar + floating restore FAB
-    private LinearLayout bottomBarWrap;
-    private ImageView barModeIcon;
-    private TextView barModeLabel;
-    private ImageButton floatingFab;
-    private boolean bottomBarVisible = true;
 
     // Sticky modifiers
     private boolean modCtrl, modAlt, modShift, modWin;
@@ -227,22 +228,10 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private void applySessionSafeInsets() {
         if (telemetryPill != null) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) telemetryPill.getLayoutParams();
-            int safeTop = Math.max(dp(12), insetTopPx + dp(6));
+            int safeTop = Math.max(dp(10), insetTopPx + dp(4));
             if (lp.topMargin != safeTop) {
                 lp.topMargin = safeTop;
                 telemetryPill.setLayoutParams(lp);
-            }
-        }
-        if (bottomBarWrap != null) {
-            int safeBot = softKeyboardOpen ? 0 : Math.max(dp(4), insetBottomPx);
-            bottomBarWrap.setPadding(0, 0, 0, safeBot);
-        }
-        if (floatingFab != null) {
-            FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) floatingFab.getLayoutParams();
-            int safeBot = softKeyboardOpen ? dp(14) : (Math.max(dp(14), insetBottomPx + dp(10)));
-            if (flp.bottomMargin != safeBot) {
-                flp.bottomMargin = safeBot;
-                floatingFab.setLayoutParams(flp);
             }
         }
     }
@@ -313,12 +302,12 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         if (sessionScreen.getVisibility() == View.VISIBLE) {
-            if (softKeyboardOpen) {
-                closeSoftKeyboard();
+            if (radialMenu != null && radialMenu.isOpen()) {
+                radialMenu.close();
                 return;
             }
-            if (!bottomBarVisible) {
-                setBottomBarVisible(true);
+            if (softKeyboardOpen) {
+                closeSoftKeyboard();
                 return;
             }
             long now = System.currentTimeMillis();
@@ -377,6 +366,27 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         appTitle.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
         appTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
         bar.addView(appTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button langPill = new Button(this);
+        langPill.setText(I18n.currentLabel() + " ▾");
+        langPill.setAllCaps(false);
+        langPill.setTextColor(COL_SECONDARY);
+        langPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        langPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        langPill.setMinWidth(0); langPill.setMinimumWidth(0);
+        langPill.setMinHeight(0); langPill.setMinimumHeight(0);
+        langPill.setPadding(dp(10), dp(6), dp(10), dp(6));
+        langPill.setBackground(rippleBox(COL_SURFACE, COL_HAIRLINE_HI, dp(10)));
+        langPill.setOnClickListener(v -> {
+            haptic(v);
+            prefs.langCode = I18n.cycleNextCode();
+            prefs.save();
+            recreate();
+        });
+        LinearLayout.LayoutParams lplp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(36));
+        lplp.setMarginEnd(dp(4));
+        bar.addView(langPill, lplp);
 
         bar.addView(makeVectorIconBtn(R.drawable.ic_settings, Color.TRANSPARENT,
                 I18n.t("Ajustes", "Settings"),
@@ -592,8 +602,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         hlp.setMarginEnd(dp(8));
         row.addView(manualHostInput, hlp);
 
-        manualPinInput = makeInput("PIN", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        row.addView(manualPinInput, new LinearLayout.LayoutParams(0, dp(50), 0.65f));
+        manualPinInput = makeInput(I18n.t("PIN o contraseña", "PIN / Password"),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        row.addView(manualPinInput, new LinearLayout.LayoutParams(0, dp(50), 0.75f));
         box.addView(row);
 
         Button mBtn = new Button(this);
@@ -610,13 +621,13 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         return box;
     }
 
-    // ==================== IMMERSIVE 9:16 REMOTE SESSION ====================
+    // ==================== IMMERSIVE 100% FULLSCREEN REMOTE SESSION ====================
 
     private View buildSessionScreen() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(6, 6, 8));
 
-        // 1. Hardware GPU TextureView + Zero-Cursor Overlay Viewport
+        // 1. Hardware GPU TextureView + Zero-Cursor Full-Edge Viewport (zero bottom crop in landscape!)
         surfaceView = new RemoteSurfaceView(this, this);
         surfaceView.applyPrefs(prefs);
         root.addView(surfaceView, new FrameLayout.LayoutParams(
@@ -648,30 +659,29 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         });
         root.addView(hiddenImeInput, new FrameLayout.LayoutParams(1, 1));
 
-        // 3. Optional Translucent Floating Virtual Mouse
-        floatingMouse = new FloatingMouseView(this, this);
-        floatingMouse.setVisibility(prefs.showFloatingMouse ? View.VISIBLE : View.GONE);
-        FrameLayout.LayoutParams fmlp = new FrameLayout.LayoutParams(dp(92), dp(112));
-        fmlp.leftMargin = dp(80);
-        fmlp.topMargin = dp(180);
-        root.addView(floatingMouse, fmlp);
+        // 3. Translucent Multi-Touch Gaming Overlay (WoW WASD + Space + L/R Camera + 1-4)
+        gamePadOverlay = new GamePadOverlayView(this, this);
+        gamePadOverlay.setHapticsEnabled(prefs.haptics);
+        gamePadOverlay.setVisibility(prefs.gamePadEnabled ? View.VISIBLE : View.GONE);
+        root.addView(gamePadOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         // 4. Notch-Safe Top-Right Translucent Telemetry Pill
         telemetryPill = new LinearLayout(this);
         telemetryPill.setOrientation(LinearLayout.HORIZONTAL);
         telemetryPill.setGravity(Gravity.CENTER_VERTICAL);
-        telemetryPill.setPadding(dp(11), dp(6), dp(11), dp(6));
-        telemetryPill.setBackground(box(Color.argb(172, 12, 13, 19), COL_HAIRLINE_HI, dp(16)));
+        telemetryPill.setPadding(dp(10), dp(5), dp(10), dp(5));
+        telemetryPill.setBackground(box(Color.argb(165, 11, 12, 18), COL_HAIRLINE_HI, dp(14)));
         telemetryPill.setOnClickListener(v -> { haptic(v); showDisplaySheet(); });
 
         telemetryDot = new View(this);
         telemetryDot.setBackground(box(COL_EMERALD, COL_EMERALD, dp(4)));
         LinearLayout.LayoutParams tdlp = new LinearLayout.LayoutParams(dp(7), dp(7));
-        tdlp.setMarginEnd(dp(7));
+        tdlp.setMarginEnd(dp(6));
         telemetryPill.addView(telemetryDot, tdlp);
 
         telemetryText = new TextView(this);
-        telemetryText.setText("H.264 · 4G");
+        telemetryText.setText("H.264 · 120");
         telemetryText.setTextColor(Color.argb(235, 245, 246, 248));
         telemetryText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         telemetryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
@@ -680,114 +690,239 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         FrameLayout.LayoutParams tplp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
-        tplp.setMargins(0, dp(14), dp(12), 0);
+        tplp.setMargins(0, dp(10), dp(12), 0);
         telemetryPill.setVisibility(prefs.showTelemetry ? View.VISIBLE : View.GONE);
         root.addView(telemetryPill, tplp);
 
-        // 5. Bottom Overlay Stack: KeyHelpTools + Clean 5-Item Labeled 9:16 Bottom Bar
-        LinearLayout bottomStack = new LinearLayout(this);
-        bottomStack.setOrientation(LinearLayout.VERTICAL);
-
+        // 5. Sleek single-row 46dp keyboard bar (ONLY appears above Gboard when typing!)
         keyHelpBar = buildKeyHelpBar();
         keyHelpBar.setVisibility(View.GONE);
-        bottomStack.addView(keyHelpBar, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(keyHelpBar, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
-        bottomBarWrap = buildBottomBar();
-        bottomStack.addView(bottomBarWrap, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        // 6. Draggable Translucent Blood Orb -> Opens CS:GO 6-Wedge Radial Wheel (zero screen crop!)
+        bloodOrb = new ImageButton(this);
+        bloodOrb.setImageResource(R.drawable.ic_launcher);
+        bloodOrb.setContentDescription("BloodDesk Menu");
+        bloodOrb.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        bloodOrb.setPadding(dp(7), dp(7), dp(7), dp(7));
+        bloodOrb.setBackground(box(Color.argb(215, 14, 15, 22), COL_CRIMSON, dp(23)));
+        bloodOrb.setElevation(dp(6));
+        installOrbTouchHandler(bloodOrb);
 
-        FrameLayout.LayoutParams bslp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
-        root.addView(bottomStack, bslp);
+        FrameLayout.LayoutParams orbLp = new FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP | Gravity.END);
+        orbLp.setMargins(0, dp(58), dp(12), 0);
+        root.addView(bloodOrb, orbLp);
 
-        // 6. Sleek Floating Restore / Dismiss-Keyboard FAB
-        floatingFab = new ImageButton(this);
-        floatingFab.setImageResource(R.drawable.ic_expand_less);
-        floatingFab.setContentDescription(I18n.t("Mostrar barra", "Show toolbar"));
-        floatingFab.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        floatingFab.setPadding(dp(11), dp(11), dp(11), dp(11));
-        floatingFab.setBackground(rippleBox(Color.argb(232, 217, 20, 58), COL_CRIMSON, dp(24)));
-        floatingFab.setVisibility(View.GONE);
-        floatingFab.setOnClickListener(v -> {
-            haptic(v);
-            if (softKeyboardOpen) closeSoftKeyboard();
-            else setBottomBarVisible(true);
-        });
-        FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM | Gravity.END);
-        fabLp.setMargins(0, 0, dp(14), dp(16));
-        root.addView(floatingFab, fabLp);
+        // 7. CS:GO-Style 6-Wedge Radial Command Wheel (full-screen overlay when active)
+        radialMenu = new RadialMenuView(this, this);
+        radialMenu.setHapticsEnabled(prefs.haptics);
+        root.addView(radialMenu, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         return root;
     }
 
-    /** Clean 5-item labeled thumb-zone bottom bar designed for 9:16 portrait (72dp per tab, >=56dp height). */
-    private LinearLayout buildBottomBar() {
-        LinearLayout wrap = new LinearLayout(this);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setBackgroundColor(COL_BAR);
-
-        View topBorder = new View(this);
-        topBorder.setBackgroundColor(COL_HAIRLINE_HI);
-        wrap.addView(topBorder, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1));
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(4), dp(4), dp(4), dp(4));
-
-        row.addView(makeBarTab(R.drawable.ic_display, I18n.t("Vista", "View"),
-                v -> showDisplaySheet()), barTabLp());
-
-        row.addView(makeBarTab(R.drawable.ic_keyboard, I18n.t("Teclado", "Keys"),
-                v -> toggleSoftKeyboard()), barTabLp());
-
-        LinearLayout modeTab = makeBarTab(
-                prefs.touchMode ? R.drawable.ic_touch : R.drawable.ic_mouse,
-                prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"),
-                v -> showInputModeSheet());
-        barModeIcon = (ImageView) modeTab.getChildAt(0);
-        barModeLabel = (TextView) modeTab.getChildAt(1);
-        row.addView(modeTab, barTabLp());
-
-        row.addView(makeBarTab(R.drawable.ic_rotate, I18n.t("Girar", "Rotate"),
-                v -> toggleOrientation()), barTabLp());
-
-        row.addView(makeBarTab(R.drawable.ic_more, I18n.t("Más", "More"),
-                v -> showMoreActionsSheet()), barTabLp());
-
-        wrap.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)));
-        return wrap;
+    private void wakeBloodOrb() {
+        if (bloodOrb == null) return;
+        uiHandler.removeCallbacks(dimOrbTask);
+        bloodOrb.animate().alpha(0.95f).setDuration(120L).start();
+        uiHandler.postDelayed(dimOrbTask, 2600L);
     }
 
-    private LinearLayout makeBarTab(int iconRes, String label, View.OnClickListener click) {
-        LinearLayout tab = new LinearLayout(this);
-        tab.setOrientation(LinearLayout.VERTICAL);
-        tab.setGravity(Gravity.CENTER);
-        tab.setPadding(dp(2), dp(6), dp(2), dp(6));
-        tab.setBackground(rippleBox(Color.TRANSPARENT, Color.TRANSPARENT, dp(12)));
-        tab.setContentDescription(label);
-        tab.setOnClickListener(v -> { haptic(v); click.onClick(v); });
-
-        ImageView iv = new ImageView(this);
-        iv.setImageResource(iconRes);
-        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(22), dp(22));
-        ilp.bottomMargin = dp(3);
-        tab.addView(iv, ilp);
-
-        TextView tv = new TextView(this);
-        tv.setText(label);
-        tv.setTextColor(COL_SECONDARY);
-        tv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        tv.setSingleLine(true);
-        tab.addView(tv);
-        return tab;
+    private void installOrbTouchHandler(final View orb) {
+        final float[] st = new float[6]; // downRawX, downRawY, startTX, startTY, movedFlag, downTime
+        final Runnable holdOpenWheel = () -> {
+            if (st[4] == 0f) {
+                orbFlickActive = true;
+                haptic(orb);
+                openMainRadialWheel();
+            }
+        };
+        orb.setOnTouchListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            float rx = ev.getRawX(), ry = ev.getRawY();
+            if (act == android.view.MotionEvent.ACTION_DOWN) {
+                wakeBloodOrb();
+                st[0] = rx; st[1] = ry;
+                st[2] = v.getTranslationX(); st[3] = v.getTranslationY();
+                st[4] = 0f;
+                orbFlickActive = false;
+                uiHandler.removeCallbacks(holdOpenWheel);
+                uiHandler.postDelayed(holdOpenWheel, 210L);
+                return true;
+            }
+            if (act == android.view.MotionEvent.ACTION_MOVE) {
+                if (orbFlickActive && radialMenu.isOpen()) {
+                    int[] loc = new int[2];
+                    radialMenu.getLocationOnScreen(loc);
+                    radialMenu.trackScreenPoint(rx - loc[0], ry - loc[1]);
+                    return true;
+                }
+                float dx = rx - st[0], dy = ry - st[1];
+                if (st[4] == 0f && Math.hypot(dx, dy) > dp(10)) {
+                    st[4] = 1f;
+                    uiHandler.removeCallbacks(holdOpenWheel);
+                }
+                if (st[4] == 1f) {
+                    v.setTranslationX(st[2] + dx);
+                    v.setTranslationY(st[3] + dy);
+                }
+                return true;
+            }
+            if (act == android.view.MotionEvent.ACTION_UP || act == android.view.MotionEvent.ACTION_CANCEL) {
+                uiHandler.removeCallbacks(holdOpenWheel);
+                if (orbFlickActive && radialMenu.isOpen()) {
+                    orbFlickActive = false;
+                    int[] loc = new int[2];
+                    radialMenu.getLocationOnScreen(loc);
+                    radialMenu.commitFlickPoint(rx - loc[0], ry - loc[1]);
+                } else if (st[4] == 0f && act == android.view.MotionEvent.ACTION_UP) {
+                    haptic(v);
+                    if (radialMenu.isOpen()) radialMenu.close();
+                    else openMainRadialWheel();
+                }
+                wakeBloodOrb();
+                return true;
+            }
+            return false;
+        });
     }
 
-    private LinearLayout.LayoutParams barTabLp() {
-        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+    private void openMainRadialWheel() {
+        RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
+            new RadialMenuView.Slice("KEYB", I18n.t("Teclado", "Keys"), softKeyboardOpen, false),
+            new RadialMenuView.Slice("SUB_KEYS", I18n.t("Atajos", "Shortcuts"), false, false),
+            new RadialMenuView.Slice("GAME", I18n.t("Juego", "Game"), prefs.gamePadEnabled, false),
+            new RadialMenuView.Slice("RCLICK", I18n.t("Clic Dcho", "Right Click"), false, false),
+            new RadialMenuView.Slice("SUB_VIEW", I18n.t("Vista", "View"), false, false),
+            new RadialMenuView.Slice("SUB_MORE", I18n.t("Más", "More"), false, false)
+        };
+        radialMenu.open("BloodDesk", items, false);
+    }
+
+    private void openShortcutsRadialWheel() {
+        RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
+            new RadialMenuView.Slice("K_COPY", "Ctrl+C", false, false),
+            new RadialMenuView.Slice("K_PASTE", "Ctrl+V", false, false),
+            new RadialMenuView.Slice("K_ATAB", "Alt+Tab", false, false),
+            new RadialMenuView.Slice("K_WIN", "Win", false, false),
+            new RadialMenuView.Slice("K_TASK", I18n.t("Tareas", "Tasks"), false, false),
+            new RadialMenuView.Slice("K_CAD", "C+A+Del", false, true)
+        };
+        radialMenu.open(I18n.t("Atajos", "Shortcuts"), items, true);
+    }
+
+    private void openViewRadialWheel() {
+        RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
+            new RadialMenuView.Slice("Q_4G", I18n.t("Rápido", "Fast"), qualityPreset == BdkClient.QUALITY_4G, false),
+            new RadialMenuView.Slice("Q_HD", I18n.t("Nítido", "Sharp"), qualityPreset == BdkClient.QUALITY_HD, false),
+            new RadialMenuView.Slice("Q_RAW", I18n.t("Exacto", "Exact"), qualityPreset == BdkClient.QUALITY_RAW, false),
+            new RadialMenuView.Slice("FIT_FILL", I18n.t("Encajar", "Fit/Fill"), surfaceView.getZoom() > 1.15f, false),
+            new RadialMenuView.Slice("TOGGLE_MODE", prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"), prefs.touchMode, false),
+            new RadialMenuView.Slice("ROTATE", I18n.t("Girar", "Rotate"), false, false)
+        };
+        radialMenu.open(I18n.t("Vista", "View"), items, true);
+    }
+
+    private void openMoreRadialWheel() {
+        RadialMenuView.Slice[] items = new RadialMenuView.Slice[] {
+            new RadialMenuView.Slice("CLIP_SEND", I18n.t("Enviar txt", "Send clip"), false, false),
+            new RadialMenuView.Slice("CLIP_PULL", I18n.t("Traer txt", "Pull clip"), false, false),
+            new RadialMenuView.Slice("LOCK_ZOOM", I18n.t("Bloq. zoom", "Lock zoom"), prefs.lockCanvas, false),
+            new RadialMenuView.Slice("TOGGLE_FPS", I18n.t("Ver FPS", "Show FPS"), prefs.showTelemetry, false),
+            new RadialMenuView.Slice("TOGGLE_CTRL", controlEnabled ? I18n.t("Solo ver", "View only") : I18n.t("Control", "Control"), !controlEnabled, false),
+            new RadialMenuView.Slice("DISCONNECT", I18n.t("Salir", "Exit"), false, true)
+        };
+        radialMenu.open(I18n.t("Más", "More"), items, true);
+    }
+
+    @Override
+    public void onRadialAction(String id) {
+        if ("BACK".equals(id)) { openMainRadialWheel(); return; }
+        if ("SUB_KEYS".equals(id)) { openShortcutsRadialWheel(); return; }
+        if ("SUB_VIEW".equals(id)) { openViewRadialWheel(); return; }
+        if ("SUB_MORE".equals(id)) { openMoreRadialWheel(); return; }
+
+        radialMenu.close();
+        if ("KEYB".equals(id)) {
+            toggleSoftKeyboard();
+        } else if ("GAME".equals(id)) {
+            prefs.gamePadEnabled = !prefs.gamePadEnabled;
+            prefs.save();
+            syncGamePadVisibility();
+            announce(prefs.gamePadEnabled
+                    ? I18n.t("Modo Juego ON (WASD + Cámara)", "Game pad ON (WASD + Camera)")
+                    : I18n.t("Modo Juego OFF", "Game pad OFF"));
+        } else if ("RCLICK".equals(id)) {
+            surfaceView.triggerRightClickAtCursor();
+        } else if ("K_COPY".equals(id)) {
+            sendCombo(new int[] { VK_CTRL, 'C' });
+        } else if ("K_PASTE".equals(id)) {
+            sendCombo(new int[] { VK_CTRL, 'V' });
+        } else if ("K_ATAB".equals(id)) {
+            sendCombo(new int[] { VK_ALT, VK_TAB });
+        } else if ("K_WIN".equals(id)) {
+            sendCombo(new int[] { VK_LWIN });
+        } else if ("K_TASK".equals(id)) {
+            sendCombo(new int[] { VK_CTRL, VK_SHIFT, VK_ESC });
+        } else if ("K_CAD".equals(id)) {
+            sendCombo(new int[] { VK_CTRL, VK_ALT, VK_DEL });
+        } else if ("Q_4G".equals(id)) {
+            qualityPreset = BdkClient.QUALITY_4G; client.setQuality(qualityPreset);
+        } else if ("Q_HD".equals(id)) {
+            qualityPreset = BdkClient.QUALITY_HD; client.setQuality(qualityPreset);
+        } else if ("Q_RAW".equals(id)) {
+            qualityPreset = BdkClient.QUALITY_RAW; client.setQuality(qualityPreset);
+        } else if ("FIT_FILL".equals(id)) {
+            surfaceView.toggleFitOrFill();
+        } else if ("TOGGLE_MODE".equals(id)) {
+            prefs.touchMode = !prefs.touchMode; prefs.save();
+            syncInputModeUi();
+            announce(prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"));
+        } else if ("ROTATE".equals(id)) {
+            toggleOrientation();
+        } else if ("CLIP_SEND".equals(id)) {
+            pushClipboardToPc();
+        } else if ("CLIP_PULL".equals(id)) {
+            client.requestClipboard();
+            announce(I18n.t("Portapapeles solicitado", "Clipboard requested"));
+        } else if ("LOCK_ZOOM".equals(id)) {
+            prefs.lockCanvas = !prefs.lockCanvas; prefs.save();
+            surfaceView.applyPrefs(prefs);
+        } else if ("TOGGLE_FPS".equals(id)) {
+            prefs.showTelemetry = !prefs.showTelemetry; prefs.save();
+            telemetryPill.setVisibility(prefs.showTelemetry ? View.VISIBLE : View.GONE);
+        } else if ("TOGGLE_CTRL".equals(id)) {
+            controlEnabled = !controlEnabled;
+            announce(controlEnabled ? I18n.t("Control activo", "Control on") : I18n.t("Solo ver", "View only"));
+        } else if ("DISCONNECT".equals(id)) {
+            cancelReconnect();
+            disconnectToHome(I18n.t("Sesión finalizada", "Session closed"));
+        }
+    }
+
+    @Override
+    public void onRadialDismissed() {
+        radialMenu.close();
+        wakeBloodOrb();
+    }
+
+    private void syncGamePadVisibility() {
+        if (gamePadOverlay == null) return;
+        boolean show = prefs.gamePadEnabled && !softKeyboardOpen && sessionScreen.getVisibility() == View.VISIBLE;
+        if (!show) gamePadOverlay.releaseAll();
+        gamePadOverlay.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    @Override
+    public void onGameKey(int vk, boolean down) {
+        if (isControlEnabled()) client.sendKeyEvent(vk, down);
+    }
+
+    @Override
+    public void onGameMouseButton(int button, boolean down) {
+        if (isControlEnabled()) client.sendMouseButton(button, down);
     }
 
     /** Sleek single-row 46dp keyboard bar flush above Gboard — fixed left close button + horizontal keys (zero FAB overlap!). */
@@ -887,25 +1022,6 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         keyHelpBar.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
-    private void setBottomBarVisible(boolean show) {
-        bottomBarVisible = show;
-        bottomBarWrap.setVisibility((show && !softKeyboardOpen) ? View.VISIBLE : View.GONE);
-        updateFabState();
-    }
-
-    private void updateFabState() {
-        // Never show floating FAB over the keyboard bar — keyboard bar has its own clean left close button!
-        if (softKeyboardOpen) {
-            floatingFab.setVisibility(View.GONE);
-        } else if (!bottomBarVisible) {
-            floatingFab.setImageResource(R.drawable.ic_expand_less);
-            floatingFab.setVisibility(View.VISIBLE);
-        } else {
-            floatingFab.setVisibility(View.GONE);
-        }
-        applySessionSafeInsets();
-    }
-
     // ==================== 1024-CHAR SOFT KEYBOARD ENGINE ====================
 
     private void toggleSoftKeyboard() {
@@ -924,10 +1040,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         hiddenImeInput.setSelection(INIT_TEXT.length());
         suppressingIme = false;
 
-        // Hide bottom bar & FAB so only the single sleek 46dp key bar sits flush above Gboard!
-        bottomBarWrap.setVisibility(View.GONE);
+        syncGamePadVisibility();
+        if (bloodOrb != null) bloodOrb.setVisibility(View.GONE);
         syncKeyHelpBarVisibility();
-        updateFabState();
 
         hiddenImeInput.requestFocus();
         hiddenImeInput.postDelayed(() -> {
@@ -944,9 +1059,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         if (imm != null) imm.hideSoftInputFromWindow(hiddenImeInput.getWindowToken(), 0);
         hiddenImeInput.clearFocus();
         surfaceView.requestFocus();
-        bottomBarWrap.setVisibility(bottomBarVisible ? View.VISIBLE : View.GONE);
+        if (bloodOrb != null) { bloodOrb.setVisibility(View.VISIBLE); wakeBloodOrb(); }
+        syncGamePadVisibility();
         syncKeyHelpBarVisibility();
-        updateFabState();
         if (sessionScreen.getVisibility() == View.VISIBLE) {
             uiHandler.postDelayed(() -> setImmersiveMode(true), 80L);
         }
@@ -1154,12 +1269,13 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                     surfaceView.applyPrefs(prefs);
                 }));
 
-        body.addView(buildLiveToggleRow(
-                I18n.t("Ratón flotante", "Floating mouse"), null,
-                () -> prefs.showFloatingMouse,
+        body.addView(buildLiveCycleRow(
+                I18n.t("Idioma", "Language"), null,
+                I18n::currentLabel,
                 () -> {
-                    prefs.showFloatingMouse = !prefs.showFloatingMouse; prefs.save();
-                    if (floatingMouse != null) floatingMouse.setVisibility(prefs.showFloatingMouse ? View.VISIBLE : View.GONE);
+                    prefs.langCode = I18n.cycleNextCode();
+                    prefs.save();
+                    if (homeScreen.getVisibility() == View.VISIBLE) recreate();
                 }));
 
         body.addView(buildLiveToggleRow(
@@ -1181,95 +1297,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         presentBottomSheet(I18n.t("Control", "Control"), body);
     }
 
-    private void showMoreActionsSheet() {
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        final Dialog[] dlgRef = new Dialog[1];
-
-        LinearLayout grid1 = new LinearLayout(this);
-        grid1.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams gl1 = new LinearLayout.LayoutParams(0, dp(48), 1f); gl1.setMarginEnd(dp(8));
-        grid1.addView(makeGridAction(I18n.t("Enviar texto", "Send clip"), v -> {
-            pushClipboardToPc(); if (dlgRef[0] != null) dlgRef[0].dismiss();
-        }), gl1);
-        grid1.addView(makeGridAction(I18n.t("Traer texto", "Pull clip"), v -> {
-            client.requestClipboard();
-            announce(I18n.t("Portapapeles solicitado", "Clipboard requested"));
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-        }), new LinearLayout.LayoutParams(0, dp(48), 1f));
-        LinearLayout.LayoutParams gr1lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        gr1lp.bottomMargin = dp(8);
-        body.addView(grid1, gr1lp);
-
-        LinearLayout grid2 = new LinearLayout(this);
-        grid2.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams gl2 = new LinearLayout.LayoutParams(0, dp(48), 1f); gl2.setMarginEnd(dp(8));
-        grid2.addView(makeGridAction(I18n.t("Ocultar barra", "Hide bar"), v -> {
-            setBottomBarVisible(false); if (dlgRef[0] != null) dlgRef[0].dismiss();
-        }), gl2);
-        grid2.addView(makeGridAction(
-                surfaceView.isDragLocked() ? I18n.t("Soltar clic", "Release") : I18n.t("Mantener clic", "Hold drag"),
-                v -> {
-                    surfaceView.setDragLocked(!surfaceView.isDragLocked());
-                    if (dlgRef[0] != null) dlgRef[0].dismiss();
-                }), new LinearLayout.LayoutParams(0, dp(48), 1f));
-        LinearLayout.LayoutParams gr2lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        gr2lp.bottomMargin = dp(16);
-        body.addView(grid2, gr2lp);
-
-        body.addView(makeSectionHeader(I18n.t("Atajos", "Shortcuts")));
-
-        HorizontalScrollView scScroll = new HorizontalScrollView(this);
-        scScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout scRow = new LinearLayout(this);
-        scRow.setOrientation(LinearLayout.HORIZONTAL);
-        scRow.addView(makeKeyChip("Ctrl+Alt+Supr", false, v -> {
-            sendCombo(new int[] { VK_CTRL, VK_ALT, VK_DEL });
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-        }));
-        scRow.addView(makeKeyChip(I18n.t("Tareas", "Tasks"), false, v -> {
-            sendCombo(new int[] { VK_CTRL, VK_SHIFT, VK_ESC });
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-        }));
-        scRow.addView(makeKeyChip("Win+L", false, v -> {
-            sendCombo(new int[] { VK_LWIN, 'L' });
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-        }));
-        scRow.addView(makeKeyChip(I18n.t("Fijar teclas", "Pin keys"), keyBarPinned, v -> {
-            keyBarPinned = !keyBarPinned;
-            syncKeyHelpBarVisibility();
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-        }));
-        scRow.addView(makeKeyChip(controlEnabled ? I18n.t("Solo ver", "View only") : I18n.t("Controlar", "Control"), !controlEnabled, v -> {
-            controlEnabled = !controlEnabled;
-            announce(controlEnabled ? I18n.t("Control activo", "Control on") : I18n.t("Solo ver", "View only"));
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-        }));
-        scScroll.addView(scRow);
-        LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        sclp.bottomMargin = dp(18);
-        body.addView(scScroll, sclp);
-
-        body.addView(makeActionRow(I18n.t("Desconectar", "Disconnect"), true, v -> {
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-            cancelReconnect();
-            disconnectToHome(I18n.t("Sesión finalizada", "Session closed"));
-        }));
-
-        dlgRef[0] = presentBottomSheet(activeDevice != null ? activeDevice.name : "BloodDesk", body);
-    }
-
     private void syncInputModeUi() {
         if (surfaceView != null) surfaceView.applyPrefs(prefs);
-        if (barModeIcon != null) {
-            barModeIcon.setImageResource(prefs.touchMode ? R.drawable.ic_touch : R.drawable.ic_mouse);
-        }
-        if (barModeLabel != null) {
-            barModeLabel.setText(prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"));
-        }
     }
 
     // ==================== DEVICE LIST & CONNECTION LOGIC ====================
@@ -1573,14 +1602,26 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     private void sendTypedText(String text) {
         if (!isControlEnabled() || text == null || text.isEmpty()) return;
-        if (hasArmedMods() && text.length() == 1) {
-            char c = Character.toUpperCase(text.charAt(0));
-            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-                sendKeyWithMods(c);
-                return;
+        // Dispatch ASCII letters/digits/space as real hardware VK events so games (e.g. WoW 'w') respond natively!
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch >= 'a' && ch <= 'z') {
+                sendKeyWithMods(Character.toUpperCase(ch));
+            } else if (ch >= 'A' && ch <= 'Z') {
+                if (!hasArmedMods()) {
+                    client.sendKeyEvent(VK_SHIFT, true);
+                    client.sendKeyEvent(ch, true);
+                    client.sendKeyEvent(ch, false);
+                    client.sendKeyEvent(VK_SHIFT, false);
+                } else {
+                    sendKeyWithMods(ch);
+                }
+            } else if ((ch >= '0' && ch <= '9') || ch == ' ') {
+                sendKeyWithMods(ch);
+            } else {
+                client.sendUnicodeText(String.valueOf(ch));
             }
         }
-        client.sendUnicodeText(text);
     }
 
     // ==================== CALLBACKS ====================
@@ -1603,7 +1644,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             sessionScreen.setVisibility(View.VISIBLE);
             telemetryDot.setBackground(box(COL_EMERALD, COL_EMERALD, dp(4)));
             syncInputModeUi();
-            setBottomBarVisible(true);
+            syncGamePadVisibility();
+            if (radialMenu != null) radialMenu.close();
+            if (bloodOrb != null) { bloodOrb.setVisibility(View.VISIBLE); wakeBloodOrb(); }
             setImmersiveMode(true);
             applySessionSafeInsets();
             surfaceView.requestFocus();
@@ -1689,6 +1732,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     private void disconnectToHome(String msg) {
         activeDevice = null;
+        if (radialMenu != null) radialMenu.close();
+        if (gamePadOverlay != null) { gamePadOverlay.releaseAll(); gamePadOverlay.setVisibility(View.GONE); }
         closeSoftKeyboard();
         surfaceView.setDragLocked(false);
         surfaceView.resetDecoder();
@@ -1721,10 +1766,6 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     @Override public void onMouseMove(int x, int y, int w, int h) { client.sendMouseMove(x, y, w, h); }
     @Override public void onMouseButton(int button, boolean down) { client.sendMouseButton(button, down); }
     @Override public void onMouseWheel(int deltaY) { client.sendMouseWheel(deltaY); }
-
-    @Override public void onFloatingAim(float vx, float vy) { if (isControlEnabled()) surfaceView.moveCursorFromOverlay(vx, vy); }
-    @Override public void onFloatingButton(int btn, boolean down) { if (isControlEnabled()) client.sendMouseButton(btn, down); }
-    @Override public void onFloatingWheel(int dy) { if (isControlEnabled()) client.sendMouseWheel(dy); }
 
     // ==================== FULL-WIDTH 9:16 BOTTOM SHEET SYSTEM ====================
 

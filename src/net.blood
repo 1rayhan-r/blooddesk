@@ -233,6 +233,7 @@ pub fn probe_peer(
 pub fn run_host(
     port: u16,
     pin: str,
+    unattended_hash: str,
     target_fps: u32,
     device_id_label: str,
     public_host: str,
@@ -257,20 +258,35 @@ pub fn run_host(
     let lan_text = lan_ip.text()
     let pin_num = parse_pin_u32(pin)
     let lan_pair_code = blooddesk.qr.encode_pairing_code(oct[0], oct[1], oct[2], oct[3], port, pin_num)
+    let ts_opt = pick_tailscale_ipv4()
+    let ts_ip = match ts_opt {
+        .Some(ip) => ip.text()
+        .None => ""
+    }
+    let ts_pair_code = match ts_opt {
+        .Some(ip) => {
+            let to = ip.octets()
+            blooddesk.qr.encode_pairing_code(to[0], to[1], to[2], to[3], port, pin_num)
+        }
+        .None => ""
+    }
+    let has_ts = !ts_ip.is_empty()
     let compact_id = strip_spaces(device_id_label)
     let clean_pub = blooddesk.qr.clean_public_host(public_host)
     let has_wan = !clean_pub.is_empty()
     let pair_code = if has_wan {
         blooddesk.qr.format_wan_pair_code(clean_pub, pin)
+    } else if has_ts {
+        ts_pair_code.clone()
     } else {
-        lan_pair_code
+        lan_pair_code.clone()
     }
     let qr_target = if has_wan { blooddesk.qr.compact_wan_target(clean_pub) } else { "" }
-    let lan_compact = strip_spaces(lan_pair_code)
+    let direct_compact = strip_spaces(if has_ts { ts_pair_code } else { lan_pair_code })
     let qr_uri = if has_wan {
         "blooddesk://w/$qr_target/$pin"
     } else {
-        "blooddesk://p/$lan_compact?id=$compact_id"
+        "blooddesk://p/$direct_compact?id=$compact_id"
     }
     let qr_opt = blooddesk.qr.encode_qr(qr_uri)
     let qr_term = match qr_opt {
@@ -285,26 +301,49 @@ pub fn run_host(
         .Some(q) => encode_qr_bits(q)
         .None => ""
     }
-    let web_url = if has_wan { "https://$clean_pub" } else { "http://$lan_text:$port" }
+    let web_url = if has_wan {
+        "https://$clean_pub"
+    } else if has_ts {
+        "http://$ts_ip:$port"
+    } else {
+        "http://$lan_text:$port"
+    }
     let wan_line = if has_wan {
         "  WAN 4G/5G   : https://$clean_pub  (TLS 1.3 wss://)\n"
     } else {
         ""
     }
+    let ts_line = if has_ts {
+        "  Tailscale   : http://$ts_ip:$port  (P2P code: $ts_pair_code)\n"
+    } else {
+        ""
+    }
+    let has_unattended = !unattended_hash.is_empty()
+    let unatt_line = if has_unattended {
+        "  Unattended  : ENABLED (persistent password accepted)\n"
+    } else {
+        ""
+    }
     let lan_ok = blooddesk.qr.decode_pairing_code(lan_pair_code) is .Some(_)
-    let mode_tag = if has_wan { "WAN 4G/5G + LAN" } else { "LAN · crc_ok=$lan_ok" }
+    let mode_tag = if has_wan {
+        if has_ts { "WAN 4G/5G + Tailscale P2P" } else { "WAN 4G/5G + LAN" }
+    } else if has_ts {
+        "Tailscale P2P Direct"
+    } else {
+        "LAN · crc_ok=$lan_ok"
+    }
 
     if gui_ipc {
-        let ipc_line = "BDK_GUI|id=$device_id_label|pin=$pin|code=$pair_code|url=$web_url|qr=$qr_bits\n"
+        let ipc_line = "BDK_GUI|id=$device_id_label|pin=$pin|code=$pair_code|url=$web_url|ts=$ts_ip|tscode=$ts_pair_code|qr=$qr_bits\n"
         std.sys.Stdio.write_out(std.bytes.of_str(ipc_line).view_of())?
     } else {
         let banner = """
 ====================================================================
-  BloodDesk Host LIVE  (BDK1 · Post-Quantum ML-KEM-768 · Zero-GC)
+  BloodDesk v1.0.0 LIVE (BDK1 · Post-Quantum · 120 FPS Ready)
 --------------------------------------------------------------------
-  Device ID   : $device_id_label
-  Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (1-pass DXGI GPU H.264)
-${wan_line}  Web Viewer  : http://$lan_text:$port
+  Device ID   : $device_id_label (persistent)
+  Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (DXGI->NV12 GPU H.264)
+${ts_line}${wan_line}${unatt_line}  Web Viewer  : http://$lan_text:$port
   Session PIN : $pin
   Pair Code   : $pair_code ($mode_tag)
   Android QR  : Scan with BloodDesk Android app or phone camera
@@ -352,6 +391,7 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
                         serve_ws_session(
                             client,
                             pin,
+                            unattended_hash,
                             target_fps,
                             has_wan,
                             sz.width,
@@ -386,6 +426,7 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
 priv fn serve_ws_session(
     client: std.os.Fd,
     pin: str,
+    unattended_hash: str,
     target_fps: u32,
     default_wan: bool,
     full_w: u32,
@@ -495,7 +536,10 @@ priv fn serve_ws_session(
                             if res is .Ok((hdr, pl)) {
                                 match hdr.kind {
                                     .AuthProof => {
-                                        if blooddesk.crypto.ct_eq_bytes(pl, pin_bytes.view_of()) {
+                                        let pin_match = blooddesk.crypto.ct_eq_bytes(pl, pin_bytes.view_of())
+                                        let hash_match = !unattended_hash.is_empty()
+                                            && blooddesk.crypto.verify_salted_password(unattended_hash, pl)
+                                        if pin_match || hash_match {
                                             sess = sess.step(.SubmitValidAuth { full_control: true }) ?? sess
                                             if !send_ws_bdk_checked(client, .AuthOk, 0, ctrl_seq, [], mut bdk_frame, mut ws_out) {
                                                 alive = false
@@ -668,9 +712,13 @@ priv fn serve_ws_session(
             break
         }
 
-        // 2. Pipelined receipt-driven pacing: 6 tiny H.264 frames in flight sustains locked 60 FPS over 4G RTT!
+        // 2. Pipelined receipt-driven pacing: 6-8 tiny H.264 frames in flight sustains 60-120 FPS over LAN/Tailscale/4G!
         let in_flight: u32 = if sent_video_id >= acked_video_id { sent_video_id - acked_video_id } else { 0 }
-        let max_in_flight: u32 = if h264_active && quality != 0 { 6 } else { 2 }
+        let max_in_flight: u32 = if h264_active && quality != 0 {
+            if target_fps > 60 { 8 } else { 6 }
+        } else {
+            2
+        }
         let ack_timed_out = last_video_send_ns == 0 || (now_loop - last_video_send_ns) >= 250_000_000
         let can_send_video = in_flight < max_in_flight || ack_timed_out
         let sent_frame_this_tick = false
@@ -799,7 +847,7 @@ priv fn serve_ws_session(
         } else if !can_send_video {
             1_500_000
         } else if !sent_frame_this_tick {
-            2_500_000
+            if target_fps > 60 { 1_500_000 } else { 2_500_000 }
         } else {
             1_000_000_000 / (if target_fps > 0 { target_fps.to_u64() } else { 60 })
         }
@@ -850,6 +898,20 @@ priv fn compute_h264_h(full_w: u32, full_h: u32, quality: u8) -> u32 {
         full_h
     }
     raw & 0xfffe
+}
+
+priv fn pick_tailscale_ipv4() -> Option<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    let addrs = std.sys.Net.local_addrs() catch {
+        std.sys.IoError { .. } => []
+    }
+    // Tailscale / CGNAT WireGuard mesh range: 100.64.0.0/10 (100.64.x.x .. 100.127.x.x).
+    for i in 0..addrs.len() {
+        let o = addrs[i].octets()
+        if o[0] == 100 && o[1] >= 64 && o[1] <= 127 {
+            return .Some(addrs[i])
+        }
+    }
+    .None
 }
 
 priv fn pick_lan_ipv4() -> std.sys.Ipv4Addr needs { std.sys.Net } {
