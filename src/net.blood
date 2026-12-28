@@ -461,10 +461,10 @@ pub fn run_host(
     } else {
         let banner = """
 ====================================================================
-  BloodDesk v2.0.0 LIVE (BloodRTC WebRTC+ULPFEC · BDU1 RS-FEC · 120 FPS)
+  BloodDesk v2.1.0 LIVE (BloodRTC H.265/H.264 + FlexFEC-03 + RTX · 120 FPS)
 --------------------------------------------------------------------
   Device ID   : $device_id_label (persistent)
-  Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (DXGI->NV12 GPU H.264)
+  Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (DXGI->NV12 GPU H.265/H.264)
 ${ts_line}${wan_line}${unatt_line}  Web Viewer  : http://$lan_text:$port
   Session PIN : $pin
   Pair Code   : $pair_code ($mode_tag)
@@ -586,10 +586,14 @@ priv fn file_chunk_in_bounds(off: u64, chunk_len: u64, total: u64) -> bool {
 
 priv fn ws_origin_allowed(req_text: str) -> bool {
     let orig_opt = blooddesk.web.find_http_header(req_text, "origin")
-    if orig_opt is .None { return true } // Non-browser native clients may omit Origin
-    let host_opt = blooddesk.web.find_http_header(req_text, "host")
-    let .Some(origin) = orig_opt else { return true }
-    let .Some(host) = host_opt else { return false }
+    let origin = match orig_opt {
+        .Some(v) => v
+        .None => return true // Non-browser native clients may omit Origin
+    }
+    let host = match blooddesk.web.find_http_header(req_text, "host") {
+        .Some(v) => v
+        .None => return false
+    }
     let clean_o = blooddesk.qr.clean_public_host(origin)
     let clean_h = host.trim()
     if clean_o.is_empty() || clean_h.is_empty() { return false }
@@ -1114,8 +1118,13 @@ priv fn serve_ws_session(
                                             } else {
                                                 h264_w = compute_h264_w(full_w, full_h, q)
                                                 h264_h = compute_h264_h(full_w, full_h, q)
-                                                h264_bitrate = if q == 2 { 3_500_000 } else { 8_000_000 }
-                                                h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                if rtc.active && rtc.is_hevc {
+                                                    h264_bitrate = if q == 2 { 2_500_000 } else { 4_000_000 }
+                                                    h264_active = blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                } else {
+                                                    h264_bitrate = if q == 2 { 3_500_000 } else { 8_000_000 }
+                                                    h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                }
                                                 force_h264_key = true
                                                 h264_since_key = 0
                                                 if q == 1 { force_keyframe_opt(mut enc_opt) } else { force_keyframe_opt(mut enc_half_opt) }
@@ -1136,7 +1145,11 @@ priv fn serve_ws_session(
                                                 if quality != 0 {
                                                     h264_w = compute_h264_w(full_w, full_h, quality)
                                                     h264_h = compute_h264_h(full_w, full_h, quality)
-                                                    h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                    h264_active = if rtc.active && rtc.is_hevc {
+                                                        blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                    } else {
+                                                        blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                    }
                                                     force_h264_key = true
                                                     h264_since_key = 0
                                                 }
@@ -1172,25 +1185,50 @@ priv fn serve_ws_session(
                                                 cands.push(ts_ip_str.clone())
                                             }
                                             cands.push("127.0.0.1")
-                                            match rtc.init_from_offer(offer_s, cands) {
+                                            if quality == 0 { quality = 1 }
+                                            h264_w = compute_h264_w(full_w, full_h, quality)
+                                            h264_h = compute_h264_h(full_w, full_h, quality)
+                                            let parsed_offer = blooddesk.webrtc.parse_sdp_offer(offer_s)
+                                            let use_hevc = false
+                                            if parsed_offer.has_hevc {
+                                                let hevc_br: u32 = if h264_bitrate > 4_000_000 { 4_000_000 } else { h264_bitrate }
+                                                if blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, hevc_br) {
+                                                    h264_active = true
+                                                    h264_bitrate = hevc_br
+                                                    use_hevc = true
+                                                }
+                                            }
+                                            if !use_hevc {
+                                                if h264_bitrate > 5_500_000 { h264_bitrate = 5_500_000 }
+                                                if !h264_active {
+                                                    h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                }
+                                            }
+                                            match rtc.init_from_offer(offer_s, cands, use_hevc) {
                                                 .Some(ans_sdp) => {
                                                     udp_active = false
                                                     udp_token = 0
-                                                    if quality == 0 { quality = 1 }
-                                                    if h264_bitrate > 5_500_000 { h264_bitrate = 5_500_000 }
-                                                    if !h264_active {
-                                                        h264_w = compute_h264_w(full_w, full_h, quality)
-                                                        h264_h = compute_h264_h(full_w, full_h, quality)
-                                                        h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
-                                                    }
+                                                    force_h264_key = true
+                                                    h264_since_key = 0
                                                     let ab = std.bytes.of_str(ans_sdp)
                                                     if !send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .WebRtcAnswer, 0, ctrl_seq, ab.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out) {
                                                         alive = false
                                                         break
                                                     }
                                                     ctrl_seq += 1
+                                                    let codec_tag = if use_hevc { "H.265/HEVC" } else { "H.264" }
+                                                    let _wlog: bool = try {
+                                                        std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] BloodRTC negotiated (codec=$codec_tag, fec=${rtc.use_fec}, rtx=${rtc.use_rtx})\n").view_of())?
+                                                        true
+                                                    } catch {
+                                                        std.sys.IoError { .. } => false
+                                                    }
                                                 }
-                                                .None => {}
+                                                .None => {
+                                                    if use_hevc {
+                                                        h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1216,22 +1254,17 @@ priv fn serve_ws_session(
                                             let off_r = try blooddesk.proto.read_u64_le(pl, 4)
                                             if id_r is .Ok(cid) && off_r is .Ok(off) && cid == xfer_id {
                                                 let chunk_data = pl[12..pl.len]
-                                                if file_chunk_in_bounds(off, chunk_data.len, xfer_total) {
-                                                    let wr = blooddesk.platform.DeskPlatform.file_write_chunk(xfer_name, off, chunk_data)
-                                                    let ack_b = std.bytes.Bytes.with_capacity(13)
-                                                    ack_b.push_u32_le(cid)
-                                                    ack_b.push_u64_le(if wr >= 0 { off + wr.to_u64() } else { off })
-                                                    ack_b.push_byte(if wr >= 0 { 0 } else { 1 })
-                                                    let _ = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .FileAck, 0, ctrl_seq, ack_b.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
-                                                    ctrl_seq += 1
+                                                let wr: i32 = if file_chunk_in_bounds(off, chunk_data.len, xfer_total) {
+                                                    blooddesk.platform.DeskPlatform.file_write_chunk(xfer_name, off, chunk_data)
                                                 } else {
-                                                    let ack_b = std.bytes.Bytes.with_capacity(13)
-                                                    ack_b.push_u32_le(cid)
-                                                    ack_b.push_u64_le(off)
-                                                    ack_b.push_byte(1)
-                                                    let _ = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .FileAck, 0, ctrl_seq, ack_b.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
-                                                    ctrl_seq += 1
+                                                    -1
                                                 }
+                                                let ack_b = std.bytes.Bytes.with_capacity(13)
+                                                ack_b.push_u32_le(cid)
+                                                ack_b.push_u64_le(if wr >= 0 { off + wr.to_u64() } else { off })
+                                                ack_b.push_byte(if wr >= 0 { 0 } else { 1 })
+                                                let _ = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .FileAck, 0, ctrl_seq, ack_b.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                                                ctrl_seq += 1
                                             }
                                         }
                                     }

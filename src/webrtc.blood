@@ -271,18 +271,24 @@ priv fn format_cert_fingerprint(cert_der: [u8]) -> str {
 @derive(Copy, Eq, Show)
 pub struct ParsedOffer {
     pub video_pt: u8
+    pub hevc_pt: u8
     pub flexfec_pt: u8
     pub rtx_video_pt: u8
+    pub rtx_hevc_pt: u8
     pub has_h264: bool
+    pub has_hevc: bool
 }
 
-/// Parses browser SDP offer to pick H.264 (packetization-mode=1) + FlexFEC-03 + RFC 4588 RTX payload types.
+/// Parses browser SDP offer to pick H.265/HEVC (profile-id=1) & H.264 (packetization-mode=1) + FlexFEC-03 + RFC 4588 RTX.
 pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
     let h264_pts: Vec<u8> = []
+    let hevc_pts: Vec<u8> = []
     let rtx_pts: Vec<u8> = []
     let flexfec_pt: u8 = 0
     let best_h264: u8 = 0
     let fallback_h264: u8 = 0
+    let best_hevc: u8 = 0
+    let fallback_hevc: u8 = 0
 
     let lines = sdp.split("\n")
     for li in 0..lines.len() {
@@ -300,6 +306,10 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
                         let pt8 = pt_v.to_u8()
                         h264_pts.push(pt8)
                         if fallback_h264 == 0 { fallback_h264 = pt8 }
+                    } else if codec.starts_with("H265/90000") || codec.starts_with("h265/90000") {
+                        let pt8 = pt_v.to_u8()
+                        hevc_pts.push(pt8)
+                        if fallback_hevc == 0 { fallback_hevc = pt8 }
                     } else if codec.starts_with("flexfec-03/90000") || codec.starts_with("FLEXFEC-03/90000") {
                         flexfec_pt = pt_v.to_u8()
                     } else if codec.starts_with("rtx/90000") || codec.starts_with("RTX/90000") {
@@ -309,7 +319,7 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
             }
         }
     }
-    // Prefer H.264 packetization-mode=1: Main (4d00) matches Windows MF Main profile, fallback Constrained Baseline (42e0 / 4200).
+    // Prefer H.265 profile-id=1 (Main 8-bit) and H.264 Main (4d00) / Baseline (42e0 / 4200) packetization-mode=1.
     let main_h264: u8 = 0
     for li in 0..lines.len() {
         let line = lines[li].trim()
@@ -324,6 +334,9 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
                 let is_h264 = for j in 0..h264_pts.len() {
                     if h264_pts[j] == pt8 { break true }
                 } else { false }
+                let is_hevc = for j in 0..hevc_pts.len() {
+                    if hevc_pts[j] == pt8 { break true }
+                } else { false }
                 if is_h264 {
                     let params = rest[(sp + 1)..rest.len()]
                     let pm1 = (try params.find("packetization-mode=1")) is .Ok(_)
@@ -337,14 +350,20 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
                     } else if pm1 && fallback_h264 == 0 {
                         fallback_h264 = pt8
                     }
+                } else if is_hevc {
+                    let params = rest[(sp + 1)..rest.len()]
+                    let is_p1 = (try params.find("profile-id=1")) is .Ok(_)
+                    if is_p1 && best_hevc == 0 { best_hevc = pt8 }
                 }
             }
         }
     }
     let chosen = if main_h264 != 0 { main_h264 } else if best_h264 != 0 { best_h264 } else { fallback_h264 }
+    let chosen_hevc = if best_hevc != 0 { best_hevc } else { fallback_hevc }
 
-    // Find RFC 4588 RTX payload type associated with chosen H.264 PT (`a=fmtp:<rtx> apt=<apt>`).
+    // Find RFC 4588 RTX payload types associated with H.264 and H.265 (`a=fmtp:<rtx> apt=<apt>`).
     let rtx_video_pt: u8 = 0
+    let rtx_hevc_pt: u8 = 0
     for li in 0..lines.len() {
         let line = lines[li].trim()
         if line.starts_with("a=fmtp:") {
@@ -367,8 +386,10 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
                             std.Malformed => 0
                             std.Overflow => 0
                         }
-                        if apt_v > 0 && apt_v <= 127 && apt_v.to_u8() == chosen {
-                            rtx_video_pt = pt8
+                        if apt_v > 0 && apt_v <= 127 {
+                            let apt8 = apt_v.to_u8()
+                            if apt8 == chosen { rtx_video_pt = pt8 }
+                            if chosen_hevc != 0 && apt8 == chosen_hevc { rtx_hevc_pt = pt8 }
                         }
                     }
                 }
@@ -377,9 +398,12 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
     }
     ParsedOffer {
         video_pt: chosen
+        hevc_pt: chosen_hevc
         flexfec_pt
         rtx_video_pt
+        rtx_hevc_pt
         has_h264: chosen != 0
+        has_hevc: chosen_hevc != 0
     }
 }
 
@@ -409,6 +433,7 @@ priv fn extract_fmtp_for_pt(sdp: str, pt: u8) -> str {
 pub fn build_sdp_answer(
     offer_sdp: str,
     parsed: ParsedOffer,
+    use_hevc: bool,
     ice_ufrag: str,
     ice_pwd: str,
     fingerprint: str,
@@ -417,15 +442,18 @@ pub fn build_sdp_answer(
     cand_ips: Vec<str>,
 ) -> str {
     let mid = extract_sdp_mid(offer_sdp)
-    let fmtp = extract_fmtp_for_pt(offer_sdp, parsed.video_pt)
-    let pt_s = "${parsed.video_pt.to_u64()}"
+    let active_pt = if use_hevc && parsed.has_hevc { parsed.hevc_pt } else { parsed.video_pt }
+    let active_rtx = if use_hevc && parsed.has_hevc { parsed.rtx_hevc_pt } else { parsed.rtx_video_pt }
+    let codec_name = if use_hevc && parsed.has_hevc { "H265" } else { "H264" }
+    let fmtp = extract_fmtp_for_pt(offer_sdp, active_pt)
+    let pt_s = "${active_pt.to_u64()}"
     let use_fec = parsed.flexfec_pt != 0
-    let use_rtx = parsed.rtx_video_pt != 0
+    let use_rtx = active_rtx != 0
     let rtx_ssrc: u32 = ssrc ^ 0x52545801
     let fec_ssrc: u32 = ssrc ^ 0x46454302
     let pts_buf = std.bytes.Bytes.with_capacity(48)
     pts_buf.push_str(pt_s)
-    if use_rtx { pts_buf.push_str(" ${parsed.rtx_video_pt.to_u64()}") }
+    if use_rtx { pts_buf.push_str(" ${active_rtx.to_u64()}") }
     if use_fec { pts_buf.push_str(" ${parsed.flexfec_pt.to_u64()}") }
     let pts_list = pts_buf.to_str() ?? pt_s.clone()
     let primary_ip = if cand_ips.len() > 0 { cand_ips[0].clone() } else { "127.0.0.1" }
@@ -447,14 +475,14 @@ pub fn build_sdp_answer(
     out.push_str("a=ice-pwd:$ice_pwd\r\n")
     out.push_str("a=fingerprint:sha-256 $fingerprint\r\n")
     out.push_str("a=setup:passive\r\n")
-    out.push_str("a=rtpmap:$pt_s H264/90000\r\n")
+    out.push_str("a=rtpmap:$pt_s $codec_name/90000\r\n")
     out.push_str("a=fmtp:$pt_s $fmtp\r\n")
     out.push_str("a=rtcp-fb:$pt_s nack\r\n")
     out.push_str("a=rtcp-fb:$pt_s nack pli\r\n")
     out.push_str("a=rtcp-fb:$pt_s ccm fir\r\n")
     if use_rtx {
-        out.push_str("a=rtpmap:${parsed.rtx_video_pt.to_u64()} rtx/90000\r\n")
-        out.push_str("a=fmtp:${parsed.rtx_video_pt.to_u64()} apt=$pt_s\r\n")
+        out.push_str("a=rtpmap:${active_rtx.to_u64()} rtx/90000\r\n")
+        out.push_str("a=fmtp:${active_rtx.to_u64()} apt=$pt_s\r\n")
     }
     if use_fec {
         out.push_str("a=rtpmap:${parsed.flexfec_pt.to_u64()} flexfec-03/90000\r\n")
@@ -598,6 +626,7 @@ pub struct WebRtcSession {
     pub video_pt: u8
     pub flexfec_pt: u8
     pub rtx_video_pt: u8
+    pub is_hevc: bool
     pub use_fec: bool
     pub use_rtx: bool
     pub ssrc: u32
@@ -685,6 +714,7 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
         video_pt: 0
         flexfec_pt: 0
         rtx_video_pt: 0
+        is_hevc: false
         use_fec: false
         use_rtx: false
         ssrc: 0x42444b32
@@ -749,13 +779,16 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
 }
 
 /// Initializes BloodRTC from a browser SDP offer, binds ephemeral UDP, generates X.509 cert, and returns SDP answer.
+/// Selects H.265/HEVC (RFC 7798) when `allow_hevc` is true and the browser offers H265/90000, else H.264 (RFC 6184).
 pub fn WebRtcSession.init_from_offer(
     mut s: WebRtcSession,
     offer_sdp: str,
     cand_ips: Vec<str>,
+    allow_hevc: bool,
 ) -> Option<str> needs { std.sys.Random, blooddesk.platform.DeskPlatform } {
     let parsed = parse_sdp_offer(offer_sdp)
-    if !parsed.has_h264 { return .None }
+    let use_hevc = allow_hevc && parsed.has_hevc
+    if !use_hevc && !parsed.has_h264 { return .None }
 
     let pub65: Vec<u8> = []
     if !blooddesk.platform.DeskPlatform.p256_init(mut pub65) { return .None }
@@ -794,11 +827,12 @@ pub fn WebRtcSession.init_from_offer(
     s.ice_pwd = pwd.clone()
     s.fingerprint = fp.clone()
     s.cert_der = move cert_der
-    s.video_pt = parsed.video_pt
+    s.video_pt = if use_hevc { parsed.hevc_pt } else { parsed.video_pt }
     s.flexfec_pt = parsed.flexfec_pt
-    s.rtx_video_pt = parsed.rtx_video_pt
+    s.rtx_video_pt = if use_hevc { parsed.rtx_hevc_pt } else { parsed.rtx_video_pt }
+    s.is_hevc = use_hevc
     s.use_fec = parsed.flexfec_pt != 0
-    s.use_rtx = parsed.rtx_video_pt != 0
+    s.use_rtx = s.rtx_video_pt != 0
     s.ssrc = ssrc
     s.rtx_ssrc = ssrc ^ 0x52545801
     s.fec_ssrc = ssrc ^ 0x46454302
@@ -843,7 +877,7 @@ pub fn WebRtcSession.init_from_offer(
         s.nack_ring.push(NackEntry { seq: 0, valid: false, marker: false, outer_pt: 0, ts: 0, raw_payload: [], srtp_pkt: [] })
     }
 
-    let ans = build_sdp_answer(offer_sdp, parsed, ufrag, pwd, fp, ssrc, s.udp_port, cand_ips)
+    let ans = build_sdp_answer(offer_sdp, parsed, use_hevc, ufrag, pwd, fp, ssrc, s.udp_port, cand_ips)
     .Some(ans)
 }
 
@@ -875,15 +909,34 @@ pub fn WebRtcSession.on_udp_packet(
     }
 }
 
-/// Periodic maintenance: retransmits DTLS flight 1 on lossy WAN until peer finishes, and sends RTCP SR every 500 ms.
+/// Retransmits DTLS flight 1 with fresh monotonic epoch-0 record sequence numbers (RFC 6347 §4.1.2.6).
+priv fn resend_dtls_flight1(mut s: WebRtcSession) needs { blooddesk.platform.DeskPlatform } {
+    for i in 0..s.flight1_pkts.len() {
+        let raw = s.flight1_pkts[i].view_of()
+        let out = std.bytes.Bytes.with_capacity(raw.len)
+        let off: u64 = 0
+        while off + 13 <= raw.len {
+            let rlen = read_u16_be(raw, off + 11).to_u64()
+            if off + 13 + rlen > raw.len { break }
+            out.push_bytes(raw[off..(off + 5)])
+            push_u48_be(mut out, s.dtls_tx_seq0)
+            s.dtls_tx_seq0 += 1
+            out.push_bytes(raw[(off + 11)..(off + 13 + rlen)])
+            off = off + 13 + rlen
+        }
+        if out.len() > 0 {
+            let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, out.view_of())
+        }
+    }
+}
+
+/// Periodic maintenance: retransmits DTLS flight 1 on lossy WAN (RFC 6347 1.0s RTO), and sends RTCP SR every 500 ms.
 pub fn WebRtcSession.tick(mut s: WebRtcSession) needs { blooddesk.platform.DeskPlatform } {
     if !s.active || s.peer_port == 0 { return }
     let now = std.perf.now_ns()
-    if !s.ready && s.dtls_stage == 1 && s.flight1_pkts.len() > 0 && now > s.last_flight_ns + 350_000_000 {
+    if !s.ready && s.dtls_stage == 1 && s.flight1_pkts.len() > 0 && now > s.last_flight_ns + 1_000_000_000 {
         s.last_flight_ns = now
-        for i in 0..s.flight1_pkts.len() {
-            let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, s.flight1_pkts[i].view_of())
-        }
+        resend_dtls_flight1(mut s)
     }
     if s.ready && now > s.last_sr_ns + 500_000_000 {
         s.last_sr_ns = now
@@ -974,10 +1027,9 @@ priv fn handle_dtls_datagram(mut s: WebRtcSession, dgram: [u8]) needs { blooddes
                         }
                     }
                 } else if s.dtls_stage == 1 {
-                    // Retransmitted ClientHello -> resend flight 1 immediately
-                    for i in 0..s.flight1_pkts.len() {
-                        let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, s.flight1_pkts[i].view_of())
-                    }
+                    // Retransmitted ClientHello -> resend flight 1 with fresh record seqs (RFC 6347)
+                    s.last_flight_ns = std.perf.now_ns()
+                    resend_dtls_flight1(mut s)
                 }
             } else if mtype == 16 && s.dtls_stage == 1 && foff == 0 && flen == mlen {
                 // ClientKeyExchange (32-byte X25519 peer public key)
@@ -1564,6 +1616,7 @@ priv fn flush_flexfec_block(mut s: WebRtcSession) needs { blooddesk.platform.Des
     if n == 1 {
         let g0: [u16; 1] = [b]
         emit_flexfec_group(mut s, g0)
+        emit_flexfec_group(mut s, g0)
     } else if n == 2 {
         let g0: [u16; 1] = [b]
         let g1: [u16; 1] = [(b + 1) & 0xffff]
@@ -1662,51 +1715,103 @@ pub fn WebRtcSession.send_h264_frame(
     let fua_buf = std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 4)
     let stap_buf = std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 4)
     let ni: u64 = 0
-    while ni < starts.len() {
-        let nal = annex_b[starts[ni]..ends[ni]]
-        let ntype0: u8 = nal[0] & 0x1f
-        // Combine SPS (7) + PPS (8) into a single RFC 6184 STAP-A (type 24) packet so Chromium receives parameters atomically!
-        if ntype0 == 7 && ni + 1 < starts.len() {
-            let nal2 = annex_b[starts[ni + 1]..ends[ni + 1]]
-            let ntype2: u8 = nal2[0] & 0x1f
-            if ntype2 == 8 && (1 + 2 + nal.len + 2 + nal2.len) <= RTP_MAX_PAYLOAD {
-                let is_last = ni + 2 == starts.len()
-                stap_buf.clear()
-                stap_buf.push_byte(0x78) // STAP-A: F=0, NRI=3, Type=24
-                push_u16_be(mut stap_buf, nal.len.to_u16())
-                stap_buf.push_bytes(nal)
-                push_u16_be(mut stap_buf, nal2.len.to_u16())
-                stap_buf.push_bytes(nal2)
-                send_h264_rtp_packet(mut s, is_last, ts, stap_buf.view_of())
-                ni += 2
-                continue
+    if s.is_hevc {
+        // RFC 7798 H.265/HEVC RTP packetization: AP (type 48) for VPS+SPS+PPS, Single-NAL, and FU (type 49)
+        while ni < starts.len() {
+            let nal = annex_b[starts[ni]..ends[ni]]
+            if nal.len < 2 { ni += 1; continue }
+            let ntype0: u8 = (nal[0] >> 1) & 0x3f
+            if ntype0 == 32 && ni + 2 < starts.len() {
+                let n1 = annex_b[starts[ni + 1]..ends[ni + 1]]
+                let n2 = annex_b[starts[ni + 2]..ends[ni + 2]]
+                if n1.len >= 2 && n2.len >= 2 && (((n1[0] >> 1) & 0x3f) == 33) && (((n2[0] >> 1) & 0x3f) == 34)
+                    && (2 + 2 + nal.len + 2 + n1.len + 2 + n2.len) <= RTP_MAX_PAYLOAD
+                {
+                    let is_last = ni + 3 == starts.len()
+                    stap_buf.clear()
+                    stap_buf.push_byte(0x60) // RFC 7798 AP: F=0, Type=48 (48<<1 = 0x60), LayerId=0
+                    stap_buf.push_byte(0x01) // TID=1
+                    push_u16_be(mut stap_buf, nal.len.to_u16()); stap_buf.push_bytes(nal)
+                    push_u16_be(mut stap_buf, n1.len.to_u16()); stap_buf.push_bytes(n1)
+                    push_u16_be(mut stap_buf, n2.len.to_u16()); stap_buf.push_bytes(n2)
+                    send_h264_rtp_packet(mut s, is_last, ts, stap_buf.view_of())
+                    ni += 3
+                    continue
+                }
             }
-        }
-        let is_last_nal = ni + 1 == starts.len()
-        if nal.len <= RTP_MAX_PAYLOAD {
-            send_h264_rtp_packet(mut s, is_last_nal, ts, nal)
-        } else {
-            // RFC 6184 FU-A fragmentation
-            let nal_hdr = nal[0]
-            let fu_ind: u8 = (nal_hdr & 0xe0) | 28
-            let ntype: u8 = nal_hdr & 0x1f
-            let off: u64 = 1
-            let max_frag = RTP_MAX_PAYLOAD - 2
-            while off < nal.len {
-                let rem = nal.len - off
-                let chunk = if rem > max_frag { max_frag } else { rem }
-                let is_start = off == 1
-                let is_end = off + chunk >= nal.len
-                let fu_hdr: u8 = ntype | (if is_start { 0x80 } else { 0 }) | (if is_end { 0x40 } else { 0 })
-                fua_buf.clear()
-                fua_buf.push_byte(fu_ind)
-                fua_buf.push_byte(fu_hdr)
-                fua_buf.push_bytes(nal[off..(off + chunk)])
-                send_h264_rtp_packet(mut s, is_last_nal && is_end, ts, fua_buf.view_of())
-                off += chunk
+            let is_last_nal = ni + 1 == starts.len()
+            if nal.len <= RTP_MAX_PAYLOAD {
+                send_h264_rtp_packet(mut s, is_last_nal, ts, nal)
+            } else {
+                // RFC 7798 §4.4.3 Fragmentation Unit (FU, NAL type 49)
+                let h0 = nal[0]
+                let h1 = nal[1]
+                let fu_hdr0: u8 = (h0 & 0x81) | (49u8 << 1)
+                let off: u64 = 2
+                let max_frag = RTP_MAX_PAYLOAD - 3
+                while off < nal.len {
+                    let rem = nal.len - off
+                    let chunk = if rem > max_frag { max_frag } else { rem }
+                    let is_start = off == 2
+                    let is_end = off + chunk >= nal.len
+                    let fu_h2: u8 = ntype0 | (if is_start { 0x80 } else { 0 }) | (if is_end { 0x40 } else { 0 })
+                    fua_buf.clear()
+                    fua_buf.push_byte(fu_hdr0)
+                    fua_buf.push_byte(h1)
+                    fua_buf.push_byte(fu_h2)
+                    fua_buf.push_bytes(nal[off..(off + chunk)])
+                    send_h264_rtp_packet(mut s, is_last_nal && is_end, ts, fua_buf.view_of())
+                    off += chunk
+                }
             }
+            ni += 1
         }
-        ni += 1
+    } else {
+        // RFC 6184 H.264 RTP packetization: STAP-A (type 24) for SPS+PPS, Single-NAL, and FU-A (type 28)
+        while ni < starts.len() {
+            let nal = annex_b[starts[ni]..ends[ni]]
+            let ntype0: u8 = nal[0] & 0x1f
+            if ntype0 == 7 && ni + 1 < starts.len() {
+                let nal2 = annex_b[starts[ni + 1]..ends[ni + 1]]
+                let ntype2: u8 = nal2[0] & 0x1f
+                if ntype2 == 8 && (1 + 2 + nal.len + 2 + nal2.len) <= RTP_MAX_PAYLOAD {
+                    let is_last = ni + 2 == starts.len()
+                    stap_buf.clear()
+                    stap_buf.push_byte(0x78) // STAP-A: F=0, NRI=3, Type=24
+                    push_u16_be(mut stap_buf, nal.len.to_u16())
+                    stap_buf.push_bytes(nal)
+                    push_u16_be(mut stap_buf, nal2.len.to_u16())
+                    stap_buf.push_bytes(nal2)
+                    send_h264_rtp_packet(mut s, is_last, ts, stap_buf.view_of())
+                    ni += 2
+                    continue
+                }
+            }
+            let is_last_nal = ni + 1 == starts.len()
+            if nal.len <= RTP_MAX_PAYLOAD {
+                send_h264_rtp_packet(mut s, is_last_nal, ts, nal)
+            } else {
+                let nal_hdr = nal[0]
+                let fu_ind: u8 = (nal_hdr & 0xe0) | 28
+                let ntype: u8 = nal_hdr & 0x1f
+                let off: u64 = 1
+                let max_frag = RTP_MAX_PAYLOAD - 2
+                while off < nal.len {
+                    let rem = nal.len - off
+                    let chunk = if rem > max_frag { max_frag } else { rem }
+                    let is_start = off == 1
+                    let is_end = off + chunk >= nal.len
+                    let fu_hdr: u8 = ntype | (if is_start { 0x80 } else { 0 }) | (if is_end { 0x40 } else { 0 })
+                    fua_buf.clear()
+                    fua_buf.push_byte(fu_ind)
+                    fua_buf.push_byte(fu_hdr)
+                    fua_buf.push_bytes(nal[off..(off + chunk)])
+                    send_h264_rtp_packet(mut s, is_last_nal && is_end, ts, fua_buf.view_of())
+                    off += chunk
+                }
+            }
+            ni += 1
+        }
     }
     let fpkts: u32 = ((s.rtp_seq - start_seq) & 0xffff).to_u32()
     if fpkts > s.stat_max_fpkts { s.stat_max_fpkts = fpkts }

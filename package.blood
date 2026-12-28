@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "2.0.0"
+    version: "2.1.0"
     entry: "blooddesk.main"
     src: "src"
     test_deps: [
@@ -22,6 +22,7 @@ Package {
             "bd_jpeg_encode_rect_rgba",
             "bd_rgba_downscale_2x",
             "bd_h264_init",
+            "bd_hevc_init",
             "bd_h264_encode_rgba",
             "bd_h264_capture_and_encode",
             "bd_h264_close",
@@ -43,6 +44,9 @@ Package {
             "bd_udp_close",
             "bd_p256_init",
             "bd_p256_sign",
+            "bd_display_list",
+            "bd_display_set_mode",
+            "bd_display_vdd_manage",
         ]
         windows: Link {
             c_sources: ["native/platform_win32.c", "native/bd_jpeg.c", "native/h264_win32.c", "native/audio_win32.c", "native/gui_win32.c"]

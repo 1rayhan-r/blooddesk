@@ -139,5 +139,5 @@ test "file_chunk_in_bounds rejects writes past total_bytes" {
     assert !file_chunk_in_bounds(1024, 1, 1024)
     assert !file_chunk_in_bounds(1025, 0, 1024)
     assert !file_chunk_in_bounds(1, 1024, 1024)
-    assert !file_chunk_in_bounds(std.u64.MAX, 16, 1024)
+    assert !file_chunk_in_bounds(0xffff_ffff_ffff_ffff, 16, 1024)
 }

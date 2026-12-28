@@ -40,6 +40,7 @@ static uint32_t                g_enc_w         = 0;
 static uint32_t                g_enc_h         = 0;
 static uint32_t                g_enc_fps       = 60;
 static uint32_t                g_enc_bitrate   = 3500000;
+static int                     g_is_hevc       = 0;
 static uint64_t                g_frame_idx     = 0;
 
 static uint8_t                *g_nv12_cur      = NULL;
@@ -67,6 +68,7 @@ static void release_mft_only(void) {
     g_provides_samp = 0;
     g_enc_w = 0;
     g_enc_h = 0;
+    g_is_hevc = 0;
     g_frame_idx = 0;
     g_has_prev = 0;
     g_last_win_gen = 0;
@@ -205,7 +207,7 @@ static void rgba_to_nv12(
     }
 }
 
-static int try_activate_mft(IMFActivate *act, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate) {
+static int try_activate_mft(IMFActivate *act, int is_hevc, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate) {
     IMFTransform *mft = NULL;
     HRESULT hr = IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&mft);
     if (FAILED(hr) || !mft) return 0;
@@ -241,17 +243,25 @@ static int try_activate_mft(IMFActivate *act, uint32_t w, uint32_t h, uint32_t f
     IMFMediaType *outType = NULL;
     MFCreateMediaType(&outType);
     IMFMediaType_SetGUID(outType, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-    IMFMediaType_SetGUID(outType, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+    IMFMediaType_SetGUID(outType, &MF_MT_SUBTYPE, is_hevc ? &MFVideoFormat_HEVC : &MFVideoFormat_H264);
     IMFMediaType_SetUINT32(outType, &MF_MT_AVG_BITRATE, bitrate);
     IMFMediaType_SetUINT32(outType, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     IMFMediaType_SetUINT64(outType, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | (UINT64)h);
     IMFMediaType_SetUINT64(outType, &MF_MT_FRAME_RATE, ((UINT64)fps << 32) | 1ULL);
-    IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
-    hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
-    if (FAILED(hr)) {
-        // Retry Baseline profile for encoders that reject Main at certain dimensions.
-        IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+    if (is_hevc) {
+        IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, 1u); // Main 4:2:0 8-bit (profile_idc=1)
         hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
+        if (FAILED(hr)) {
+            IMFMediaType_DeleteItem(outType, &MF_MT_MPEG2_PROFILE);
+            hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
+        }
+    } else {
+        IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
+        if (FAILED(hr)) {
+            IMFMediaType_SetUINT32(outType, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+            hr = IMFTransform_SetOutputType(mft, 0, outType, 0);
+        }
     }
     IMFMediaType_Release(outType);
     if (FAILED(hr)) {
@@ -308,6 +318,7 @@ static int try_activate_mft(IMFActivate *act, uint32_t w, uint32_t h, uint32_t f
     g_enc_h = h;
     g_enc_fps = fps;
     g_enc_bitrate = bitrate;
+    g_is_hevc = is_hevc;
     g_frame_idx = 0;
     g_has_prev = 0;
     g_sps_pps_len = 0;
@@ -325,9 +336,7 @@ static int encoder_priority(IMFActivate *act) {
     return 20; // Built-in Microsoft SW H264 Encoder MFT fallback
 }
 
-// Initializes (or re-initializes on resolution change) the hardware/software H.264 MFT encoder.
-// Returns 0 on success, <0 on failure (caller falls back to JPEG/Tile codec).
-int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+static int32_t init_video_mft(int is_hevc, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
     w &= ~1u;
     h &= ~1u;
     if (w < 64u || h < 64u) return -1;
@@ -335,7 +344,7 @@ int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps)
     if (fps > 120u) fps = 120u;
     if (bitrate_bps < 400000u) bitrate_bps = 400000u;
 
-    if (g_mft && g_enc_w == w && g_enc_h == h && g_enc_fps == fps) {
+    if (g_mft && g_is_hevc == is_hevc && g_enc_w == w && g_enc_h == h && g_enc_fps == fps) {
         if (g_capi && g_enc_bitrate != bitrate_bps) {
             VARIANT v; v.vt = VT_UI4; v.ulVal = (ULONG)bitrate_bps;
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
@@ -352,16 +361,16 @@ int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps)
         g_mf_started = 1;
     }
 
-    MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, MFVideoFormat_H264 };
+    MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, is_hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264 };
+    UINT32 flags = is_hevc
+        ? (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)
+        : (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
     IMFActivate **acts = NULL;
     UINT32 count = 0;
-    HRESULT hr = MFTEnumEx(
-        MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-        NULL, &outInfo, &acts, &count);
+    HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, NULL, &outInfo, &acts, &count);
     if (FAILED(hr) || !acts || count == 0) return -4;
 
-    // Sort candidate indices by priority: NVIDIA NVENC > Intel QSV > AMD AMF > SW H264 MFT.
+    // Sort candidate indices by priority: NVIDIA NVENC > Intel QSV > AMD AMF > DX12 > SW MFT.
     UINT32 order[32];
     int prio[32];
     UINT32 n = count > 32u ? 32u : count;
@@ -380,7 +389,7 @@ int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps)
 
     int ok = 0;
     for (UINT32 i = 0; i < n; i++) {
-        if (try_activate_mft(acts[order[i]], w, h, fps, bitrate_bps)) {
+        if (try_activate_mft(acts[order[i]], is_hevc, w, h, fps, bitrate_bps)) {
             ok = 1;
             break;
         }
@@ -390,10 +399,21 @@ int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps)
     return ok ? 0 : -5;
 }
 
-// Scans Annex-B NAL units to cache SPS(7)+PPS(8) and detect whether an IDR(5) slice is present.
+// Initializes (or re-initializes on resolution/codec change) the hardware/software H.264 MFT encoder.
+int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    return init_video_mft(0, w, h, fps, bitrate_bps);
+}
+
+// Initializes the hardware H.265/HEVC MFT encoder (NVENC / QuickSync / AMF) — returns 0 on success, <0 if unavailable.
+int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    return init_video_mft(1, w, h, fps, bitrate_bps);
+}
+
+// Scans Annex-B NAL units to cache SPS+PPS (or VPS+SPS+PPS for HEVC) and detect IDR/CRA keyframes.
 static void inspect_nals(const uint8_t *buf, size_t len, int *has_sps_pps, int *has_idr) {
     *has_sps_pps = 0;
     *has_idr = 0;
+    size_t vps_start = 0, vps_end = 0;
     size_t sps_start = 0, sps_end = 0;
     size_t pps_start = 0, pps_end = 0;
 
@@ -404,7 +424,6 @@ static void inspect_nals(const uint8_t *buf, size_t len, int *has_sps_pps, int *
         else if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 1) sc_len = 3;
         if (!sc_len) { i++; continue; }
 
-        uint8_t ntype = buf[i + sc_len] & 0x1Fu;
         size_t next = i + sc_len + 1;
         while (next + 3 < len) {
             if (buf[next] == 0 && buf[next+1] == 0 &&
@@ -415,13 +434,35 @@ static void inspect_nals(const uint8_t *buf, size_t len, int *has_sps_pps, int *
         }
         if (next + 3 >= len) next = len;
 
-        if (ntype == 7) { sps_start = i; sps_end = next; }
-        else if (ntype == 8) { pps_start = i; pps_end = next; }
-        else if (ntype == 5) { *has_idr = 1; }
+        if (g_is_hevc) {
+            uint8_t ntype = (buf[i + sc_len] >> 1) & 0x3Fu;
+            if (ntype == 32) { vps_start = i; vps_end = next; }
+            else if (ntype == 33) { sps_start = i; sps_end = next; }
+            else if (ntype == 34) { pps_start = i; pps_end = next; }
+            else if (ntype == 19 || ntype == 20 || ntype == 21) { *has_idr = 1; }
+        } else {
+            uint8_t ntype = buf[i + sc_len] & 0x1Fu;
+            if (ntype == 7) { sps_start = i; sps_end = next; }
+            else if (ntype == 8) { pps_start = i; pps_end = next; }
+            else if (ntype == 5) { *has_idr = 1; }
+        }
         i = next;
     }
 
-    if (sps_end > sps_start && pps_end > pps_start) {
+    if (g_is_hevc) {
+        if (vps_end > vps_start && sps_end > sps_start && pps_end > pps_start) {
+            *has_sps_pps = 1;
+            size_t vlen = vps_end - vps_start;
+            size_t slen = sps_end - sps_start;
+            size_t plen = pps_end - pps_start;
+            if (vlen + slen + plen <= sizeof(g_sps_pps)) {
+                memcpy(g_sps_pps, buf + vps_start, vlen);
+                memcpy(g_sps_pps + vlen, buf + sps_start, slen);
+                memcpy(g_sps_pps + vlen + slen, buf + pps_start, plen);
+                g_sps_pps_len = vlen + slen + plen;
+            }
+        }
+    } else if (sps_end > sps_start && pps_end > pps_start) {
         *has_sps_pps = 1;
         size_t slen = sps_end - sps_start;
         size_t plen = pps_end - pps_start;

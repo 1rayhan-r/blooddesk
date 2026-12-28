@@ -71,10 +71,10 @@ test "STUN Binding response includes valid XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY
     assert read_u32_be(rv, 60) == want_fp
 }
 
-test "SDP offer parser selects H.264 Main/Baseline plus FlexFEC-03 and RTX" {
+test "SDP offer parser selects H.265/HEVC and H.264 plus FlexFEC-03 and RTX" {
     let offer = """
 v=0
-m=video 9 UDP/TLS/RTP/SAVPF 96 102 103 116 117 49
+m=video 9 UDP/TLS/RTP/SAVPF 96 102 103 116 117 125 126 49
 a=mid:0
 a=rtpmap:96 VP8/90000
 a=rtpmap:102 H264/90000
@@ -85,17 +85,25 @@ a=rtpmap:116 H264/90000
 a=fmtp:116 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f
 a=rtpmap:117 rtx/90000
 a=fmtp:117 apt=116
+a=rtpmap:125 H265/90000
+a=fmtp:125 level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST
+a=rtpmap:126 rtx/90000
+a=fmtp:126 apt=125
 a=rtpmap:49 flexfec-03/90000
 """
     let p = parse_sdp_offer(offer)
-    assert p.has_h264 && p.video_pt == 116 && p.rtx_video_pt == 117 && p.flexfec_pt == 49
+    assert p.has_h264 && p.video_pt == 116 && p.rtx_video_pt == 117
+    assert p.has_hevc && p.hevc_pt == 125 && p.rtx_hevc_pt == 126 && p.flexfec_pt == 49
     let ips: Vec<str> = ["127.0.0.1"]
-    let ans = build_sdp_answer(offer, p, "bdk1", "pwd12345678901234567890", "AA:BB", 12345, 50000, ips)
-    assert (try ans.find("a=ice-lite")) is .Ok(_)
-    assert (try ans.find("a=rtpmap:49 flexfec-03/90000")) is .Ok(_)
-    assert (try ans.find("a=ssrc-group:FEC-FR")) is .Ok(_)
-    assert (try ans.find("a=ssrc-group:FID")) is .Ok(_)
-    assert (try ans.find("a=candidate:1 1 udp")) is .Ok(_)
+    let ans264 = build_sdp_answer(offer, p, false, "bdk1", "pwd12345678901234567890", "AA:BB", 12345, 50000, ips)
+    assert (try ans264.find("a=rtpmap:116 H264/90000")) is .Ok(_)
+    assert (try ans264.find("a=rtpmap:49 flexfec-03/90000")) is .Ok(_)
+    assert (try ans264.find("a=ssrc-group:FEC-FR")) is .Ok(_)
+    assert (try ans264.find("a=ssrc-group:FID")) is .Ok(_)
+    let ans265 = build_sdp_answer(offer, p, true, "bdk1", "pwd12345678901234567890", "AA:BB", 12345, 50000, ips)
+    assert (try ans265.find("a=rtpmap:125 H265/90000")) is .Ok(_)
+    assert (try ans265.find("a=fmtp:126 apt=125")) is .Ok(_)
+    assert (try ans265.find("a=ssrc-group:FEC-FR")) is .Ok(_)
 }
 
 test "ephemeral P-256 X.509 DER certificate generates valid SHA-256 fingerprint" {

@@ -90,6 +90,8 @@ priv fn run_cli() needs {
         blooddesk.bench.run_all()?
     } else if cmd == "info" {
         print_info()?
+    } else if cmd == "display" {
+        run_display_cli(args)?
     } else if cmd == "server" {
         let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_SERVER_PORT)?
         blooddesk.net.serve_rendezvous(port, 0)?
@@ -155,6 +157,93 @@ priv fn generate_session_pin() -> str needs { std.sys.Random } fails { std.os.Er
     s
 }
 
+priv fn run_display_cli(args: Vec<str>) needs {
+    std.sys.Stdio,
+    blooddesk.platform.DeskPlatform,
+} fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.Overflow,
+} {
+    let sub = if args.len() >= 2 { args[1] } else { "list" }
+    if sub == "list" {
+        let raw = blooddesk.platform.DeskPlatform.display_list()
+        if raw.is_empty() {
+            std.sys.Stdio.write_out(std.bytes.of_str("No active displays reported by OS.\n").view_of())?
+        } else {
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_bytes(std.bytes.of_str("BloodDesk Displays:\n").view_of())
+            let lines = raw.split("\n")
+            for i in 0..lines.len() {
+                let ln = lines[i].trim()
+                if ln.is_empty() { continue }
+                let cols = ln.split("|")
+                if cols.len() >= 8 {
+                    let tag_p = if cols[5] == "1" { " [Primary]" } else { "" }
+                    let tag_v = if cols[6] == "1" { " [Virtual]" } else { "" }
+                    let row = "  [#${cols[0]}] ${cols[1]}  ${cols[2]}x${cols[3]} @ ${cols[4]} Hz${tag_p}${tag_v} — ${cols[7]}\n"
+                    out.push_bytes(std.bytes.of_str(row).view_of())
+                }
+            }
+            let vdd = blooddesk.platform.DeskPlatform.display_vdd_manage(0, 0, 0, 0)
+            let vdd_msg = if vdd == 1 {
+                "  Virtual Display (MttVDD): INSTALLED & ACTIVE\n"
+            } else if vdd == 2 {
+                "  Virtual Display (MttVDD): INSTALLED (disabled — run `blooddesk display add` to enable)\n"
+            } else {
+                "  Virtual Display (MttVDD): not installed (optional: install signed MIT VirtualDrivers/Virtual-Display-Driver)\n"
+            }
+            out.push_bytes(std.bytes.of_str(vdd_msg).view_of())
+            std.sys.Stdio.write_out(out.view_of())?
+        }
+    } else if sub == "resize" {
+        let mon = parse_u32_flag(args, "--monitor", 0)?.to_i32()
+        let w = parse_u32_flag(args, "--width", 0)?
+        let h = parse_u32_flag(args, "--height", 0)?
+        let hz = parse_u32_flag(args, "--hz", 60)?
+        if w < 640 || h < 480 {
+            std.sys.Stdio.eprintln("Usage: blooddesk display resize [--monitor 0] --width 1920 --height 1080 [--hz 60]")
+            return
+        }
+        let rc = blooddesk.platform.DeskPlatform.display_set_mode(mon, w, h, hz)
+        if rc == 0 {
+            std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Display #$mon switched to ${w}x${h} @ ${hz} Hz\n").view_of())?
+        } else {
+            std.sys.Stdio.eprintln("[blooddesk] Display resize failed (code=$rc; verify resolution is supported by monitor #$mon)")
+        }
+    } else if sub == "add" {
+        let w = parse_u32_flag(args, "--width", 1920)?
+        let h = parse_u32_flag(args, "--height", 1080)?
+        let hz = parse_u32_flag(args, "--hz", 60)?
+        let rc = blooddesk.platform.DeskPlatform.display_vdd_manage(1, w, h, hz)
+        if rc == 1 {
+            std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Virtual display (MttVDD) enabled at ${w}x${h} @ ${hz} Hz\n").view_of())?
+        } else if rc == 0 {
+            let hint = """
+[blooddesk] Signed Virtual Display Driver (MttVDD) is not installed on this PC.
+  BloodDesk stays a single portable binary without bundling unsigned kernel drivers.
+  Install the signed open-source MIT driver once:
+    https://github.com/VirtualDrivers/Virtual-Display-Driver/releases
+  Then run `blooddesk display add --width $w --height $h --hz $hz`.
+"""
+            std.sys.Stdio.write_out(std.bytes.of_str(hint).view_of())?
+        } else {
+            std.sys.Stdio.eprintln("[blooddesk] Could not enable MttVDD (code=$rc; try running from an Administrator terminal)")
+        }
+    } else if sub == "remove" {
+        let rc = blooddesk.platform.DeskPlatform.display_vdd_manage(2, 0, 0, 0)
+        if rc == 1 {
+            std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Virtual display (MttVDD) disabled.\n").view_of())?
+        } else if rc == 0 {
+            std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] No MttVDD virtual display driver installed.\n").view_of())?
+        } else {
+            std.sys.Stdio.eprintln("[blooddesk] Could not disable MttVDD (code=$rc; try running from an Administrator terminal)")
+        }
+    } else {
+        std.sys.Stdio.eprintln("Usage: blooddesk display <list|resize|add|remove>")
+    }
+}
+
 priv fn print_info() needs {
     std.sys.Stdio,
     std.sys.Random,
@@ -170,20 +259,20 @@ priv fn print_info() needs {
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v2.0.0 (written in Blood · BloodRTC WebRTC+ULPFEC · BDU1 RS-FEC)
+BloodDesk v2.1.0 (written in Blood · BloodRTC H.265/H.264 + FlexFEC-03 + RTX · BDU1 RS-FEC)
   Device ID      : $id_str (persistent Ed25519 identity)
   Ed25519 PubKey : $pk_hex
   Unattended Auth: $has_pass
   Wire Security  : DTLS 1.2 + SRTP-GCM (Browser) · X25519 + AES-256-GCM (Native)
   Display        : $mon
-  Wire Protocol  : BloodRTC (WebRTC + RED/ULPFEC + NACK) · BDU1 (UDP+RS-FEC) · BDK1 (16B)
+  Wire Protocol  : BloodRTC (H.265/H.264 + 2D FlexFEC-03 + RTX) · BDU1 (UDP+RS-FEC) · BDK1 (16B)
 """
     std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v2.0.0 — 120 FPS WebRTC (BloodRTC+ULPFEC) & UDP+RS-FEC remote desktop in Blood
+BloodDesk v2.1.0 — 120 FPS WebRTC (BloodRTC H.265/H.264 + FlexFEC-03) & UDP+RS-FEC remote desktop in Blood
 
 USAGE:
   blooddesk [ui]
@@ -191,6 +280,9 @@ USAGE:
 
   blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--public https://tunnel]
       Start the live desktop host + embedded zero-install browser viewer + LAN/Tailscale/WAN QR.
+
+  blooddesk display <list|resize|add|remove>
+      List physical/virtual monitors, live-switch resolution/Hz, or enable/disable signed MttVDD virtual display.
 
   blooddesk server [--port 21116]
       Start the unified Rendezvous + Relay server (replaces hbbs + hbbr).

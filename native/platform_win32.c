@@ -732,7 +732,8 @@ int32_t bd_win_file_write_chunk(
     uint64_t offset,
     const uint8_t *data, size_t data_len
 ) {
-    if (!name || name_len == 0 || offset + data_len > (64ull * 1024ull * 1024ull)) return -1;
+    const uint64_t max_file = 64ull * 1024ull * 1024ull;
+    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
     char clean[128];
     size_t clen = 0;
     for (size_t i = 0; i < name_len && clen < 110; i++) {
@@ -918,4 +919,151 @@ int32_t bd_p256_sign(const uint8_t *hash32, size_t hash_len, uint8_t *der_out, s
     der_out[1] = (uint8_t)total;
     memcpy(der_out + 2, body, total);
     return (int32_t)(2u + total);
+}
+
+// ---- Display enumeration, live resolution switching, and signed Virtual Display Driver (MttVDD) control ----
+int32_t bd_display_list(uint8_t *dst, size_t cap) {
+    if (!dst || cap < 64u) return -1;
+    size_t pos = 0;
+    DISPLAY_DEVICEW dd;
+    memset(&dd, 0, sizeof(dd));
+    dd.cb = sizeof(dd);
+    int idx = 0;
+    for (DWORD i = 0; EnumDisplayDevicesW(NULL, i, &dd, 0); i++) {
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0) {
+            DEVMODEW dm;
+            memset(&dm, 0, sizeof(dm));
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
+                char dev[64] = {0}, gpu[128] = {0};
+                WideCharToMultiByte(CP_UTF8, 0, dd.DeviceName, -1, dev, sizeof(dev) - 1, NULL, NULL);
+                WideCharToMultiByte(CP_UTF8, 0, dd.DeviceString, -1, gpu, sizeof(gpu) - 1, NULL, NULL);
+                int is_prim = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0 ? 1 : 0;
+                int is_virt = (strstr(gpu, "Virtual") != NULL || strstr(gpu, "VDD") != NULL || strstr(gpu, "Indirect") != NULL || strstr(gpu, "Parsec") != NULL) ? 1 : 0;
+                int n = snprintf((char *)dst + pos, cap - pos,
+                    "%d|%s|%lu|%lu|%lu|%d|%d|%s\n",
+                    idx, dev,
+                    (unsigned long)dm.dmPelsWidth,
+                    (unsigned long)dm.dmPelsHeight,
+                    (unsigned long)dm.dmDisplayFrequency,
+                    is_prim, is_virt, gpu);
+                if (n > 0 && pos + (size_t)n < cap) pos += (size_t)n;
+                idx++;
+            }
+        }
+        memset(&dd, 0, sizeof(dd));
+        dd.cb = sizeof(dd);
+    }
+    return (int32_t)pos;
+}
+
+int32_t bd_display_set_mode(int32_t mon_idx, uint32_t width, uint32_t height, uint32_t hz) {
+    if (mon_idx < 0 || width < 640u || height < 480u) return -1;
+    DISPLAY_DEVICEW dd;
+    memset(&dd, 0, sizeof(dd));
+    dd.cb = sizeof(dd);
+    int cur = 0;
+    for (DWORD i = 0; EnumDisplayDevicesW(NULL, i, &dd, 0); i++) {
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0) {
+            if (cur == mon_idx) {
+                DEVMODEW dm;
+                memset(&dm, 0, sizeof(dm));
+                dm.dmSize = sizeof(dm);
+                if (!EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) return -2;
+                dm.dmPelsWidth = width;
+                dm.dmPelsHeight = height;
+                dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+                if (hz >= 30u && hz <= 240u) {
+                    dm.dmDisplayFrequency = hz;
+                    dm.dmFields |= DM_DISPLAYFREQUENCY;
+                }
+                LONG rc = ChangeDisplaySettingsExW(dd.DeviceName, &dm, NULL, CDS_UPDATEREGISTRY, NULL);
+                return rc == DISP_CHANGE_SUCCESSFUL ? 0 : (int32_t)rc;
+            }
+            cur++;
+        }
+        memset(&dd, 0, sizeof(dd));
+        dd.cb = sizeof(dd);
+    }
+    return -3;
+}
+
+static int run_cmd_capture(const char *cmd, char *out, size_t cap) {
+    FILE *p = _popen(cmd, "r");
+    if (!p) return -1;
+    size_t n = 0;
+    if (out && cap > 1u) {
+        n = fread(out, 1, cap - 1u, p);
+        out[n] = '\0';
+    }
+    return _pclose(p);
+}
+
+// action: 0 = status (returns 1 if installed & active, 2 if installed & disabled, 0 if not installed),
+//         1 = enable/add MttVDD virtual display at width x height @ hz,
+//         2 = disable/remove MttVDD virtual display.
+int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, uint32_t hz) {
+    char buf[4096];
+    memset(buf, 0, sizeof(buf));
+    run_cmd_capture("pnputil /enum-devices /class Display 2>nul", buf, sizeof(buf));
+    const char *hit = strstr(buf, "MttVDD");
+    if (!hit) hit = strstr(buf, "Virtual Display Driver");
+    if (!hit) hit = strstr(buf, "ROOT\\MTTVDD");
+    if (!hit) hit = strstr(buf, "Root\\MttVDD");
+    if (!hit) {
+        return 0; // No signed Virtual Display Driver (MttVDD) installed yet
+    }
+    // Walk back to Instance ID line ("Instance ID:" or "Id. de instancia:")
+    const char *inst = NULL;
+    const char *p = hit;
+    while (p > buf && (hit - p) < 400) {
+        if (strncmp(p, "ROOT\\", 5) == 0 || strncmp(p, "Root\\", 5) == 0) {
+            inst = p;
+            break;
+        }
+        p--;
+    }
+    char inst_id[160] = "ROOT\\MTTVDD\\0000";
+    if (inst) {
+        size_t k = 0;
+        while (inst[k] && inst[k] != '\r' && inst[k] != '\n' && k + 1 < sizeof(inst_id)) {
+            inst_id[k] = inst[k];
+            k++;
+        }
+        inst_id[k] = '\0';
+    }
+    if (action == 0) {
+        // Check if disabled/stopped near the matched entry
+        const char *seg_end = hit + 300;
+        if (seg_end > buf + sizeof(buf) - 1) seg_end = buf + sizeof(buf) - 1;
+        char seg[320];
+        size_t slen = (size_t)(seg_end - hit);
+        if (slen >= sizeof(seg)) slen = sizeof(seg) - 1;
+        memcpy(seg, hit, slen);
+        seg[slen] = '\0';
+        if (strstr(seg, "Disabled") || strstr(seg, "Deshabilitado") || strstr(seg, "Stopped")) return 2;
+        return 1;
+    }
+    if (action == 1) {
+        // Write requested custom resolution into MttVDD's C:\IddSampleDriver\option.txt if directory exists
+        if (width >= 640u && height >= 480u) {
+            if (hz < 30u || hz > 240u) hz = 60u;
+            FILE *f = fopen("C:\\IddSampleDriver\\option.txt", "w");
+            if (f) {
+                fprintf(f, "1\n%u, %u, %u\n", width, height, hz);
+                fclose(f);
+            }
+        }
+        char cmd[320];
+        snprintf(cmd, sizeof(cmd), "pnputil /enable-device \"%s\" >nul 2>&1", inst_id);
+        int rc = system(cmd);
+        return rc == 0 ? 1 : -2;
+    }
+    if (action == 2) {
+        char cmd[320];
+        snprintf(cmd, sizeof(cmd), "pnputil /disable-device \"%s\" >nul 2>&1", inst_id);
+        int rc = system(cmd);
+        return rc == 0 ? 1 : -2;
+    }
+    return -1;
 }

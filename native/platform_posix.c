@@ -91,7 +91,8 @@ int32_t bd_win_file_write_chunk(
     uint64_t offset,
     const uint8_t *data, size_t data_len
 ) {
-    if (!name || name_len == 0 || offset + data_len > (64ull * 1024ull * 1024ull)) return -1;
+    const uint64_t max_file = 64ull * 1024ull * 1024ull;
+    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
     char clean[128];
     size_t clen = 0;
     for (size_t i = 0; i < name_len && clen < 110; i++) {
@@ -480,6 +481,11 @@ int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps)
     return -1;
 }
 
+int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    (void)w; (void)h; (void)fps; (void)bitrate_bps;
+    return -1;
+}
+
 int32_t bd_h264_encode_rgba(
     const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
     int32_t force_key, uint32_t bitrate_bps,
@@ -681,4 +687,22 @@ int32_t bd_p256_sign(const uint8_t *hash32, size_t hash_len, uint8_t *der_out, s
     unsigned int slen = (unsigned int)cap;
     if (!g_ecdsa_sign(0, hash32, 32, der_out, &slen, g_p256_ec)) return -2;
     return (int32_t)slen;
+}
+
+int32_t bd_display_list(uint8_t *dst, size_t cap) {
+    if (!dst || cap < 32u) return -1;
+    uint32_t w = 0, h = 0;
+    if (bd_win_screen_size(&w, &h) != 0) return 0;
+    int n = snprintf((char *)dst, cap, "0|DISPLAY0|%u|%u|60|1|0|X11\n", w, h);
+    return n > 0 ? n : 0;
+}
+
+int32_t bd_display_set_mode(int32_t mon_idx, uint32_t width, uint32_t height, uint32_t hz) {
+    (void)mon_idx; (void)width; (void)height; (void)hz;
+    return -1;
+}
+
+int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, uint32_t hz) {
+    (void)action; (void)width; (void)height; (void)hz;
+    return 0;
 }

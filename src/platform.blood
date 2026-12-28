@@ -50,6 +50,7 @@ extern service NativeHost {
         dst_cap: u64,
     ) -> i32 = "bd_rgba_downscale_2x"
     fn h264_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> i32 = "bd_h264_init"
+    fn hevc_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> i32 = "bd_hevc_init"
     fn h264_encode_rgba(
         @ptr rgba: [u8],
         src_w: u32,
@@ -92,6 +93,9 @@ extern service NativeHost {
     fn udp_close() = "bd_udp_close"
     fn p256_init(@ptr mut pub65: [u8], cap: u64) -> i32 = "bd_p256_init"
     fn p256_sign(@ptr hash32: [u8], hash_len: u64, @ptr mut der_out: [u8], cap: u64) -> i32 = "bd_p256_sign"
+    fn display_list(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_display_list"
+    fn display_set_mode(mon_idx: i32, w: u32, h: u32, hz: u32) -> i32 = "bd_display_set_mode"
+    fn display_vdd_manage(action: i32, w: u32, h: u32, hz: u32) -> i32 = "bd_display_vdd_manage"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -119,6 +123,7 @@ pub service DeskPlatform {
     ) -> u64
     fn downscale_2x(src: [u8], src_w: u32, src_h: u32, mut dst: Vec<u8>) -> (u32, u32)
     fn h264_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool
+    fn hevc_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool
     fn h264_encode_rgba(
         rgba: [u8],
         src_w: u32,
@@ -151,6 +156,9 @@ pub service DeskPlatform {
     fn udp_close()
     fn p256_init(mut pub65: Vec<u8>) -> bool
     fn p256_sign(hash32: [u8], mut der_out: Vec<u8>) -> i32
+    fn display_list() -> str
+    fn display_set_mode(mon_idx: i32, w: u32, h: u32, hz: u32) -> i32
+    fn display_vdd_manage(action: i32, w: u32, h: u32, hz: u32) -> i32
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -254,6 +262,10 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn h264_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool {
         NativeHost.h264_init(w, h, fps, bitrate_bps) == 0
+    }
+
+    fn hevc_init(w: u32, h: u32, fps: u32, bitrate_bps: u32) -> bool {
+        NativeHost.hevc_init(w, h, fps, bitrate_bps) == 0
     }
 
     fn h264_encode_rgba(
@@ -400,6 +412,21 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
             der_out.resize_u8(80, 0)
         }
         NativeHost.p256_sign(hash32, 32, mut der_out.items.slice_mut(0, 80), 80)
+    }
+
+    fn display_list() -> str {
+        let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+        let n = NativeHost.display_list(mut buf.items.slice_mut(0, 4096), 4096)
+        if n <= 0 { return "" }
+        std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+    }
+
+    fn display_set_mode(mon_idx: i32, w: u32, h: u32, hz: u32) -> i32 {
+        NativeHost.display_set_mode(mon_idx, w, h, hz)
+    }
+
+    fn display_vdd_manage(action: i32, w: u32, h: u32, hz: u32) -> i32 {
+        NativeHost.display_vdd_manage(action, w, h, hz)
     }
 }
 
