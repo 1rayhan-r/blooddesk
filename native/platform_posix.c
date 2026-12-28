@@ -3,6 +3,7 @@
 // builds cleanly on any Linux distro or CI without X11 dev headers, and delivers zero-copy MIT-SHM
 // screen capture + full keyboard/gaming scancode injection when DISPLAY is active.
 
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
