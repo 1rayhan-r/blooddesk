@@ -253,40 +253,33 @@ jobs:
           gh release create "$REL_TAG" blooddesk-android.apk --title "BloodDesk $REL_TAG" --generate-notes
 
   build-macos:
-    name: Build & Upload blooddesk-macos-arm64
-    runs-on: macos-15
+    name: Build & Upload blooddesk-view-macos-universal
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.26
+      - name: Build Universal (arm64 + x86_64) Native macOS Viewer & Self-Test
         run: |
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
-          sh install.sh --version 0.0.26
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+          set -euo pipefail
+          clang -std=c11 -O2 -Wall -Wextra -Werror -arch arm64  -DBD_MAC_VIEWER_STANDALONE native/viewer_macos.c -lpthread -lm -o blooddesk-view-arm64
+          clang -std=c11 -O2 -Wall -Wextra -Werror -arch x86_64 -DBD_MAC_VIEWER_STANDALONE native/viewer_macos.c -lpthread -lm -o blooddesk-view-x86_64
+          lipo -create blooddesk-view-arm64 blooddesk-view-x86_64 -output blooddesk-view-macos-universal
+          codesign -s - --force blooddesk-view-macos-universal
+          file blooddesk-view-macos-universal
+          ls -lh blooddesk-view-macos-universal
+          ./blooddesk-view-macos-universal --help
+          ./blooddesk-view-macos-universal __selftest__
 
-      - name: Check, Lint, Test & Build macOS Apple Silicon Binaries
-        run: |
-          blood pkg update
-          blood check --all-errors
-          blood lint
-          blood test
-          blood build --release --opt z --lto full -o blooddesk-macos-arm64
-          bash scripts/build-cli.sh blooddesk-cli-macos-arm64
-          chmod +x blooddesk-macos-arm64 blooddesk-cli-macos-arm64
-          ./blooddesk-macos-arm64 view __selftest__
-          ls -lh blooddesk-macos-arm64 blooddesk-cli-macos-arm64
-
-      - name: Attach macOS binaries to Release
+      - name: Attach macOS Universal Viewer to Release
         env:
           GH_TOKEN: ${{ github.token }}
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           for i in 1 2 3 4 5; do
             if gh release view "$REL_TAG" >/dev/null 2>&1; then
-              gh release upload "$REL_TAG" blooddesk-macos-arm64 blooddesk-cli-macos-arm64 --clobber
+              gh release upload "$REL_TAG" blooddesk-view-macos-universal --clobber
               exit 0
             fi
             sleep 5
           done
-          gh release create "$REL_TAG" blooddesk-macos-arm64 blooddesk-cli-macos-arm64 --title "BloodDesk $REL_TAG" --generate-notes
+          gh release create "$REL_TAG" blooddesk-view-macos-universal --title "BloodDesk $REL_TAG" --generate-notes

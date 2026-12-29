@@ -1324,17 +1324,37 @@ static int mv_run_selftest(void) {
     mv_gcm_crypt(rk, iv, NULL, 0, ct, dec, 16, 0, tag2);
     if (memcmp(dec, pt, 16) != 0 || memcmp(tag2, exp_tag, 16) != 0) return -2;
 
-    // 2. Target parser check
+    // 2. Target parser check (URL, IP:port, LAN & WAN Base32 pair codes)
     MvTarget t;
     if (mv_parse_target("https://demo.trycloudflare.com#pin=482917", NULL, &t) != 0) return -3;
     if (!t.tls || t.port != 443 || strcmp(t.pin, "482917") != 0) return -4;
+    if (mv_parse_target("192.168.1.50:21118", "123456", &t) != 0) return -4;
+    if (t.tls || t.port != 21118 || strcmp(t.host, "192.168.1.50") != 0 || strcmp(t.pin, "123456") != 0) return -4;
 
-    // 3. Verify Apple frameworks load on this Mac (VideoToolbox + Security + AppKit + libobjc)
+    // 3. RFC 7748 X25519 basepoint smoke check (deterministic non-zero output)
+    uint8_t sk[32] = {0}, pk[32] = {0}, base[32] = {9};
+    sk[0] = 0x77; sk[31] = 0x55;
+    mv_x25519(pk, sk, base);
+    uint8_t acc = 0; for (int i = 0; i < 32; i++) acc |= pk[i];
+    if (acc == 0) return -4;
+
+    // 4. Verify Apple frameworks load on this Mac (VideoToolbox + Security + AppKit + CoreGraphics + QuartzCore + libobjc)
     if (mv_load_vt_api() != 0) { fprintf(stderr, "[blooddesk] VideoToolbox load failed\n"); return -5; }
     if (mv_load_tls_api() != 0) { fprintf(stderr, "[blooddesk] Security.framework load failed\n"); return -6; }
-    if (!dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY)) return -7;
-    printf("PASS: macOS native viewer self-test (NIST AES-256-GCM + TargetParser + VideoToolbox + Security.framework)\n");
+    void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    void *ak = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
+    void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+    void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_LAZY);
+    if (!lo || !ak || !cg || !qc) { fprintf(stderr, "[blooddesk] AppKit/CG/QC load failed\n"); return -7; }
+    pObjcGetClass fCls = (pObjcGetClass)dlsym(lo, "objc_getClass");
+    if (!fCls || !fCls("NSApplication") || !fCls("NSWindow")) { fprintf(stderr, "[blooddesk] Cocoa classes missing\n"); return -8; }
+    printf("PASS: macOS native viewer self-test (NIST AES-256-GCM + X25519 + TargetParser + VideoToolbox + Security + AppKit/CG/QuartzCore)\n");
     return 0;
+}
+
+static void mv_free_cg_buf(void *info, const void *data, size_t size) {
+    (void)info; (void)size;
+    free((void *)data);
 }
 
 int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *pin, size_t pin_len) {
@@ -1548,20 +1568,26 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
             }
         }
 
-        // Present latest VideoToolbox decoded BGRA frame via CoreAnimation CALayer
+        // Present latest VideoToolbox decoded BGRA frame via CoreAnimation CALayer (owned copy avoids async CA race!)
         pthread_mutex_lock(&app.vt.frame_mu);
         if (app.vt.bgra && app.vt.frame_seq != last_seq && app.vt.w > 0 && app.vt.h > 0 && layer) {
             size_t sz = (size_t)app.vt.w * (size_t)app.vt.h * 4u;
-            void *prov = fCGProv(NULL, app.vt.bgra, sz, NULL);
-            if (prov) {
-                void *img = fCGImg(app.vt.w, app.vt.h, 8, 32, (size_t)app.vt.w * 4u, cs,
-                                   0x2006u /* kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst */,
-                                   prov, NULL, 0u, 0);
-                if (img) {
-                    ((fn_msg_v1)fSend)(layer, fSel("setContents:"), img);
-                    fCGImgRel(img);
+            uint8_t *copy = (uint8_t *)malloc(sz);
+            if (copy) {
+                memcpy(copy, app.vt.bgra, sz);
+                void *prov = fCGProv(NULL, copy, sz, (void *)mv_free_cg_buf);
+                if (prov) {
+                    void *img = fCGImg(app.vt.w, app.vt.h, 8, 32, (size_t)app.vt.w * 4u, cs,
+                                       0x2006u /* kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst */,
+                                       prov, NULL, 0u, 0);
+                    if (img) {
+                        ((fn_msg_v1)fSend)(layer, fSel("setContents:"), img);
+                        fCGImgRel(img);
+                    }
+                    fCGProvRel(prov);
+                } else {
+                    free(copy);
                 }
-                fCGProvRel(prov);
             }
             last_seq = app.vt.frame_seq;
         }
@@ -1584,4 +1610,37 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     if (cs && fCGCSRel) fCGCSRel(cs);
     return 0;
 }
+
+#ifdef BD_MAC_VIEWER_STANDALONE
+int main(int argc, char **argv) {
+    const char *target = NULL;
+    const char *pin = "";
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "help") == 0) {
+            printf("BloodDesk Native macOS Viewer (Universal arm64 + x86_64 · VideoToolbox H.264 · E2EE v2)\n");
+            printf("Usage: %s [view] <code|url|host:port> [--pin 482917]\n", argv[0]);
+            return 0;
+        }
+        if (strcmp(argv[i], "view") == 0 && !target) continue;
+        if (strcmp(argv[i], "--pin") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "[blooddesk] missing value for --pin\n");
+                return 2;
+            }
+            pin = argv[++i];
+            continue;
+        }
+        if (argv[i][0] == '-') {
+            fprintf(stderr, "[blooddesk] unknown flag: %s\n", argv[i]);
+            return 2;
+        }
+        if (!target) target = argv[i];
+    }
+    if (!target) {
+        fprintf(stderr, "Usage: %s [view] <code|url|host:port> [--pin 482917]\n", argv[0]);
+        return 2;
+    }
+    return bd_viewer_run((const uint8_t *)target, strlen(target), (const uint8_t *)pin, strlen(pin));
+}
+#endif
 #endif
