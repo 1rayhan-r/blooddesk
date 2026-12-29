@@ -46,6 +46,15 @@
 #endif
 
 // Explicit GUIDs so MinGW & MSVC link cleanly without extra headers
+static const GUID BD_IID_IDXGIDevice1 = {
+    0x77db970f, 0x6276, 0x48ba, {0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c}
+};
+#ifndef DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+#define DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING 0x00000800u
+#endif
+#ifndef DXGI_PRESENT_ALLOW_TEARING
+#define DXGI_PRESENT_ALLOW_TEARING 0x00000200u
+#endif
 static const GUID BD_CLSID_MSH264_DEC = {
     0x62ce7e72, 0x4c71, 0x4d20, {0xb1, 0x5d, 0x45, 0x28, 0x31, 0xa8, 0x7d, 0x9d}
 };
@@ -738,6 +747,18 @@ typedef struct {
     uint32_t sc_w, sc_h;
     int gpu_ready;
     int hw_dec_active;
+    int allow_tearing;
+
+    // Cached zero-copy NVDEC VideoProcessorInputViews (avoids per-frame COM create/release spikes!)
+    ID3D11Texture2D                *zv_tex[16];
+    UINT                            zv_sub[16];
+    ID3D11VideoProcessorInputView  *zv_view[16];
+    int                             zv_count;
+
+    // Pooled MF input sample/buffer (avoids per-frame MFCreateSample/MFCreateMemoryBuffer!)
+    IMFSample                      *in_samp;
+    IMFMediaBuffer                 *in_buf;
+    size_t                          in_buf_cap;
 
     // Media Foundation H.264 decoder
     IMFTransform *dec;
@@ -758,6 +779,12 @@ typedef struct {
 } VideoPipeline;
 
 static void vp_release_views(VideoPipeline *v) {
+    for (int i = 0; i < v->zv_count; i++) {
+        if (v->zv_view[i]) { ID3D11VideoProcessorInputView_Release(v->zv_view[i]); v->zv_view[i] = NULL; }
+        v->zv_tex[i] = NULL;
+        v->zv_sub[i] = 0;
+    }
+    v->zv_count = 0;
     if (v->in_view)  { ID3D11VideoProcessorInputView_Release(v->in_view); v->in_view = NULL; }
     if (v->nv12_tex) { ID3D11Texture2D_Release(v->nv12_tex); v->nv12_tex = NULL; }
     if (v->vp)       { ID3D11VideoProcessor_Release(v->vp); v->vp = NULL; }
@@ -783,6 +810,9 @@ static void vp_destroy_d3d(VideoPipeline *v) {
 }
 
 static void vp_destroy_dec(VideoPipeline *v) {
+    if (v->in_buf)  { IMFMediaBuffer_Release(v->in_buf); v->in_buf = NULL; }
+    if (v->in_samp) { IMFSample_Release(v->in_samp); v->in_samp = NULL; }
+    v->in_buf_cap = 0;
     if (v->dec) {
         IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -821,18 +851,36 @@ static int vp_init_d3d(VideoPipeline *v, HWND hwnd, uint32_t w, uint32_t h) {
     sd.SampleDesc.Count = 1;
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    v->allow_tearing = 1;
     HRESULT hr = D3D11CreateDeviceAndSwapChain(
         NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         &fl, 1, D3D11_SDK_VERSION, &sd, &v->sc, &v->dev, NULL, &v->ctx);
     if (FAILED(hr)) {
+        sd.Flags = 0;
+        v->allow_tearing = 0;
+        hr = D3D11CreateDeviceAndSwapChain(
+            NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            &fl, 1, D3D11_SDK_VERSION, &sd, &v->sc, &v->dev, NULL, &v->ctx);
+    }
+    if (FAILED(hr)) {
         sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        sd.Flags = 0;
+        v->allow_tearing = 0;
         hr = D3D11CreateDeviceAndSwapChain(
             NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             &fl, 1, D3D11_SDK_VERSION, &sd, &v->sc, &v->dev, NULL, &v->ctx);
     }
     if (FAILED(hr)) return -1;
+
+    // Cap GPU frame queue latency to 1 frame (eliminates 2-3 frames / 16-50 ms of hidden DWM flip latency!).
+    IDXGIDevice1 *dxgi1 = NULL;
+    if (SUCCEEDED(ID3D11Device_QueryInterface(v->dev, &BD_IID_IDXGIDevice1, (void **)&dxgi1)) && dxgi1) {
+        IDXGIDevice1_SetMaximumFrameLatency(dxgi1, 1);
+        IDXGIDevice1_Release(dxgi1);
+    }
 
     if (FAILED(ID3D11Device_QueryInterface(v->dev, &BD_IID_ID3D11VideoDevice, (void **)&v->vdev)) ||
         FAILED(ID3D11DeviceContext_QueryInterface(v->ctx, &BD_IID_ID3D11VideoContext, (void **)&v->vctx))) {
@@ -859,7 +907,8 @@ static void vp_resize_swapchain(VideoPipeline *v, uint32_t w, uint32_t h) {
     if (!v->gpu_ready || !v->sc || w < 16 || h < 16) return;
     if (v->sc_w == w && v->sc_h == h) return;
     vp_release_outview(v);
-    if (SUCCEEDED(IDXGISwapChain_ResizeBuffers(v->sc, 0, w, h, DXGI_FORMAT_UNKNOWN, 0))) {
+    UINT rflags = v->allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+    if (SUCCEEDED(IDXGISwapChain_ResizeBuffers(v->sc, 0, w, h, DXGI_FORMAT_UNKNOWN, rflags))) {
         v->sc_w = w; v->sc_h = h;
         if (v->vpenum) vp_create_outview(v);
     }
@@ -1280,24 +1329,33 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
         return;
     }
 
-    IMFSample *in_s = NULL;
-    IMFMediaBuffer *in_b = NULL;
-    if (SUCCEEDED(MFCreateSample(&in_s)) && SUCCEEDED(MFCreateMemoryBuffer((DWORD)nlen, &in_b))) {
-        BYTE *ptr = NULL;
-        if (SUCCEEDED(IMFMediaBuffer_Lock(in_b, &ptr, NULL, NULL))) {
-            memcpy(ptr, nal, nlen);
-            IMFMediaBuffer_Unlock(in_b);
-            IMFMediaBuffer_SetCurrentLength(in_b, (DWORD)nlen);
-            IMFSample_AddBuffer(in_s, in_b);
-            IMFSample_SetSampleTime(in_s, v->pts);
-            IMFSample_SetSampleDuration(in_s, 166667);
-            if (is_key) IMFSample_SetUINT32(in_s, &BD_MFSampleExtension_CleanPoint, 1);
-            v->pts += 166667;
-            IMFTransform_ProcessInput(v->dec, 0, in_s, 0);
+    // Reuse pooled MF input sample & buffer (zero COM heap churn per frame!).
+    if (!v->in_samp || !v->in_buf || v->in_buf_cap < nlen) {
+        if (v->in_buf)  { IMFMediaBuffer_Release(v->in_buf); v->in_buf = NULL; }
+        if (v->in_samp) { IMFSample_Release(v->in_samp); v->in_samp = NULL; }
+        size_t alloc_cap = nlen < 262144u ? 262144u : (nlen + 65536u);
+        if (SUCCEEDED(MFCreateSample(&v->in_samp)) && SUCCEEDED(MFCreateMemoryBuffer((DWORD)alloc_cap, &v->in_buf))) {
+            IMFSample_AddBuffer(v->in_samp, v->in_buf);
+            v->in_buf_cap = alloc_cap;
+        } else {
+            if (v->in_buf)  { IMFMediaBuffer_Release(v->in_buf); v->in_buf = NULL; }
+            if (v->in_samp) { IMFSample_Release(v->in_samp); v->in_samp = NULL; }
+            v->in_buf_cap = 0;
         }
     }
-    if (in_b) IMFMediaBuffer_Release(in_b);
-    if (in_s) IMFSample_Release(in_s);
+    if (v->in_samp && v->in_buf) {
+        BYTE *ptr = NULL;
+        if (SUCCEEDED(IMFMediaBuffer_Lock(v->in_buf, &ptr, NULL, NULL))) {
+            memcpy(ptr, nal, nlen);
+            IMFMediaBuffer_Unlock(v->in_buf);
+            IMFMediaBuffer_SetCurrentLength(v->in_buf, (DWORD)nlen);
+            IMFSample_SetSampleTime(v->in_samp, v->pts);
+            IMFSample_SetSampleDuration(v->in_samp, 166667);
+            IMFSample_SetUINT32(v->in_samp, &BD_MFSampleExtension_CleanPoint, is_key ? 1u : 0u);
+            v->pts += 166667;
+            IMFTransform_ProcessInput(v->dec, 0, v->in_samp, 0);
+        }
+    }
 
     int presented = 0;
     for (int iter = 0; iter < 4; iter++) {
@@ -1355,13 +1413,32 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
                     v->video_rc = compute_fit_rect(cw, ch, (int)w, (int)h);
                     vp_resize_swapchain(v, (uint32_t)cw, (uint32_t)ch);
                     if (vp_ensure_nv12_pipeline(v, td.Width, td.Height) == 0) {
-                        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
-                        memset(&ivd, 0, sizeof(ivd));
-                        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-                        ivd.Texture2D.ArraySlice = sub_idx;
                         ID3D11VideoProcessorInputView *zv = NULL;
-                        if (SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorInputView(
-                                v->vdev, (ID3D11Resource *)dec_tex, v->vpenum, &ivd, &zv)) && zv) {
+                        int cached = 0;
+                        for (int ci = 0; ci < v->zv_count; ci++) {
+                            if (v->zv_tex[ci] == dec_tex && v->zv_sub[ci] == sub_idx) {
+                                zv = v->zv_view[ci];
+                                cached = 1;
+                                break;
+                            }
+                        }
+                        if (!zv) {
+                            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
+                            memset(&ivd, 0, sizeof(ivd));
+                            ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                            ivd.Texture2D.ArraySlice = sub_idx;
+                            if (SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorInputView(
+                                    v->vdev, (ID3D11Resource *)dec_tex, v->vpenum, &ivd, &zv)) && zv) {
+                                if (v->zv_count < 16) {
+                                    v->zv_tex[v->zv_count] = dec_tex;
+                                    v->zv_sub[v->zv_count] = sub_idx;
+                                    v->zv_view[v->zv_count] = zv;
+                                    v->zv_count++;
+                                    cached = 1;
+                                }
+                            }
+                        }
+                        if (zv) {
                             RECT src_r = {0, 0, (LONG)w, (LONG)h};
                             RECT out_r = {0, 0, cw, ch};
                             ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src_r);
@@ -1372,8 +1449,40 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
                             strm.Enable = TRUE;
                             strm.pInputSurface = zv;
                             ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out_view, 0, 1, &strm);
-                            IDXGISwapChain_Present(v->sc, 0, 0);
-                            ID3D11VideoProcessorInputView_Release(zv);
+                            if (g_vw.smoke_shot[0] && !g_vw.shot_saved && g_vw.frames_total >= 15) {
+                                ID3D11Texture2D *bb = NULL;
+                                if (SUCCEEDED(IDXGISwapChain_GetBuffer(v->sc, 0, &IID_ID3D11Texture2D, (void **)&bb)) && bb) {
+                                    D3D11_TEXTURE2D_DESC bd;
+                                    ID3D11Texture2D_GetDesc(bb, &bd);
+                                    D3D11_TEXTURE2D_DESC sd2 = bd;
+                                    sd2.Usage = D3D11_USAGE_STAGING;
+                                    sd2.BindFlags = 0;
+                                    sd2.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                                    sd2.MiscFlags = 0;
+                                    ID3D11Texture2D *stg = NULL;
+                                    if (SUCCEEDED(ID3D11Device_CreateTexture2D(v->dev, &sd2, NULL, &stg)) && stg) {
+                                        ID3D11DeviceContext_CopyResource(v->ctx, (ID3D11Resource *)stg, (ID3D11Resource *)bb);
+                                        D3D11_MAPPED_SUBRESOURCE ms;
+                                        if (SUCCEEDED(ID3D11DeviceContext_Map(v->ctx, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &ms))) {
+                                            size_t sz = (size_t)bd.Width * bd.Height * 4u;
+                                            uint8_t *tmp = (uint8_t *)malloc(sz);
+                                            if (tmp) {
+                                                for (uint32_t yy = 0; yy < bd.Height; yy++) {
+                                                    memcpy(tmp + (size_t)yy * bd.Width * 4u, (const uint8_t *)ms.pData + (size_t)yy * ms.RowPitch, (size_t)bd.Width * 4u);
+                                                }
+                                                vw_save_bmp(g_vw.smoke_shot, tmp, bd.Width, bd.Height);
+                                                free(tmp);
+                                                g_vw.shot_saved = 1;
+                                            }
+                                            ID3D11DeviceContext_Unmap(v->ctx, (ID3D11Resource *)stg, 0);
+                                        }
+                                        ID3D11Texture2D_Release(stg);
+                                    }
+                                    ID3D11Texture2D_Release(bb);
+                                }
+                            }
+                            IDXGISwapChain_Present(v->sc, 0, v->allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
+                            if (!cached) ID3D11VideoProcessorInputView_Release(zv);
                             presented = 1;
                         }
                     }
@@ -1425,7 +1534,7 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
                                     strm.Enable = TRUE;
                                     strm.pInputSurface = v->in_view;
                                     ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out_view, 0, 1, &strm);
-                                    IDXGISwapChain_Present(v->sc, 0, 0);
+                                    IDXGISwapChain_Present(v->sc, 0, v->allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
                                     presented = 1;
                                 }
                             }
@@ -1502,6 +1611,8 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
 
     UdpSlot slots[16];
     memset(slots, 0, sizeof(slots));
+    // Pre-allocated flat shard slab (16 slots x 128 shards x 1200 B = 2.4 MiB): ZERO malloc/free per UDP packet!
+    uint8_t *shard_slab = (uint8_t *)malloc(16u * 128u * 1200u);
     uint8_t rx[2048];
     uint8_t *ct_buf = (uint8_t *)malloc(262144);
     uint8_t *pt_buf = (uint8_t *)malloc(262144);
@@ -1510,7 +1621,7 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
     uint16_t loss_pm = 0;
     uint64_t last_kreq = 0;
 
-    while (g_vw.running && ct_buf && pt_buf) {
+    while (g_vw.running && shard_slab && ct_buf && pt_buf) {
         uint64_t now = qpc_now_us();
         if (!g_vw.udp_active && now - last_hello >= 200000ULL) {
             sendto(s, (const char *)hello, 12, 0, (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst));
@@ -1529,22 +1640,21 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
                 uint16_t slen = rd_u16le(rx + 26);
 
                 if (fid > last_delivered && k > 0 && k <= 96 && m <= 32 &&
-                    sidx < (uint16_t)(k + m) && slen > 0 && 28 + slen <= n && tlen <= 262000) {
-                    UdpSlot *sl = &slots[fid & 15u];
+                    sidx < (uint16_t)(k + m) && slen > 0 && slen <= 1200u && 28 + slen <= n && tlen <= 262000) {
+                    uint32_t sslot = fid & 15u;
+                    UdpSlot *sl = &slots[sslot];
                     if (sl->frame_id != fid) {
-                        for (int i = 0; i < 128; i++) { free(sl->shards[i]); sl->shards[i] = NULL; }
                         memset(sl, 0, sizeof(*sl));
                         sl->frame_id = fid; sl->aead_seq = aseq; sl->total_len = tlen;
                         sl->shard_len = slen; sl->k = k; sl->m = m; sl->flags = flags;
                         sl->first_us = qpc_now_us();
                     }
                     if (!sl->shards[sidx]) {
-                        sl->shards[sidx] = (uint8_t *)malloc(slen);
-                        if (sl->shards[sidx]) {
-                            memcpy(sl->shards[sidx], rx + 28, slen);
-                            sl->received++;
-                            if (sidx < k) sl->data_received++;
-                        }
+                        uint8_t *dst = shard_slab + ((size_t)sslot * 128u + (size_t)sidx) * 1200u;
+                        memcpy(dst, rx + 28, slen);
+                        sl->shards[sidx] = dst;
+                        sl->received++;
+                        if (sidx < k) sl->data_received++;
                     }
                     if (!sl->decoded && sl->received >= sl->k) {
                         int got_ct = rs_reconstruct(sl->shards, sl->k, sl->m, sl->shard_len, (int)sl->total_len, ct_buf);
@@ -1576,20 +1686,20 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
                                 }
                             }
                         }
-                        for (int i = 0; i < 128; i++) { free(sl->shards[i]); sl->shards[i] = NULL; }
+                        memset(sl->shards, 0, sizeof(sl->shards));
                     }
                 }
             }
         } else {
-            // Prune aged-out incomplete frames (>35 ms) and ask for IDR if unrecoverable burst drop
+            // Prune aged-out incomplete frames (>24 ms) and ask for IDR if unrecoverable burst drop
             uint64_t fnow = qpc_now_us();
             for (int i = 0; i < 16; i++) {
                 UdpSlot *sl = &slots[i];
-                if (sl->frame_id > last_delivered && !sl->decoded && sl->first_us && (fnow - sl->first_us) > 35000ULL) {
+                if (sl->frame_id > last_delivered && !sl->decoded && sl->first_us && (fnow - sl->first_us) > 24000ULL) {
                     last_delivered = sl->frame_id;
-                    for (int j = 0; j < 128; j++) { free(sl->shards[j]); sl->shards[j] = NULL; }
+                    memset(sl->shards, 0, sizeof(sl->shards));
                     sl->frame_id = 0;
-                    if (fnow - last_kreq > 700000ULL) {
+                    if (fnow - last_kreq > 500000ULL) {
                         last_kreq = fnow;
                         uint8_t kreq[12] = {'B','D','U','1'};
                         wr_u32le(kreq + 4, g_vw.udp_token);
@@ -1601,7 +1711,7 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
         }
     }
 
-    for (int i = 0; i < 16; i++) for (int j = 0; j < 128; j++) free(slots[i].shards[j]);
+    free(shard_slab);
     free(ct_buf); free(pt_buf);
     return 0;
 }
@@ -1727,7 +1837,7 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
                 LeaveCriticalSection(&g_vw.tx_cs);
                 // Native PC viewer starts at crisp full-res HD GPU H.264!
                 vw_set_quality(1);
-                vw_send_ping();
+                g_vw.last_ping_us = qpc_now_us() - 700000ULL; // Trigger first steady-state RTT ping 300 ms after cold NVENC init!
                 if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
             } else if (g_vw.has_pend_pass) {
                 dlen = gcm_open(&g_vw.pend_pass, (uint64_t)seq, pl, plen, dec_buf);
@@ -2230,7 +2340,7 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case WM_TIMER:
             if (wp == ID_TIMER_VIEW) {
                 uint64_t now = qpc_now_us();
-                if (g_vw.authed && now - g_vw.last_ping_us >= 2000000ULL) vw_send_ping();
+                if (g_vw.authed && now - g_vw.last_ping_us >= 1000000ULL) vw_send_ping();
                 if (g_vw.hud_visible && g_vw.hud_hwnd && g_vw.frames_total > 0 && now > g_vw.hud_hide_us) {
                     g_vw.hud_visible = 0;
                     ShowWindow(g_vw.hud_hwnd, SW_HIDE);

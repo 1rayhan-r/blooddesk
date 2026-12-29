@@ -1000,7 +1000,7 @@ public final class BdkClient {
                 long lastKeyReqNs = 0L;
 
                 while (running) {
-                    int wantTimeout = window.isEmpty() ? 20 : 4;
+                    int wantTimeout = window.isEmpty() ? 8 : 2;
                     if (wantTimeout != curSoTimeout) {
                         ds.setSoTimeout(wantTimeout);
                         curSoTimeout = wantTimeout;
@@ -1083,7 +1083,7 @@ public final class BdkClient {
                         UdpFrameSlot s = first.getValue();
                         boolean inOrder = (lastDeliveredId == 0) || (s.frameId == lastDeliveredId + 1);
                         boolean ready = s.decoded && s.h264Bdk != null;
-                        boolean agedOut = (flushNow - s.firstSeenNs) > 28_000_000L;
+                        boolean agedOut = (flushNow - s.firstSeenNs) > 20_000_000L;
 
                         if (ready && (inOrder || s.isKey || agedOut)) {
                             window.remove(first.getKey());

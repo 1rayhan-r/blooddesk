@@ -421,8 +421,8 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         MediaCodec codec = h264Codec;
         if (codec == null) return;
         try {
-            // Never drop IDR keyframes due to brief decoder contention; keep P-frames snappy so RX never stalls.
-            int inIdx = codec.dequeueInputBuffer(isKey ? 25_000L : 8_000L);
+            // Never drop IDR keyframes due to brief decoder contention; keep P-frames ultra-snappy (4 ms max wait).
+            int inIdx = codec.dequeueInputBuffer(isKey ? 25_000L : 4_000L);
             if (inIdx >= 0) {
                 ByteBuffer inBuf = codec.getInputBuffer(inIdx);
                 if (inBuf != null && inBuf.capacity() >= len) {
@@ -454,7 +454,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             while (drainRunning) {
                 try {
-                    int latestIdx = codec.dequeueOutputBuffer(info, 8_000L);
+                    int latestIdx = codec.dequeueOutputBuffer(info, 4_000L);
                     if (latestIdx >= 0) {
                         // Drop any queued stale frames so phone always renders the freshest live frame with zero lag!
                         int nextIdx;
@@ -462,7 +462,8 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                             codec.releaseOutputBuffer(latestIdx, false);
                             latestIdx = nextIdx;
                         }
-                        codec.releaseOutputBuffer(latestIdx, true);
+                        // Hint immediate presentation timestamp so SurfaceFlinger latches on the very next VSync!
+                        codec.releaseOutputBuffer(latestIdx, System.nanoTime());
                     }
                 } catch (Throwable ignored) {
                     break;
@@ -498,6 +499,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         if (vw <= 0 || vh <= 0 || remoteW <= 0 || remoteH <= 0) return;
         computeDstRect(vw, vh, remoteW, remoteH, dstRect);
         if (h264Mode && videoView.isAvailable()) {
+            videoView.setOpaque(true);
             videoView.setVisibility(View.VISIBLE);
             float sx = dstRect.width() / (float) vw;
             float sy = dstRect.height() / (float) vh;

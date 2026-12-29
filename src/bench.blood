@@ -15,8 +15,8 @@ pub fn run_all() needs {
 } {
     let start_rss = std.perf.rss_bytes()
     println("====================================================================")?
-    println("  BloodDesk v0.3.0 — Reproducible Performance Benchmark Suite")?
-    println("  Zero-GC · Zero-Unsafe · Post-Quantum ML-KEM-768 · 64x64 Engine")?
+    println("  BloodDesk v3.3.1 — Reproducible Performance Benchmark Suite")?
+    println("  Zero-Copy GPU DXGI->NVENC · TLS 1.3 · ML-KEM-768 · 2D FlexFEC-03")?
     println("====================================================================")?
     if start_rss is .Some(r0) {
         println("  Startup RSS (idle)    : ${r0 / 1_048_576}.${((r0 % 1_048_576) / 1024) / 100} MiB (${r0} bytes)")?
@@ -314,6 +314,37 @@ priv fn bench_live_capture() needs { std.sys.Stdio, blooddesk.platform.DeskPlatf
                 println("  [Live OS Monitor Capture (${sz.width}x${sz.height} RGBA)]")?
                 println("    Capture    : ${avg_ms} ms (${avg_us} us)/frame | ~${fps} FPS real capture")?
                 println("")?
+            }
+            if blooddesk.platform.DeskPlatform.h264_init(sz.width, sz.height, 120, 12_000_000) {
+                let hbuf: Vec<u8> = Vec.filled<u8>(1_048_576, 0)
+                // Warm up NVENC / MFT cold init on frame 0
+                let (w_n, _) = blooddesk.platform.DeskPlatform.h264_capture_and_encode(true, 12_000_000, mut hbuf)
+                if w_n > 0 {
+                    let g_frames: u64 = 30
+                    let g_ok: u64 = 0
+                    let g_zc: u64 = 0
+                    let g_bytes: u64 = 0
+                    let gt0 = std.perf.now_ns()
+                    for _gi in 0..g_frames {
+                        let (gn, gf) = blooddesk.platform.DeskPlatform.h264_capture_and_encode(true, 12_000_000, mut hbuf)
+                        if gn > 0 {
+                            g_ok += 1
+                            g_bytes += gn.to_u64()
+                            if (gf & 0x80) != 0 { g_zc += 1 }
+                        }
+                    }
+                    let g_ns = std.perf.now_ns() - gt0
+                    if g_ok > 0 {
+                        let g_us = g_ns / g_ok / 1000
+                        let g_fps = if g_us > 0 { 1_000_000 / g_us } else { 0 }
+                        let g_kb = (g_bytes / g_ok) / 1024
+                        let zc = g_zc == g_ok
+                        println("  [Live GPU H.264 Capture+Encode (${sz.width}x${sz.height}, IDR worst-case)]")?
+                        println("    Pipeline   : ${g_us / 1000}.${(g_us % 1000) / 100} ms (${g_us} us)/frame | ~${g_fps} FPS | avg ${g_kb} KiB | zero_copy_gpu=${zc}")?
+                        println("")?
+                    }
+                }
+                blooddesk.platform.DeskPlatform.h264_close()
             }
         }
         .Err(_) => {

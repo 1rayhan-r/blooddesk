@@ -637,7 +637,7 @@ pub fn run_host(cfg: HostConfig) needs {
         let hdr_tag = if allow_hdr { " + HDR10" } else { "" }
         let banner = """
 ====================================================================
-  BloodDesk v3.3.0 LIVE (BloodRTC H.265/H.264${hdr_tag} + TLS 1.3 LAN + UDP Input)
+  BloodDesk v3.3.1 LIVE (Zero-Copy GPU H.265/H.264${hdr_tag} + TLS 1.3 LAN + UDP Input)
 --------------------------------------------------------------------
   Device ID   : $device_id_label (persistent)
   Monitor     : ${sz.width}x${sz.height} @ ${target_fps} FPS (GPU H.265/H.264${hdr_tag})
@@ -1004,7 +1004,7 @@ priv fn handle_bloodhttp_request(
             return
         }
         let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
-        let body = "{\"version\":\"3.3.0\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let body = "{\"version\":\"3.3.1\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
         let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
         let _ = conn.send_all(std.bytes.of_str(r200).view_of())
         return
@@ -2168,7 +2168,7 @@ priv fn serve_ws_session(
         let ack_timeout_ms: u64 = if min_rtt_ms + 180 > 300 { min_rtt_ms + 180 } else { 300 }
         let ack_timed_out = last_video_send_ns == 0 || (now_loop > last_video_send_ns && (now_loop - last_video_send_ns) >= ack_timeout_ms * 1_000_000)
         // Wake capture immediately on user click/key/move after idle (<1 ms response instead of waiting up to 16 ms!).
-        let input_wake = had_input && (last_video_send_ns == 0 || now_loop >= last_video_send_ns + frame_step_ns / 2)
+        let input_wake = had_input && (last_video_send_ns == 0 || now_loop >= last_video_send_ns + frame_step_ns / 4)
         let due_for_frame = next_frame_ns == 0 || now_loop >= next_frame_ns || input_wake
         let can_send_video = due_for_frame && (rtc.ready || in_flight < max_in_flight || ack_timed_out)
         let sent_frame_this_tick = false
@@ -2212,7 +2212,7 @@ priv fn serve_ws_session(
                         tile_payload.clear()
                         tile_payload.push_u16_le(h264_w.to_u16())
                         tile_payload.push_u16_le(h264_h.to_u16())
-                        tile_payload.push_byte(hflags)
+                        tile_payload.push_byte(hflags & 0x7f)
                         tile_payload.push_byte(0)
                         tile_payload.push_u32_le(nal_len.to_u32())
                         tile_payload.push_bytes(jpeg_scratch.view_of()[0..nal_len])
@@ -2383,7 +2383,7 @@ priv fn serve_ws_session(
         } else if !can_send_video {
             1_000_000
         } else if !sent_frame_this_tick {
-            if last_video_send_ns > 0 && now_end > last_video_send_ns + 100_000_000 { 4_000_000 } else { 1_000_000 }
+            if last_video_send_ns > 0 && now_end > last_video_send_ns + 100_000_000 { 2_000_000 } else { 1_000_000 }
         } else if next_frame_ns > now_end {
             let rem = next_frame_ns - now_end
             if rem > 1_000_000 { 1_000_000 } else { rem }

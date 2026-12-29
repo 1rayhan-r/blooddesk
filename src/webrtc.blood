@@ -755,6 +755,15 @@ pub struct WebRtcSession {
     pub stat_pli: u32
     pub stat_fec_tx: u32
     pub stat_max_fpkts: u32
+    // Reusable scratch buffers: eliminates ~15,000 heap alloc/frees per second on the 60-120 FPS RTP/FlexFEC hot path!
+    priv scratch_hdr: std.bytes.Bytes
+    priv scratch_wire: std.bytes.Bytes
+    priv scratch_fua: std.bytes.Bytes
+    priv scratch_stap: std.bytes.Bytes
+    priv scratch_ff: std.bytes.Bytes
+    priv scratch_xor: Vec<u8>
+    priv scratch_starts: Vec<u64>
+    priv scratch_ends: Vec<u64>
 }
 
 pub fn WebRtcSession.new_inactive() -> WebRtcSession {
@@ -838,6 +847,14 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
         stat_pli: 0
         stat_fec_tx: 0
         stat_max_fpkts: 0
+        scratch_hdr: std.bytes.Bytes.with_capacity(24)
+        scratch_wire: std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 64)
+        scratch_fua: std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 8)
+        scratch_stap: std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 8)
+        scratch_ff: std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 48)
+        scratch_xor: Vec.filled<u8>(RTP_MAX_PAYLOAD + 16, 0)
+        scratch_starts: []
+        scratch_ends: []
     }
 }
 
@@ -1555,39 +1572,43 @@ priv fn send_srtp_and_cache(
     let has_twcc = s.twcc_ext_id != 0
     let tw_seq = s.twcc_seq
     if has_twcc { s.twcc_seq = (tw_seq + 1) & 0xffff }
-    let hdr = std.bytes.Bytes.with_capacity(if has_twcc { 20 } else { 12 })
-    hdr.push_byte(if has_twcc { 0x90 } else { 0x80 })
-    hdr.push_byte((if marker { 0x80 } else { 0 }) | (outer_pt & 0x7f))
-    push_u16_be(mut hdr, seq)
-    push_u32_be(mut hdr, ts)
-    push_u32_be(mut hdr, s.ssrc)
+    s.scratch_hdr.clear()
+    s.scratch_hdr.push_byte(if has_twcc { 0x90 } else { 0x80 })
+    s.scratch_hdr.push_byte((if marker { 0x80 } else { 0 }) | (outer_pt & 0x7f))
+    push_u16_be(mut s.scratch_hdr, seq)
+    push_u32_be(mut s.scratch_hdr, ts)
+    push_u32_be(mut s.scratch_hdr, s.ssrc)
     if has_twcc {
         // RFC 5285 1-byte header extension: 0xBEDE, length=1 (32-bit word), (id<<4)|1, twcc_seq(16b), pad(0)
-        hdr.push_byte(0xbe)
-        hdr.push_byte(0xde)
-        hdr.push_byte(0x00)
-        hdr.push_byte(0x01)
-        hdr.push_byte(((s.twcc_ext_id & 0x0f) << 4) | 1u8)
-        push_u16_be(mut hdr, tw_seq)
-        hdr.push_byte(0x00)
+        s.scratch_hdr.push_byte(0xbe)
+        s.scratch_hdr.push_byte(0xde)
+        s.scratch_hdr.push_byte(0x00)
+        s.scratch_hdr.push_byte(0x01)
+        s.scratch_hdr.push_byte(((s.twcc_ext_id & 0x0f) << 4) | 1u8)
+        push_u16_be(mut s.scratch_hdr, tw_seq)
+        s.scratch_hdr.push_byte(0x00)
     }
 
-    let wire = std.bytes.Bytes.with_capacity(20 + payload.len + 16)
-    if srtp_protect_gcm(mut s.tx_rtp_key, s.tx_rtp_salt, s.ssrc, roc, seq, hdr.view_of(), payload, mut wire) {
-        let wv = wire.view_of()
+    if srtp_protect_gcm(mut s.tx_rtp_key, s.tx_rtp_salt, s.ssrc, roc, seq, s.scratch_hdr.view_of(), payload, mut s.scratch_wire) {
+        let wv = s.scratch_wire.view_of()
         let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, wv)
         s.pkts_sent += 1
         s.octets_sent += payload.len.to_u32()
         if cache_for_nack && s.nack_ring.len() == NACK_RING_SZ {
             let slot = (seq.to_u64()) & (NACK_RING_SZ - 1)
-            let pcopy: Vec<u8> = Vec.filled<u8>(payload.len, 0)
-            for i in 0..payload.len { pcopy[i] = payload[i] }
-            let scopy: Vec<u8> = if s.use_rtx { [] } else {
-                let c: Vec<u8> = Vec.filled<u8>(wv.len, 0)
-                for i in 0..wv.len { c[i] = wv[i] }
-                c
+            // Reuse existing NACK slot Vec capacity in-place (zero steady-state heap allocs!).
+            s.nack_ring[slot].raw_payload.clear()
+            s.nack_ring[slot].raw_payload.push_bytes(payload)
+            if !s.use_rtx {
+                s.nack_ring[slot].srtp_pkt.clear()
+                s.nack_ring[slot].srtp_pkt.push_bytes(wv)
             }
-            s.nack_ring[slot] = NackEntry { seq, twcc_seq: tw_seq, valid: true, marker, outer_pt, ts, raw_payload: move pcopy, srtp_pkt: move scopy }
+            s.nack_ring[slot].seq = seq
+            s.nack_ring[slot].twcc_seq = tw_seq
+            s.nack_ring[slot].valid = true
+            s.nack_ring[slot].marker = marker
+            s.nack_ring[slot].outer_pt = outer_pt
+            s.nack_ring[slot].ts = ts
         }
     }
     seq
@@ -1639,7 +1660,10 @@ priv fn emit_flexfec_group(mut s: WebRtcSession, seqs: [u16]) needs { blooddesk.
     }
     if cnt == 0 || max_l == 0 { return }
 
-    let xor_pay: Vec<u8> = Vec.filled<u8>(max_l, 0)
+    if s.scratch_xor.len() < max_l {
+        s.scratch_xor.resize_u8(max_l, 0)
+    }
+    for zi in 0..max_l { s.scratch_xor[zi] = 0 }
     for idx in 0..seqs.len {
         let sq = seqs[idx]
         let off = ((sq - sn_base) & 0xffff).to_u64()
@@ -1648,43 +1672,42 @@ priv fn emit_flexfec_group(mut s: WebRtcSession, seqs: [u16]) needs { blooddesk.
         if !s.nack_ring[slot].valid || s.nack_ring[slot].seq != sq { continue }
         if has_twcc {
             let tw = s.nack_ring[slot].twcc_seq
-            xor_pay[0] = xor_pay[0] ^ 0xbe
-            xor_pay[1] = xor_pay[1] ^ 0xde
-            xor_pay[2] = xor_pay[2] ^ 0x00
-            xor_pay[3] = xor_pay[3] ^ 0x01
-            xor_pay[4] = xor_pay[4] ^ (((s.twcc_ext_id & 0x0f) << 4) | 1u8)
-            xor_pay[5] = xor_pay[5] ^ ((tw >> 8) & 0xff).to_u8()
-            xor_pay[6] = xor_pay[6] ^ (tw & 0xff).to_u8()
-            xor_pay[7] = xor_pay[7] ^ 0x00
+            s.scratch_xor[0] = s.scratch_xor[0] ^ 0xbe
+            s.scratch_xor[1] = s.scratch_xor[1] ^ 0xde
+            s.scratch_xor[2] = s.scratch_xor[2] ^ 0x00
+            s.scratch_xor[3] = s.scratch_xor[3] ^ 0x01
+            s.scratch_xor[4] = s.scratch_xor[4] ^ (((s.twcc_ext_id & 0x0f) << 4) | 1u8)
+            s.scratch_xor[5] = s.scratch_xor[5] ^ ((tw >> 8) & 0xff).to_u8()
+            s.scratch_xor[6] = s.scratch_xor[6] ^ (tw & 0xff).to_u8()
+            s.scratch_xor[7] = s.scratch_xor[7] ^ 0x00
         }
         let pv = s.nack_ring[slot].raw_payload.view_of()
-        for b in 0..pv.len { xor_pay[ext_sz + b] = xor_pay[ext_sz + b] ^ pv[b] }
+        for b in 0..pv.len { s.scratch_xor[ext_sz + b] = s.scratch_xor[ext_sz + b] ^ pv[b] }
     }
 
     // FlexFEC-03 20-byte header (K-bit 0 = 1 -> 15-bit mask sn_base..sn_base+14) + XOR payload
-    let ff = std.bytes.Bytes.with_capacity(20 + max_l)
-    ff.push_byte(b0_xor)          // R=0, F=0, P=0, X=b0_xor(0x10 if odd TWCC pkts), CC=0
-    ff.push_byte(b1_xor)          // M | PT recovery
-    push_u16_be(mut ff, len_xor)  // length recovery
-    push_u32_be(mut ff, ts_xor)   // TS recovery
-    ff.push_byte(1)               // SSRCCount = 1
-    ff.push_byte(0); ff.push_byte(0); ff.push_byte(0) // reserved
-    push_u32_be(mut ff, s.ssrc)   // protected media SSRC
-    push_u16_be(mut ff, sn_base)  // SN base_0
-    push_u16_be(mut ff, 0x8000u16 | (mask >> 1)) // K=1 | Mask[0..14]
-    ff.push_bytes(xor_pay.view_of())
+    s.scratch_ff.clear()
+    s.scratch_ff.push_byte(b0_xor)          // R=0, F=0, P=0, X=b0_xor(0x10 if odd TWCC pkts), CC=0
+    s.scratch_ff.push_byte(b1_xor)          // M | PT recovery
+    push_u16_be(mut s.scratch_ff, len_xor)  // length recovery
+    push_u32_be(mut s.scratch_ff, ts_xor)   // TS recovery
+    s.scratch_ff.push_byte(1)               // SSRCCount = 1
+    s.scratch_ff.push_byte(0); s.scratch_ff.push_byte(0); s.scratch_ff.push_byte(0) // reserved
+    push_u32_be(mut s.scratch_ff, s.ssrc)   // protected media SSRC
+    push_u16_be(mut s.scratch_ff, sn_base)  // SN base_0
+    push_u16_be(mut s.scratch_ff, 0x8000u16 | (mask >> 1)) // K=1 | Mask[0..14]
+    s.scratch_ff.push_bytes(s.scratch_xor.view_of()[0..max_l])
 
     let (fseq, froc) = next_fec_seq(mut s)
-    let hdr = std.bytes.Bytes.with_capacity(12)
-    hdr.push_byte(0x80)
-    hdr.push_byte(s.flexfec_pt & 0x7f)
-    push_u16_be(mut hdr, fseq)
-    push_u32_be(mut hdr, fts)
-    push_u32_be(mut hdr, s.fec_ssrc)
+    s.scratch_hdr.clear()
+    s.scratch_hdr.push_byte(0x80)
+    s.scratch_hdr.push_byte(s.flexfec_pt & 0x7f)
+    push_u16_be(mut s.scratch_hdr, fseq)
+    push_u32_be(mut s.scratch_hdr, fts)
+    push_u32_be(mut s.scratch_hdr, s.fec_ssrc)
 
-    let wire = std.bytes.Bytes.with_capacity(12 + ff.len() + 16)
-    if srtp_protect_gcm(mut s.tx_rtp_key, s.tx_rtp_salt, s.fec_ssrc, froc, fseq, hdr.view_of(), ff.view_of(), mut wire) {
-        let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, wire.view_of())
+    if srtp_protect_gcm(mut s.tx_rtp_key, s.tx_rtp_salt, s.fec_ssrc, froc, fseq, s.scratch_hdr.view_of(), s.scratch_ff.view_of(), mut s.scratch_wire) {
+        let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, s.scratch_wire.view_of())
         s.stat_fec_tx += 1
     }
 }
@@ -1773,9 +1796,9 @@ pub fn WebRtcSession.send_h264_frame(
     let elapsed_us = if now_ns >= s.t0_ns { (now_ns - s.t0_ns) / 1000 } else { 0 }
     let ts: u32 = ((elapsed_us * 90) / 1000).to_u32()
 
-    // Scan Annex-B NAL unit boundaries (00 00 01 or 00 00 00 01)
-    let starts: Vec<u64> = []
-    let ends: Vec<u64> = []
+    // Scan Annex-B NAL unit boundaries into reusable scratch Vecs (zero per-frame heap alloc!)
+    s.scratch_starts.clear()
+    s.scratch_ends.clear()
     let i: u64 = 0
     while i + 3 < annex_b.len {
         let sc: u64 = if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
@@ -1801,42 +1824,42 @@ pub fn WebRtcSession.send_h264_frame(
         }
         if next + 3 >= annex_b.len { next = annex_b.len }
         if next > nstart {
-            starts.push(nstart)
-            ends.push(next)
+            s.scratch_starts.push(nstart)
+            s.scratch_ends.push(next)
         }
         i = next
     }
-    if starts.len() == 0 { return }
+    let n_nals = s.scratch_starts.len()
+    if n_nals == 0 { return }
 
     let start_seq = s.rtp_seq
-    let fua_buf = std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 4)
-    let stap_buf = std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 4)
     let ni: u64 = 0
     if s.is_hevc {
         // RFC 7798 H.265/HEVC RTP packetization: AP (type 48) for VPS+SPS+PPS, Single-NAL, and FU (type 49)
-        while ni < starts.len() {
-            let nal = annex_b[starts[ni]..ends[ni]]
+        while ni < n_nals {
+            let nal = annex_b[s.scratch_starts[ni]..s.scratch_ends[ni]]
             if nal.len < 2 { ni += 1; continue }
             let ntype0: u8 = (nal[0] >> 1) & 0x3f
-            if ntype0 == 32 && ni + 2 < starts.len() {
-                let n1 = annex_b[starts[ni + 1]..ends[ni + 1]]
-                let n2 = annex_b[starts[ni + 2]..ends[ni + 2]]
+            if ntype0 == 32 && ni + 2 < n_nals {
+                let n1 = annex_b[s.scratch_starts[ni + 1]..s.scratch_ends[ni + 1]]
+                let n2 = annex_b[s.scratch_starts[ni + 2]..s.scratch_ends[ni + 2]]
                 if n1.len >= 2 && n2.len >= 2 && (((n1[0] >> 1) & 0x3f) == 33) && (((n2[0] >> 1) & 0x3f) == 34)
                     && (2 + 2 + nal.len + 2 + n1.len + 2 + n2.len) <= RTP_MAX_PAYLOAD
                 {
-                    let is_last = ni + 3 == starts.len()
-                    stap_buf.clear()
-                    stap_buf.push_byte(0x60) // RFC 7798 AP: F=0, Type=48 (48<<1 = 0x60), LayerId=0
-                    stap_buf.push_byte(0x01) // TID=1
-                    push_u16_be(mut stap_buf, nal.len.to_u16()); stap_buf.push_bytes(nal)
-                    push_u16_be(mut stap_buf, n1.len.to_u16()); stap_buf.push_bytes(n1)
-                    push_u16_be(mut stap_buf, n2.len.to_u16()); stap_buf.push_bytes(n2)
-                    send_h264_rtp_packet(mut s, is_last, ts, stap_buf.view_of())
+                    let is_last = ni + 3 == n_nals
+                    s.scratch_stap.clear()
+                    s.scratch_stap.push_byte(0x60) // RFC 7798 AP: F=0, Type=48 (48<<1 = 0x60), LayerId=0
+                    s.scratch_stap.push_byte(0x01) // TID=1
+                    push_u16_be(mut s.scratch_stap, nal.len.to_u16()); s.scratch_stap.push_bytes(nal)
+                    push_u16_be(mut s.scratch_stap, n1.len.to_u16()); s.scratch_stap.push_bytes(n1)
+                    push_u16_be(mut s.scratch_stap, n2.len.to_u16()); s.scratch_stap.push_bytes(n2)
+                    let sv = s.scratch_stap.view_of()
+                    send_h264_rtp_packet(mut s, is_last, ts, sv)
                     ni += 3
                     continue
                 }
             }
-            let is_last_nal = ni + 1 == starts.len()
+            let is_last_nal = ni + 1 == n_nals
             if nal.len <= RTP_MAX_PAYLOAD {
                 send_h264_rtp_packet(mut s, is_last_nal, ts, nal)
             } else {
@@ -1852,12 +1875,13 @@ pub fn WebRtcSession.send_h264_frame(
                     let is_start = off == 2
                     let is_end = off + chunk >= nal.len
                     let fu_h2: u8 = ntype0 | (if is_start { 0x80 } else { 0 }) | (if is_end { 0x40 } else { 0 })
-                    fua_buf.clear()
-                    fua_buf.push_byte(fu_hdr0)
-                    fua_buf.push_byte(h1)
-                    fua_buf.push_byte(fu_h2)
-                    fua_buf.push_bytes(nal[off..(off + chunk)])
-                    send_h264_rtp_packet(mut s, is_last_nal && is_end, ts, fua_buf.view_of())
+                    s.scratch_fua.clear()
+                    s.scratch_fua.push_byte(fu_hdr0)
+                    s.scratch_fua.push_byte(h1)
+                    s.scratch_fua.push_byte(fu_h2)
+                    s.scratch_fua.push_bytes(nal[off..(off + chunk)])
+                    let fv = s.scratch_fua.view_of()
+                    send_h264_rtp_packet(mut s, is_last_nal && is_end, ts, fv)
                     off += chunk
                 }
             }
@@ -1865,26 +1889,27 @@ pub fn WebRtcSession.send_h264_frame(
         }
     } else {
         // RFC 6184 H.264 RTP packetization: STAP-A (type 24) for SPS+PPS, Single-NAL, and FU-A (type 28)
-        while ni < starts.len() {
-            let nal = annex_b[starts[ni]..ends[ni]]
+        while ni < n_nals {
+            let nal = annex_b[s.scratch_starts[ni]..s.scratch_ends[ni]]
             let ntype0: u8 = nal[0] & 0x1f
-            if ntype0 == 7 && ni + 1 < starts.len() {
-                let nal2 = annex_b[starts[ni + 1]..ends[ni + 1]]
+            if ntype0 == 7 && ni + 1 < n_nals {
+                let nal2 = annex_b[s.scratch_starts[ni + 1]..s.scratch_ends[ni + 1]]
                 let ntype2: u8 = nal2[0] & 0x1f
                 if ntype2 == 8 && (1 + 2 + nal.len + 2 + nal2.len) <= RTP_MAX_PAYLOAD {
-                    let is_last = ni + 2 == starts.len()
-                    stap_buf.clear()
-                    stap_buf.push_byte(0x78) // STAP-A: F=0, NRI=3, Type=24
-                    push_u16_be(mut stap_buf, nal.len.to_u16())
-                    stap_buf.push_bytes(nal)
-                    push_u16_be(mut stap_buf, nal2.len.to_u16())
-                    stap_buf.push_bytes(nal2)
-                    send_h264_rtp_packet(mut s, is_last, ts, stap_buf.view_of())
+                    let is_last = ni + 2 == n_nals
+                    s.scratch_stap.clear()
+                    s.scratch_stap.push_byte(0x78) // STAP-A: F=0, NRI=3, Type=24
+                    push_u16_be(mut s.scratch_stap, nal.len.to_u16())
+                    s.scratch_stap.push_bytes(nal)
+                    push_u16_be(mut s.scratch_stap, nal2.len.to_u16())
+                    s.scratch_stap.push_bytes(nal2)
+                    let sv = s.scratch_stap.view_of()
+                    send_h264_rtp_packet(mut s, is_last, ts, sv)
                     ni += 2
                     continue
                 }
             }
-            let is_last_nal = ni + 1 == starts.len()
+            let is_last_nal = ni + 1 == n_nals
             if nal.len <= RTP_MAX_PAYLOAD {
                 send_h264_rtp_packet(mut s, is_last_nal, ts, nal)
             } else {
@@ -1899,11 +1924,12 @@ pub fn WebRtcSession.send_h264_frame(
                     let is_start = off == 1
                     let is_end = off + chunk >= nal.len
                     let fu_hdr: u8 = ntype | (if is_start { 0x80 } else { 0 }) | (if is_end { 0x40 } else { 0 })
-                    fua_buf.clear()
-                    fua_buf.push_byte(fu_ind)
-                    fua_buf.push_byte(fu_hdr)
-                    fua_buf.push_bytes(nal[off..(off + chunk)])
-                    send_h264_rtp_packet(mut s, is_last_nal && is_end, ts, fua_buf.view_of())
+                    s.scratch_fua.clear()
+                    s.scratch_fua.push_byte(fu_ind)
+                    s.scratch_fua.push_byte(fu_hdr)
+                    s.scratch_fua.push_bytes(nal[off..(off + chunk)])
+                    let fv = s.scratch_fua.view_of()
+                    send_h264_rtp_packet(mut s, is_last_nal && is_end, ts, fv)
                     off += chunk
                 }
             }
