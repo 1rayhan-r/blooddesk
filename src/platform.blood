@@ -93,6 +93,7 @@ extern service NativeHost {
         out_cap: u64,
     ) -> i32 = "bd_win_file_read_chunk"
     fn file_size(@ptr name: [u8], name_len: u64) -> i64 = "bd_win_file_size"
+    fn file_list(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_win_file_list"
     fn audio_start() -> i32 = "bd_audio_start"
     fn audio_read_adpcm(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_audio_read_adpcm"
     fn audio_stop() = "bd_audio_stop"
@@ -167,6 +168,7 @@ pub service DeskPlatform {
     fn file_write_chunk(filename: str, offset: u64, data: [u8]) -> i32
     fn file_read_chunk(filename: str, offset: u64, mut out_buf: Vec<u8>) -> i32
     fn file_size(filename: str) -> i64
+    fn file_list() -> str
     fn audio_start() -> bool
     fn audio_read_adpcm(mut dst: Vec<u8>) -> i32
     fn audio_stop()
@@ -511,6 +513,13 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         } else {
             .None
         }
+    }
+
+    fn file_list() -> str {
+        let buf: Vec<u8> = Vec.filled<u8>(32_768, 0)
+        let n = NativeHost.file_list(mut buf.items.slice_mut(0, 32_768), 32_768)
+        if n <= 0 { return "" }
+        std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
     }
 }
 

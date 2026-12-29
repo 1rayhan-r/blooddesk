@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "3.3.3"
+    version: "3.3.4"
     entry: "blooddesk.main"
     src: "src"
     deps: [
@@ -41,6 +41,7 @@ Package {
             "bd_win_file_write_chunk",
             "bd_win_file_read_chunk",
             "bd_win_file_size",
+            "bd_win_file_list",
             "bd_audio_start",
             "bd_audio_read_adpcm",
             "bd_audio_stop",

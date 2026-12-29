@@ -8,6 +8,7 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -457,6 +458,33 @@ int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
     struct stat st;
     if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
     return (int64_t)st.st_size;
+}
+
+int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
+    if (!dst || cap < 2u) return 0;
+    const char *home = getenv("HOME");
+    char dir[448];
+    snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", (home && home[0]) ? home : ".");
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    size_t pos = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *nm = de->d_name;
+        if (!nm || nm[0] == '.') continue;
+        size_t nlen = strlen(nm);
+        if (nlen >= 5 && strcmp(nm + nlen - 5, ".part") == 0) continue;
+        if (strchr(nm, '|') || strchr(nm, '\n') || strchr(nm, '\r')) continue;
+        char full[720];
+        snprintf(full, sizeof(full), "%s/%s", dir, nm);
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        int wrote = snprintf((char *)dst + pos, cap - pos, "%s|%llu\n", nm, (unsigned long long)st.st_size);
+        if (wrote <= 0 || pos + (size_t)wrote >= cap) break;
+        pos += (size_t)wrote;
+    }
+    closedir(dp);
+    return (int32_t)pos;
 }
 
 static FILE    *g_rd_f = NULL;

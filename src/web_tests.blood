@@ -44,7 +44,12 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("touchstart")
     assert html.contains("frameQueue.shift()")
     assert html.contains("j.bytes === file.size")
-    assert html.contains("file:'File'")
+    assert html.contains("file:'Files'")
+    assert html.contains("window.addEventListener('blur', releaseAllInputs)")
+    assert html.contains("window.addEventListener('mouseup'")
+    assert html.contains("window.addEventListener('paste'")
+    assert html.contains("document.execCommand('copy')")
+    assert html.contains("/api/files?token=")
     assert html.contains("BDK-TEST-CODE")
     assert viewer_manifest().contains("\"name\":\"BloodDesk\"")
 }

@@ -172,7 +172,7 @@ pub fn viewer_html(
 ) -> str {
     let head = """
 <!doctype html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
@@ -298,6 +298,20 @@ pub fn viewer_html(
     color: var(--text); font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   .clip-area:focus { outline: none; border-color: var(--crimson-hi); }
+  .file-list {
+    max-height: 188px; overflow-y: auto; margin-top: 8px;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg);
+  }
+  .file-item {
+    width: 100%; padding: 7px 10px; border: 0; border-bottom: 1px solid var(--border);
+    background: transparent; color: var(--text); font-size: 12px; cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left;
+  }
+  .file-item:last-child { border-bottom: 0; }
+  .file-item:hover { background: var(--surface-2); }
+  .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-sz { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--sec); flex-shrink: 0; }
+  .file-empty { padding: 12px; font-size: 12px; color: var(--muted); text-align: center; }
 
   /* Pre-connect darkroom screen */
   #overlay {
@@ -380,42 +394,42 @@ pub fn viewer_html(
 </head>
 <body>
 <div class="dock-wrap hidden-ui" id="dockWrap">
-  <div class="dock" role="toolbar" aria-label="Controles de sesión">
+  <div class="dock" id="dockBar" role="toolbar" aria-label="Session controls">
     <div class="dock-id">
       <span id="statusDot" class="dot"></span>
       <span class="hide-sm">$device_id_label</span>
     </div>
-    <div class="stats" aria-label="Métricas">
+    <div class="stats" id="statsBar" aria-label="Metrics">
       <span><b id="fps">--</b> fps</span>
       <span><b id="rtt">--</b> ms</span>
       <span class="hide-sm"><b id="bw">--</b> KB/s</span>
     </div>
     <span class="sep"></span>
-    <button class="btn" id="viewBtn" type="button" popovertarget="viewPop">Vista</button>
-    <button class="btn" id="keysBtn" type="button" popovertarget="keysPop">Atajos</button>
-    <button class="btn hide-sm" id="clipBtn" type="button" popovertarget="clipPop">Portapapeles</button>
-    <button class="btn hide-sm" id="fileBtn" type="button">File</button>
+    <button class="btn" id="viewBtn" type="button" popovertarget="viewPop">View</button>
+    <button class="btn" id="keysBtn" type="button" popovertarget="keysPop">Shortcuts</button>
+    <button class="btn hide-sm" id="clipBtn" type="button" popovertarget="clipPop">Clipboard</button>
+    <button class="btn hide-sm" id="fileBtn" type="button" popovertarget="filePop">Files</button>
     <button class="btn" id="audioBtn" type="button">Audio</button>
-    <button class="btn hide-sm" id="monBtn" type="button" style="display:none">Monitor 1</button>
+    <button class="btn hide-sm" id="monBtn" type="button" style="display:none">Mon 1</button>
     <button class="btn hide-sm" id="qrTopBtn" type="button">QR</button>
-    <button class="btn" id="kbBtn" type="button">Teclado</button>
-    <button class="btn hide-sm" id="fsBtn" type="button">Completa</button>
+    <button class="btn" id="kbBtn" type="button">Keyboard</button>
+    <button class="btn hide-sm" id="fsBtn" type="button">Fullscreen</button>
     <span class="sep"></span>
-    <button class="btn danger" id="discBtn" type="button">Salir</button>
+    <button class="btn danger" id="discBtn" type="button">Exit</button>
   </div>
-  <button class="dock-handle" id="dockToggle" type="button" aria-label="Mostrar u ocultar barra">▴</button>
+  <button class="dock-handle" id="dockToggle" type="button" aria-label="Toggle toolbar">▴</button>
 </div>
-<input id="filePicker" type="file" style="display:none" />
+<input id="filePicker" type="file" multiple style="display:none" />
 
 <div class="pop" id="viewPop" popover="auto">
-  <div class="pop-title">Calidad de vídeo</div>
+  <div class="pop-title">Video quality</div>
   <div class="seg">
-    <button class="btn" type="button" data-q="2">Rápido</button>
-    <button class="btn" type="button" data-q="1">Nítido</button>
-    <button class="btn" type="button" data-q="0">Exacto</button>
+    <button class="btn" type="button" data-q="2">Fast</button>
+    <button class="btn" type="button" data-q="1">Sharp</button>
+    <button class="btn" type="button" data-q="0">Exact</button>
   </div>
   <div class="pop-row">
-    <button class="btn" id="scaleBtn" type="button">Ajustar</button>
+    <button class="btn" id="scaleBtn" type="button">Fit</button>
     <button class="btn" id="matchBtn" type="button">Match</button>
     <button class="btn" id="zOutBtn" type="button">Zoom −</button>
     <button class="btn" id="zInBtn" type="button">Zoom +</button>
@@ -424,9 +438,9 @@ pub fn viewer_html(
 </div>
 
 <div class="pop" id="keysPop" popover="auto">
-  <div class="pop-title">Atajos rápidos</div>
+  <div class="pop-title">Quick shortcuts</div>
   <div class="pop-row">
-    <button class="btn" type="button" data-combo="cad">Ctrl+Alt+Supr</button>
+    <button class="btn" id="cadBtn" type="button" data-combo="cad">Ctrl+Alt+Del</button>
     <button class="btn" type="button" data-combo="win">Win</button>
     <button class="btn" type="button" data-combo="atab">Alt+Tab</button>
     <button class="btn" type="button" data-combo="af4">Alt+F4</button>
@@ -436,18 +450,27 @@ pub fn viewer_html(
 </div>
 
 <div class="pop" id="clipPop" popover="auto">
-  <div class="pop-title">Portapapeles remoto</div>
-  <textarea class="clip-area" id="clipText" placeholder="Texto para enviar al PC..."></textarea>
+  <div class="pop-title">Remote clipboard</div>
+  <textarea class="clip-area" id="clipText" placeholder="Text to send to PC..."></textarea>
   <div class="pop-row">
-    <button class="btn primary" id="clipSendBtn" type="button">Enviar al PC</button>
-    <button class="btn" id="clipPullBtn" type="button">Traer del PC</button>
+    <button class="btn primary" id="clipSendBtn" type="button">Send to PC</button>
+    <button class="btn" id="clipPullBtn" type="button">Pull from PC</button>
   </div>
+</div>
+
+<div class="pop" id="filePop" popover="auto">
+  <div class="pop-title" id="filePopTitle">PC Files (Downloads/BloodDesk)</div>
+  <div class="pop-row">
+    <button class="btn primary" id="fileUploadBtn" type="button">Upload files</button>
+    <button class="btn" id="fileRefreshBtn" type="button">Refresh</button>
+  </div>
+  <div class="file-list" id="fileList"><div class="file-empty">—</div></div>
 </div>
 
 <main id="stage">
   <canvas id="screen" tabindex="0" width="$screen_w" height="$screen_h"></canvas>
   <video id="rtcVideo" tabindex="0" autoplay playsinline muted></video>
-  <input id="kbTrap" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Entrada de teclado móvil" />
+  <input id="kbTrap" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Mobile keyboard input" />
   <div id="overlay">
     <div class="card">
       <div class="card-head">
@@ -464,13 +487,13 @@ pub fn viewer_html(
           <div class="card-sub">$device_id_label · ${screen_w}×${screen_h}</div>
         </div>
       </div>
-      <label class="field-label" for="pinInput" data-i18n="pinLabel">PIN o contraseña</label>
+      <label class="field-label" for="pinInput" data-i18n="pinLabel">PIN or password</label>
       <input class="pin-input" id="pinInput" type="password" inputmode="text" autocomplete="current-password" placeholder="••••••" autofocus />
       <div id="err" role="alert"></div>
-      <button class="btn primary connect-btn" id="connectBtn" type="button" data-i18n="connect">Conectar</button>
+      <button class="btn primary connect-btn" id="connectBtn" type="button" data-i18n="connect">Connect</button>
       <div class="card-foot">
-        <button class="btn solid" id="langBtn" type="button" style="height:28px;font-size:11px">ES ▾</button>
-        <button class="btn solid" id="qrPreBtn" type="button" style="height:28px;font-size:11px" data-i18n="qrCode">Código QR</button>
+        <button class="btn solid" id="langBtn" type="button" style="height:28px;font-size:11px">EN ▾</button>
+        <button class="btn solid" id="qrPreBtn" type="button" style="height:28px;font-size:11px" data-i18n="qrCode">QR Code</button>
       </div>
     </div>
   </div>
@@ -478,13 +501,13 @@ pub fn viewer_html(
 
 <dialog id="qrDialog" closedby="any" aria-labelledby="qrTitle">
   <div class="qr-box">
-    <h1 id="qrTitle">Conectar desde el móvil</h1>
-    <p>Escanea con la app BloodDesk Android</p>
+    <h1 id="qrTitle">Connect from mobile</h1>
+    <p>Scan with BloodDesk Android app</p>
     <div class="qr-frame">$qr_svg</div>
     <div class="pair-code" id="pairCodeText">$pair_code</div>
     <div style="display:flex;gap:8px">
-      <button class="btn primary" id="copyPairBtn" type="button" style="flex:1;height:36px">Copiar código</button>
-      <form method="dialog"><button class="btn solid" value="close" style="height:36px">Cerrar</button></form>
+      <button class="btn primary" id="copyPairBtn" type="button" style="flex:1;height:36px">Copy code</button>
+      <form method="dialog"><button class="btn solid" value="close" style="height:36px">Close</button></form>
     </div>
   </div>
 </dialog>
@@ -513,17 +536,19 @@ pub fn viewer_html(
   const toastEl = document.getElementById('toast');
 
   const I18N = {
-    es:{pinLabel:'PIN o contraseña',connect:'Conectar',qrCode:'Código QR',view:'Vista',keys:'Atajos',clip:'Portapapeles',file:'Archivo',kb:'Teclado',fs:'Completa',exit:'Salir',qTitle:'Calidad de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exacto',fit:'Ajustar',ctrl:'Control',viewOnly:'Solo ver',kTitle:'Atajos rápidos',cTitle:'Portapapeles remoto',cSend:'Enviar al PC',cPull:'Traer del PC',qrTitle:'Conectar desde el móvil',qrSub:'Escanea con la app BloodDesk Android',copyCode:'Copiar código',close:'Cerrar',copied:'Código copiado',sent:'Enviado al PC',pulled:'Portapapeles traído del PC',badPin:'PIN o contraseña incorrectos',locked:'Sesión bloqueada tras 3 intentos'},
-    en:{pinLabel:'PIN or password',connect:'Connect',qrCode:'QR Code',view:'View',keys:'Shortcuts',clip:'Clipboard',file:'File',kb:'Keyboard',fs:'Fullscreen',exit:'Exit',qTitle:'Video quality',q2:'Fast',q1:'Sharp',q0:'Exact',fit:'Fit',ctrl:'Control',viewOnly:'View only',kTitle:'Quick shortcuts',cTitle:'Remote clipboard',cSend:'Send to PC',cPull:'Pull from PC',qrTitle:'Connect from mobile',qrSub:'Scan with BloodDesk Android app',copyCode:'Copy code',close:'Close',copied:'Code copied',sent:'Sent to PC',pulled:'Clipboard pulled from PC',badPin:'Invalid PIN or password',locked:'Session locked after 3 attempts'},
-    fr:{pinLabel:'PIN ou mot de passe',connect:'Connecter',qrCode:'Code QR',view:'Vue',keys:'Raccourcis',clip:'Presse-papiers',file:'Fichier',kb:'Clavier',fs:'Plein écran',exit:'Quitter',qTitle:'Qualité vidéo',q2:'Rapide',q1:'Net',q0:'Exact',fit:'Ajuster',ctrl:'Contrôle',viewOnly:'Lecture seule',kTitle:'Raccourcis',cTitle:'Presse-papiers',cSend:'Envoyer au PC',cPull:'Récupérer',qrTitle:'Connecter sur mobile',qrSub:'Scannez avec BloodDesk Android',copyCode:'Copier le code',close:'Fermer',copied:'Code copié',sent:'Envoyé au PC',pulled:'Presse-papiers reçu',badPin:'PIN ou mot de passe invalide',locked:'Verrouillé après 3 essais'},
-    de:{pinLabel:'PIN oder Passwort',connect:'Verbinden',qrCode:'QR-Code',view:'Ansicht',keys:'Tasten',clip:'Zwischenablage',file:'Datei',kb:'Tastatur',fs:'Vollbild',exit:'Beenden',qTitle:'Videoqualität',q2:'Schnell',q1:'Scharf',q0:'Exakt',fit:'Anpassen',ctrl:'Steuerung',viewOnly:'Nur Ansicht',kTitle:'Kurzbefehle',cTitle:'Zwischenablage',cSend:'An PC senden',cPull:'Vom PC holen',qrTitle:'Per Handy verbinden',qrSub:'Mit BloodDesk Android scannen',copyCode:'Code kopieren',close:'Schließen',copied:'Code kopiert',sent:'An PC gesendet',pulled:'Vom PC geholt',badPin:'PIN oder Passwort falsch',locked:'Nach 3 Versuchen gesperrt'},
-    pt:{pinLabel:'PIN ou senha',connect:'Conectar',qrCode:'Código QR',view:'Tela',keys:'Atalhos',clip:'Área de transf.',file:'Arquivo',kb:'Teclado',fs:'Tela cheia',exit:'Sair',qTitle:'Qualidade de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exato',fit:'Ajustar',ctrl:'Controle',viewOnly:'Só ver',kTitle:'Atalhos rápidos',cTitle:'Área de transferência',cSend:'Enviar ao PC',cPull:'Trazer do PC',qrTitle:'Conectar pelo celular',qrSub:'Escaneie no BloodDesk Android',copyCode:'Copiar código',close:'Fechar',copied:'Código copiado',sent:'Enviado ao PC',pulled:'Texto trazido do PC',badPin:'PIN ou senha incorretos',locked:'Bloqueado após 3 tentativas'},
-    it:{pinLabel:'PIN o password',connect:'Connetti',qrCode:'Codice QR',view:'Vista',keys:'Tasti',clip:'Appunti',file:'File',kb:'Tastiera',fs:'Schermo intero',exit:'Esci',qTitle:'Qualità video',q2:'Veloce',q1:'Nitido',q0:'Esatto',fit:'Adatta',ctrl:'Controllo',viewOnly:'Solo vista',kTitle:'Scorciatoie',cTitle:'Appunti remoti',cSend:'Invia al PC',cPull:'Prendi dal PC',qrTitle:'Connetti da mobile',qrSub:'Scansiona con BloodDesk Android',copyCode:'Copia codice',close:'Chiudi',copied:'Codice copiato',sent:'Inviato al PC',pulled:'Appunti ricevuti',badPin:'PIN o password errati',locked:'Bloccato dopo 3 tentativi'},
-    ja:{pinLabel:'PIN またはパスワード',connect:'接続',qrCode:'QRコード',view:'表示',keys:'ショートカット',clip:'クリップボード',file:'ファイル',kb:'キーボード',fs:'全画面',exit:'終了',qTitle:'映像品質',q2:'高速',q1:'鮮明',q0:'原画',fit:'合わせる',ctrl:'操作',viewOnly:'閲覧のみ',kTitle:'クイックキー',cTitle:'クリップボード',cSend:'PCへ送信',cPull:'PCから取得',qrTitle:'スマホから接続',qrSub:'BloodDesk Androidでスキャン',copyCode:'コードをコピー',close:'閉じる',copied:'コピーしました',sent:'PCへ送信しました',pulled:'PCから取得しました',badPin:'PINまたはパスワードが違います',locked:'3回失敗のためロックされました'},
-    zh:{pinLabel:'PIN 码或固定密码',connect:'连接',qrCode:'二维码',view:'画面',keys:'快捷键',clip:'剪贴板',file:'文件',kb:'键盘',fs:'全屏',exit:'退出',qTitle:'画质模式',q2:'流畅',q1:'高清',q0:'无损',fit:'适应',ctrl:'控制',viewOnly:'仅查看',kTitle:'常用快捷键',cTitle:'远程剪贴板',cSend:'发送到电脑',cPull:'从电脑获取',qrTitle:'手机扫码连接',qrSub:'使用 BloodDesk Android 扫码',copyCode:'复制访问码',close:'关闭',copied:'已复制',sent:'已发送到电脑',pulled:'已获取电脑剪贴板',badPin:'PIN 或密码错误',locked:'失败3次已锁定'}
+    es:{pinLabel:'PIN o contraseña',connect:'Conectar',connecting:'Conectando...',qrCode:'Código QR',view:'Vista',keys:'Atajos',clip:'Portapapeles',file:'Archivos',kb:'Teclado',fs:'Completa',exit:'Salir',qTitle:'Calidad de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exacto',fit:'Ajustar',ctrl:'Control',viewOnly:'Solo ver',kTitle:'Atajos rápidos',cad:'Ctrl+Alt+Supr',cTitle:'Portapapeles remoto',cPh:'Texto para enviar al PC...',cSend:'Enviar al PC',cPull:'Traer del PC',fTitle:'Archivos del PC (Downloads/BloodDesk)',fUp:'Subir archivos',fRef:'Actualizar',fEmpty:'Carpeta vacía — sube o guarda archivos en Downloads/BloodDesk',qrTitle:'Conectar desde el móvil',qrSub:'Escanea con la app BloodDesk Android',copyCode:'Copiar código',close:'Cerrar',copied:'Código copiado',copyFail:'Selecciona y pulsa Ctrl+C para copiar',sent:'Enviado al PC',pulled:'Portapapeles traído del PC',badPin:'PIN o contraseña incorrectos',locked:'Sesión bloqueada tras 3 intentos',busy:'Otro visor ya está conectado',connFailed:'No se pudo conectar con el equipo',disconnected:'Conexión perdida con el equipo',barLbl:'Controles de sesión',metricsLbl:'Métricas',toggleBarLbl:'Mostrar u ocultar barra',kbLbl:'Entrada de teclado móvil'},
+    en:{pinLabel:'PIN or password',connect:'Connect',connecting:'Connecting...',qrCode:'QR Code',view:'View',keys:'Shortcuts',clip:'Clipboard',file:'Files',kb:'Keyboard',fs:'Fullscreen',exit:'Exit',qTitle:'Video quality',q2:'Fast',q1:'Sharp',q0:'Exact',fit:'Fit',ctrl:'Control',viewOnly:'View only',kTitle:'Quick shortcuts',cad:'Ctrl+Alt+Del',cTitle:'Remote clipboard',cPh:'Text to send to PC...',cSend:'Send to PC',cPull:'Pull from PC',fTitle:'PC Files (Downloads/BloodDesk)',fUp:'Upload files',fRef:'Refresh',fEmpty:'Folder is empty — upload or place files in Downloads/BloodDesk',qrTitle:'Connect from mobile',qrSub:'Scan with BloodDesk Android app',copyCode:'Copy code',close:'Close',copied:'Code copied',copyFail:'Select and press Ctrl+C to copy',sent:'Sent to PC',pulled:'Clipboard pulled from PC',badPin:'Invalid PIN or password',locked:'Session locked after 3 attempts',busy:'Another viewer is connected',connFailed:'Could not connect to host',disconnected:'Connection lost',barLbl:'Session controls',metricsLbl:'Metrics',toggleBarLbl:'Toggle toolbar',kbLbl:'Mobile keyboard input'},
+    fr:{pinLabel:'PIN ou mot de passe',connect:'Connecter',connecting:'Connexion...',qrCode:'Code QR',view:'Vue',keys:'Raccourcis',clip:'Presse-papiers',file:'Fichiers',kb:'Clavier',fs:'Plein écran',exit:'Quitter',qTitle:'Qualité vidéo',q2:'Rapide',q1:'Net',q0:'Exact',fit:'Ajuster',ctrl:'Contrôle',viewOnly:'Lecture seule',kTitle:'Raccourcis',cad:'Ctrl+Alt+Suppr',cTitle:'Presse-papiers',cPh:'Texte à envoyer au PC...',cSend:'Envoyer au PC',cPull:'Récupérer',fTitle:'Fichiers du PC (Downloads/BloodDesk)',fUp:'Envoyer des fichiers',fRef:'Actualiser',fEmpty:'Dossier vide',qrTitle:'Connecter sur mobile',qrSub:'Scannez avec BloodDesk Android',copyCode:'Copier le code',close:'Fermer',copied:'Code copié',copyFail:'Sélectionnez et faites Ctrl+C',sent:'Envoyé au PC',pulled:'Presse-papiers reçu',badPin:'PIN ou mot de passe invalide',locked:'Verrouillé après 3 essais',busy:'Un autre utilisateur est connecté',connFailed:'Impossible de se connecter à l’hôte',disconnected:'Connexion perdue',barLbl:'Contrôles de session',metricsLbl:'Métriques',toggleBarLbl:'Afficher ou masquer la barre',kbLbl:'Saisie clavier mobile'},
+    de:{pinLabel:'PIN oder Passwort',connect:'Verbinden',connecting:'Verbinde...',qrCode:'QR-Code',view:'Ansicht',keys:'Tasten',clip:'Zwischenablage',file:'Dateien',kb:'Tastatur',fs:'Vollbild',exit:'Beenden',qTitle:'Videoqualität',q2:'Schnell',q1:'Scharf',q0:'Exakt',fit:'Anpassen',ctrl:'Steuerung',viewOnly:'Nur Ansicht',kTitle:'Kurzbefehle',cad:'Strg+Alt+Entf',cTitle:'Zwischenablage',cPh:'Text an PC senden...',cSend:'An PC senden',cPull:'Vom PC holen',fTitle:'PC-Dateien (Downloads/BloodDesk)',fUp:'Dateien hochladen',fRef:'Aktualisieren',fEmpty:'Ordner ist leer',qrTitle:'Per Handy verbinden',qrSub:'Mit BloodDesk Android scannen',copyCode:'Code kopieren',close:'Schließen',copied:'Code kopiert',copyFail:'Markieren und Strg+C drücken',sent:'An PC gesendet',pulled:'Vom PC geholt',badPin:'PIN oder Passwort falsch',locked:'Nach 3 Versuchen gesperrt',busy:'Ein anderer Betrachter ist verbunden',connFailed:'Verbindung zum Host fehlgeschlagen',disconnected:'Verbindung verloren',barLbl:'Sitzungssteuerung',metricsLbl:'Metriken',toggleBarLbl:'Leiste ein- oder ausblenden',kbLbl:'Mobile Tastatureingabe'},
+    pt:{pinLabel:'PIN ou senha',connect:'Conectar',connecting:'Conectando...',qrCode:'Código QR',view:'Tela',keys:'Atalhos',clip:'Área de transf.',file:'Arquivos',kb:'Teclado',fs:'Tela cheia',exit:'Sair',qTitle:'Qualidade de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exato',fit:'Ajustar',ctrl:'Controle',viewOnly:'Só ver',kTitle:'Atalhos rápidos',cad:'Ctrl+Alt+Del',cTitle:'Área de transferência',cPh:'Texto para enviar ao PC...',cSend:'Enviar ao PC',cPull:'Trazer do PC',fTitle:'Arquivos do PC (Downloads/BloodDesk)',fUp:'Enviar arquivos',fRef:'Atualizar',fEmpty:'Pasta vazia',qrTitle:'Conectar pelo celular',qrSub:'Escaneie no BloodDesk Android',copyCode:'Copiar código',close:'Fechar',copied:'Código copiado',copyFail:'Selecione e pressione Ctrl+C',sent:'Enviado ao PC',pulled:'Texto trazido do PC',badPin:'PIN ou senha incorretos',locked:'Bloqueado após 3 tentativas',busy:'Outro visualizador já está conectado',connFailed:'Não foi possível conectar ao host',disconnected:'Conexão perdida',barLbl:'Controles da sessão',metricsLbl:'Métricas',toggleBarLbl:'Mostrar ou ocultar barra',kbLbl:'Entrada de teclado móvel'},
+    it:{pinLabel:'PIN o password',connect:'Connetti',connecting:'Connessione...',qrCode:'Codice QR',view:'Vista',keys:'Tasti',clip:'Appunti',file:'File',kb:'Tastiera',fs:'Schermo intero',exit:'Esci',qTitle:'Qualità video',q2:'Veloce',q1:'Nitido',q0:'Esatto',fit:'Adatta',ctrl:'Controllo',viewOnly:'Solo vista',kTitle:'Scorciatoie',cad:'Ctrl+Alt+Canc',cTitle:'Appunti remoti',cPh:'Testo da inviare al PC...',cSend:'Invia al PC',cPull:'Prendi dal PC',fTitle:'File sul PC (Downloads/BloodDesk)',fUp:'Carica file',fRef:'Aggiorna',fEmpty:'Cartella vuota',qrTitle:'Connetti da mobile',qrSub:'Scansiona con BloodDesk Android',copyCode:'Copia codice',close:'Chiudi',copied:'Codice copiato',copyFail:'Seleziona e premi Ctrl+C',sent:'Inviato al PC',pulled:'Appunti ricevuti',badPin:'PIN o password errati',locked:'Bloccato dopo 3 tentativi',busy:'Un altro utente è già connesso',connFailed:'Impossibile connettersi all’host',disconnected:'Connessione persa',barLbl:'Controlli sessione',metricsLbl:'Metriche',toggleBarLbl:'Mostra o nascondi barra',kbLbl:'Input tastiera mobile'},
+    ja:{pinLabel:'PIN またはパスワード',connect:'接続',connecting:'接続中...',qrCode:'QRコード',view:'表示',keys:'ショートカット',clip:'クリップボード',file:'ファイル',kb:'キーボード',fs:'全画面',exit:'終了',qTitle:'映像品質',q2:'高速',q1:'鮮明',q0:'原画',fit:'合わせる',ctrl:'操作',viewOnly:'閲覧のみ',kTitle:'クイックキー',cad:'Ctrl+Alt+Del',cTitle:'クリップボード',cPh:'PCへ送るテキスト...',cSend:'PCへ送信',cPull:'PCから取得',fTitle:'PCファイル (Downloads/BloodDesk)',fUp:'ファイル送信',fRef:'更新',fEmpty:'フォルダは空です',qrTitle:'スマホから接続',qrSub:'BloodDesk Androidでスキャン',copyCode:'コードをコピー',close:'閉じる',copied:'コピーしました',copyFail:'選択してCtrl+Cでコピーしてください',sent:'PCへ送信しました',pulled:'PCから取得しました',badPin:'PINまたはパスワードが違います',locked:'3回失敗のためロックされました',busy:'別のビューアが接続中です',connFailed:'ホストに接続できませんでした',disconnected:'接続が切れました',barLbl:'セッション操作',metricsLbl:'メトリクス',toggleBarLbl:'ツールバー切替',kbLbl:'モバイルキーボード入力'},
+    zh:{pinLabel:'PIN 码或固定密码',connect:'连接',connecting:'正在连接...',qrCode:'二维码',view:'画面',keys:'快捷键',clip:'剪贴板',file:'文件',kb:'键盘',fs:'全屏',exit:'退出',qTitle:'画质模式',q2:'流畅',q1:'高清',q0:'无损',fit:'适应',ctrl:'控制',viewOnly:'仅查看',kTitle:'常用快捷键',cad:'Ctrl+Alt+Del',cTitle:'远程剪贴板',cPh:'要发送到电脑的文本...',cSend:'发送到电脑',cPull:'从电脑获取',fTitle:'电脑文件 (Downloads/BloodDesk)',fUp:'上传文件',fRef:'刷新',fEmpty:'文件夹为空',qrTitle:'手机扫码连接',qrSub:'使用 BloodDesk Android 扫码',copyCode:'复制访问码',close:'关闭',copied:'已复制',copyFail:'请选中后按 Ctrl+C 复制',sent:'已发送到电脑',pulled:'已获取电脑剪贴板',badPin:'PIN 或密码错误',locked:'失败3次已锁定',busy:'已有其他客户端连接',connFailed:'无法连接到主机',disconnected:'连接已断开',barLbl:'会话控制',metricsLbl:'指标',toggleBarLbl:'显示或隐藏工具栏',kbLbl:'手机键盘输入'}
   };
   const LANG_LIST = Object.keys(I18N);
-  let curLang = localStorage.getItem('bdk_lang') || ((navigator.language || 'es').slice(0, 2).toLowerCase());
+  const connectBtn = document.getElementById('connectBtn');
+  const fileListEl = document.getElementById('fileList');
+  let curLang = localStorage.getItem('bdk_lang') || ((navigator.language || 'en').slice(0, 2).toLowerCase());
   if (!I18N[curLang]) curLang = 'en';
   const T = () => I18N[curLang];
   function applyLang() {
@@ -531,7 +556,7 @@ pub fn viewer_html(
     document.documentElement.lang = curLang;
     document.getElementById('langBtn').textContent = curLang.toUpperCase() + ' ▾';
     document.querySelector('[data-i18n="pinLabel"]').textContent = t.pinLabel;
-    document.getElementById('connectBtn').textContent = t.connect;
+    connectBtn.textContent = connState === 'connecting' ? t.connecting : t.connect;
     document.getElementById('qrPreBtn').textContent = t.qrCode;
     document.getElementById('viewBtn').textContent = t.view;
     document.getElementById('keysBtn').textContent = t.keys;
@@ -540,6 +565,10 @@ pub fn viewer_html(
     document.getElementById('kbBtn').textContent = t.kb;
     document.getElementById('fsBtn').textContent = t.fs;
     document.getElementById('discBtn').textContent = t.exit;
+    document.getElementById('dockBar').setAttribute('aria-label', t.barLbl);
+    document.getElementById('statsBar').setAttribute('aria-label', t.metricsLbl);
+    dockToggle.setAttribute('aria-label', t.toggleBarLbl);
+    kbTrap.setAttribute('aria-label', t.kbLbl);
     document.querySelector('#viewPop .pop-title').textContent = t.qTitle;
     document.querySelector('[data-q="2"]').textContent = t.q2;
     document.querySelector('[data-q="1"]').textContent = t.q1;
@@ -547,21 +576,29 @@ pub fn viewer_html(
     scaleBtn.textContent = actualScale ? '1:1' : t.fit;
     ctrlBtn.textContent = allowControl ? t.ctrl : t.viewOnly;
     document.querySelector('#keysPop .pop-title').textContent = t.kTitle;
+    document.getElementById('cadBtn').textContent = t.cad;
     document.querySelector('#clipPop .pop-title').textContent = t.cTitle;
+    clipText.placeholder = t.cPh;
     document.getElementById('clipSendBtn').textContent = t.cSend;
     document.getElementById('clipPullBtn').textContent = t.cPull;
+    document.getElementById('filePopTitle').textContent = t.fTitle;
+    document.getElementById('fileUploadBtn').textContent = t.fUp;
+    document.getElementById('fileRefreshBtn').textContent = t.fRef;
     document.getElementById('qrTitle').textContent = t.qrTitle;
     document.querySelector('.qr-box p').textContent = t.qrSub;
     document.getElementById('copyPairBtn').textContent = t.copyCode;
     document.querySelector('#qrDialog form button').textContent = t.close;
   }
   let ws = null, pc = null, rtcActive = false, rtcPrevBytes = 0, pingTimer = 0, toastTimer = 0;
+  let connState = 'idle', authRejected = false;
   let allowControl = true, actualScale = false, audioOn = false, matchActive = false, httpToken = '';
   let monCount = 1, activeMon = 0, nextXferId = 1;
   let challengeNonce = null, challengeSalt = '';
   let frames = 0, bytesRx = 0, lastStat = performance.now();
-  let lastMoveSent = 0, decoding = false, frameQueue = [];
+  let lastMoveSent = 0, moveTimer = 0, pendingMove = null, decoding = false, frameQueue = [];
   let qualMode = location.protocol === 'https:' ? 2 : 1;
+  const heldBtns = new Set(), heldKeys = new Set();
+  let wheelAccY = 0, pasteHandled = false, pasteTimer = 0;
 
   document.getElementById('langBtn').onclick = () => {
     curLang = LANG_LIST[(LANG_LIST.indexOf(curLang) + 1) % LANG_LIST.length];
@@ -663,34 +700,93 @@ pub fn viewer_html(
     src.start(nextAudT); nextAudT += ab.duration;
   }
 
-  // High-throughput BloodHTTP streaming upload (multi-GiB wire speed) with WS chunk fallback!
+  // High-throughput BloodHTTP multi-file upload + PC Downloads/BloodDesk file browser & download
   const filePicker = document.getElementById('filePicker');
-  document.getElementById('fileBtn').onclick = () => { if (allowControl) filePicker.click(); };
-  filePicker.onchange = () => { if (filePicker.files?.[0]) uploadFile(filePicker.files[0]); filePicker.value = ''; };
+  document.getElementById('fileBtn').addEventListener('click', () => { refreshFiles(); });
+  document.getElementById('fileUploadBtn').onclick = () => { if (allowControl) filePicker.click(); };
+  document.getElementById('fileRefreshBtn').onclick = () => { refreshFiles(); };
+  filePicker.onchange = () => { if (filePicker.files?.length) uploadFiles(filePicker.files); filePicker.value = ''; };
   stage.addEventListener('dragover', (e) => { e.preventDefault(); });
-  stage.addEventListener('drop', (e) => { e.preventDefault(); if (allowControl && e.dataTransfer?.files?.[0]) uploadFile(e.dataTransfer.files[0]); });
-  async function uploadFile(file) {
-    if (!ws || ws.readyState !== 1) return;
+  stage.addEventListener('drop', (e) => { e.preventDefault(); if (allowControl && e.dataTransfer?.files?.length) uploadFiles(e.dataTransfer.files); });
+  function fmtBytes(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
+  }
+  async function refreshFiles() {
+    if (!httpToken) return;
+    try {
+      const res = await fetch('/api/files?token=' + encodeURIComponent(httpToken));
+      if (!res.ok) {
+        fileListEl.innerHTML = '';
+        const d = document.createElement('div'); d.className = 'file-empty';
+        d.textContent = 'HTTP ' + res.status; fileListEl.appendChild(d);
+        return;
+      }
+      const j = await res.json();
+      const files = (j && Array.isArray(j.files)) ? j.files : [];
+      fileListEl.innerHTML = '';
+      if (!files.length) {
+        const d = document.createElement('div'); d.className = 'file-empty';
+        d.textContent = T().fEmpty; fileListEl.appendChild(d);
+        return;
+      }
+      files.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      for (const f of files) {
+        const btn = document.createElement('button');
+        btn.type = 'button'; btn.className = 'file-item';
+        const nm = document.createElement('span'); nm.className = 'file-name'; nm.textContent = '↓ ' + f.name;
+        const sz = document.createElement('span'); sz.className = 'file-sz'; sz.textContent = fmtBytes(Number(f.size) || 0);
+        btn.appendChild(nm); btn.appendChild(sz);
+        btn.onclick = () => {
+          const a = document.createElement('a');
+          a.href = '/api/download?name=' + encodeURIComponent(f.name) + '&token=' + encodeURIComponent(httpToken);
+          a.download = f.name;
+          document.body.appendChild(a); a.click(); document.body.removeChild(a);
+          showToast('↓ ' + f.name);
+        };
+        fileListEl.appendChild(btn);
+      }
+    } catch {}
+  }
+  async function uploadFiles(fileList) {
+    const list = Array.from(fileList || []);
+    if (!list.length) return;
+    let okCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      const ok = await uploadFile(list[i], list.length > 1 ? ((i + 1) + '/' + list.length + ' ') : '');
+      if (ok) okCount++;
+    }
+    if (list.length > 1 && okCount === list.length) showToast('✓ ' + okCount + '/' + list.length);
+    refreshFiles();
+  }
+  async function uploadFile(file, prefix) {
+    if (!ws || ws.readyState !== 1) return false;
+    const tag = (prefix || '') + file.name;
     if (httpToken) {
-      showToast('↗ ' + file.name);
+      showToast('↗ ' + tag);
       try {
         const res = await fetch('/api/upload?name=' + encodeURIComponent(file.name) + '&token=' + encodeURIComponent(httpToken), {
           method: 'POST', body: file
         });
         let j = null;
         try { j = await res.json(); } catch {}
-        if (res.ok && j && j.ok === true && j.bytes === file.size) { showToast('✓ ' + file.name); return; }
-        showToast('✕ ' + file.name + ' (' + ((j && j.error) ? j.error : ('HTTP ' + res.status)) + ')');
-        return;
-      } catch {}
+        if (res.ok && j && j.ok === true && j.bytes === file.size) { showToast('✓ ' + tag); return true; }
+        showToast('✕ ' + tag + ' (' + ((j && j.error) ? j.error : ('HTTP ' + res.status)) + ')');
+        return false;
+      } catch {
+        showToast('✕ ' + tag);
+        return false;
+      }
     }
-    if (file.size > 67108864) { showToast('Max 64 MB (WS)'); return; }
+    if (file.size > 67108864) { showToast('Max 64 MB (WS)'); return false; }
     const id = nextXferId++, nameB = new TextEncoder().encode(file.name), chunkSz = 32768;
     const offer = new Uint8Array(18 + nameB.length), dv = new DataView(offer.buffer);
     dv.setUint32(0, id, true); dv.setUint32(4, file.size >>> 0, true); dv.setUint32(8, Math.floor(file.size / 4294967296), true);
     dv.setUint32(12, chunkSz, true); dv.setUint16(16, nameB.length, true); offer.set(nameB, 18);
     sendPacket(30, offer);
-    showToast('↗ ' + file.name);
+    showToast('↗ ' + tag);
     const ab = new Uint8Array(await file.arrayBuffer());
     for (let off = 0; off < ab.length; off += chunkSz) {
       const slice = ab.subarray(off, Math.min(ab.length, off + chunkSz));
@@ -699,7 +795,8 @@ pub fn viewer_html(
       pkt.set(slice, 12); sendPacket(31, pkt);
       await new Promise((r) => setTimeout(r, 4));
     }
-    showToast('✓ ' + file.name);
+    showToast('✓ ' + tag);
+    return true;
   }
   const audioBtn = document.getElementById('audioBtn');
   audioBtn.onclick = () => {
@@ -756,13 +853,38 @@ pub fn viewer_html(
   };
   document.getElementById('qrPreBtn').onclick = () => qrDialog.showModal();
   document.getElementById('qrTopBtn').onclick = () => qrDialog.showModal();
-  document.getElementById('copyPairBtn').onclick = () => {
-    const code = document.getElementById('pairCodeText').textContent.trim();
-    navigator.clipboard?.writeText(code).catch(() => {});
-    showToast(T().copied);
+  async function copyText(txt) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(txt); return true; } catch {}
+    }
+    const ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch {}
+    document.body.removeChild(ta);
+    return ok;
+  }
+  document.getElementById('copyPairBtn').onclick = async () => {
+    const codeEl = document.getElementById('pairCodeText');
+    const ok = await copyText(codeEl.textContent.trim());
+    if (ok) {
+      showToast(T().copied);
+    } else {
+      try {
+        const sel = window.getSelection(), rg = document.createRange();
+        rg.selectNodeContents(codeEl); sel.removeAllRanges(); sel.addRange(rg);
+      } catch {}
+      showToast(T().copyFail);
+    }
   };
   ctrlBtn.onclick = () => {
     allowControl = !allowControl;
+    if (!allowControl) releaseAllInputs();
     ctrlBtn.textContent = allowControl ? T().ctrl : T().viewOnly;
     ctrlBtn.classList.toggle('on', allowControl);
   };
@@ -792,7 +914,11 @@ pub fn viewer_html(
     if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
     else document.exitFullscreen().catch(() => {});
   };
-  document.getElementById('discBtn').onclick = () => { if (ws) ws.close(); };
+  document.getElementById('discBtn').onclick = () => {
+    connState = 'manual_close';
+    releaseAllInputs();
+    if (ws) ws.close();
+  };
 
   for (const b of document.querySelectorAll('[data-q]')) {
     b.onclick = () => {
@@ -1029,14 +1155,23 @@ pub fn viewer_html(
 
   function connect() {
     errEl.textContent = '';
+    authRejected = false;
     if (ws && ws.readyState === 1 && challengeNonce) { sendChallengeAuth(); return; }
     if (ws && ws.readyState === 0) return;
+    connState = 'connecting';
+    connectBtn.disabled = true;
+    connectBtn.textContent = T().connecting;
     challengeNonce = null; challengeSalt = ''; frameQueue.length = 0;
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    ws = new WebSocket(proto + location.host + '/ws');
-    ws.binaryType = 'arraybuffer';
-    ws.onmessage = async (ev) => {
-      if (!(ev.data instanceof ArrayBuffer)) return;
+    const sock = new WebSocket(proto + location.host + '/ws');
+    ws = sock;
+    sock.binaryType = 'arraybuffer';
+    sock.onopen = () => {
+      if (ws !== sock) return;
+      connState = 'auth';
+    };
+    sock.onmessage = async (ev) => {
+      if (ws !== sock || !(ev.data instanceof ArrayBuffer)) return;
       bytesRx += ev.data.byteLength;
       const dv = new DataView(ev.data);
       if (dv.byteLength < 16) return;
@@ -1047,19 +1182,27 @@ pub fn viewer_html(
         challengeSalt = (slen > 0 && 65 + slen <= plen) ? new TextDecoder().decode(new Uint8Array(ev.data, 16 + 65, slen)) : '';
         sendChallengeAuth();
       } else if (kind === 5) {
+        connState = 'live';
+        connectBtn.disabled = false;
+        connectBtn.textContent = T().connect;
         httpToken = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
         overlay.classList.add('hidden');
         dockWrap.classList.remove('hidden-ui');
         dot.classList.remove('err'); dot.classList.add('live');
         canvas.focus(); sendPing();
+        // Sync current client quality preference to the fresh host session so reconnects never desync.
+        sendPacket(26, new Uint8Array([qualMode]));
         clearInterval(pingTimer); pingTimer = setInterval(sendPing, 2000);
-        startBloodRtc();
+        if (qualMode !== 0) startBloodRtc(); else stopBloodRtc();
       } else if (kind === 33 && plen > 0 && pc) {
         const ansSdp = new TextDecoder().decode(new Uint8Array(ev.data, 16, plen));
         pc.setRemoteDescription({ type: 'answer', sdp: ansSdp }).catch(() => { stopBloodRtc(); });
       } else if (kind === 6) {
+        authRejected = true;
+        connectBtn.disabled = false;
+        connectBtn.textContent = T().connect;
         const msg = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
-        errEl.textContent = msg === 'locked' ? T().locked : T().badPin;
+        errEl.textContent = msg === 'locked' ? T().locked : (msg === 'busy' ? T().busy : T().badPin);
         dot.classList.add('err'); pinInput.select();
       } else if (kind === 16 && plen >= 2) {
         monCount = dv.getUint8(16); activeMon = dv.getUint8(17);
@@ -1085,12 +1228,29 @@ pub fn viewer_html(
         frames = 0; bytesRx = 0; lastStat = now;
       }
     };
-    ws.onclose = () => {
-      clearInterval(pingTimer); dot.classList.remove('live');
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      const prevState = connState;
+      connState = 'idle';
+      ws = null;
+      httpToken = '';
+      clearInterval(pingTimer);
+      clearTimeout(moveTimer); pendingMove = null;
+      clearTimeout(pasteTimer);
+      releaseAllInputs();
+      dot.classList.remove('live');
+      connectBtn.disabled = false;
+      connectBtn.textContent = T().connect;
       frameQueue.length = 0;
       stopBloodRtc();
       audioOn = false; audioBtn.classList.remove('on');
+      matchActive = false; matchBtn.classList.remove('on');
+      monCount = 1; monBtn.style.display = 'none';
       dockWrap.classList.add('hidden-ui'); overlay.classList.remove('hidden');
+      if (!authRejected && prevState !== 'manual_close') {
+        errEl.textContent = prevState === 'live' ? T().disconnected : T().connFailed;
+        dot.classList.add('err');
+      }
     };
   }
 
@@ -1118,7 +1278,51 @@ pub fn viewer_html(
       w, h
     ];
   }
-  function mapBtn(b) { return b === 2 ? 1 : (b === 1 ? 2 : 0); }
+  function mapBtn(b) { return b === 0 ? 0 : (b === 2 ? 1 : (b === 1 ? 2 : -1)); }
+  function releaseAllInputs() {
+    for (const vk of heldKeys) sendKey(vk, false);
+    heldKeys.clear();
+    for (const b of heldBtns) sendPacket(21, new Uint8Array([b, 0]));
+    heldBtns.clear();
+    wheelAccY = 0;
+  }
+  function sendCtrlV() {
+    for (const mk of [91, 92, 93]) {
+      if (heldKeys.has(mk)) { heldKeys.delete(mk); sendKey(mk, false); }
+    }
+    const hadCtrl = heldKeys.has(17);
+    if (!hadCtrl) sendKey(17, true);
+    sendKey(86, true); sendKey(86, false);
+    if (!hadCtrl) sendKey(17, false);
+  }
+  window.addEventListener('blur', releaseAllInputs);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllInputs(); });
+  window.addEventListener('mouseup', (e) => {
+    const btn = mapBtn(e.button);
+    if (btn < 0 || !heldBtns.has(btn)) return;
+    if (e.target === canvas || e.target === rtcVideo) e.preventDefault();
+    sendMovePt(e.clientX, e.clientY);
+    heldBtns.delete(btn);
+    sendPacket(21, new Uint8Array([btn, 0]));
+  });
+  window.addEventListener('keyup', (e) => {
+    const vk = e.keyCode || 0;
+    if (!vk || !heldKeys.has(vk)) return;
+    if (e.target === canvas || e.target === rtcVideo) e.preventDefault();
+    heldKeys.delete(vk);
+    sendKey(vk, false);
+  });
+  window.addEventListener('paste', (e) => {
+    if (!allowControl || !ws || ws.readyState !== 1) return;
+    const ae = document.activeElement;
+    if (ae === pinInput || ae === clipText || ae === kbTrap) return;
+    pasteHandled = true;
+    clearTimeout(pasteTimer);
+    const txt = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    e.preventDefault();
+    if (txt) sendPacket(24, new TextEncoder().encode(txt));
+    sendCtrlV();
+  });
   function applyWebZoom() {
     if (webZoom <= 1.02) { webZoom = 1; webPanX = 0; webPanY = 0; }
     const tf = webZoom > 1 ? ('translate(' + webPanX + 'px,' + webPanY + 'px) scale(' + webZoom + ')') : '';
@@ -1130,7 +1334,11 @@ pub fn viewer_html(
   document.getElementById('zInBtn').onclick = () => { webZoom = Math.min(5, +(webZoom * 1.4).toFixed(2)); applyWebZoom(); showToast('Zoom ' + webZoom.toFixed(1) + '×'); };
   document.getElementById('zOutBtn').onclick = () => { webZoom = Math.max(1, +(webZoom / 1.4).toFixed(2)); applyWebZoom(); showToast('Zoom ' + webZoom.toFixed(1) + '×'); };
   function sendMovePt(cx, cy) {
+    clearTimeout(moveTimer);
+    pendingMove = null;
+    lastMoveSent = performance.now();
     const r = activeSurf().getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
     const [w, h] = surfDims();
     const x = Math.max(0, Math.min(w - 1, Math.round((cx - r.left) * w / r.width)));
     const y = Math.max(0, Math.min(h - 1, Math.round((cy - r.top) * h / r.height)));
@@ -1142,23 +1350,59 @@ pub fn viewer_html(
     surf.addEventListener('mousemove', (e) => {
       if (!allowControl) return;
       const now = performance.now();
-      if (now - lastMoveSent < 10) return;
-      lastMoveSent = now;
-      const [x, y, w, h] = mapCoords(e);
-      const b = new Uint8Array(8), dv = new DataView(b.buffer);
-      dv.setUint16(0, x, true); dv.setUint16(2, y, true);
-      dv.setUint16(4, w, true); dv.setUint16(6, h, true);
-      sendPacket(20, b);
+      const rem = 10 - (now - lastMoveSent);
+      if (rem > 0) {
+        pendingMove = [e.clientX, e.clientY];
+        if (!moveTimer) {
+          moveTimer = setTimeout(() => {
+            moveTimer = 0;
+            if (pendingMove) sendMovePt(pendingMove[0], pendingMove[1]);
+          }, rem);
+        }
+        return;
+      }
+      sendMovePt(e.clientX, e.clientY);
     });
-    surf.addEventListener('mousedown', (e) => { if (!allowControl) return; e.preventDefault(); surf.focus(); sendPacket(21, new Uint8Array([mapBtn(e.button), 1])); });
-    surf.addEventListener('mouseup', (e) => { if (!allowControl) return; e.preventDefault(); sendPacket(21, new Uint8Array([mapBtn(e.button), 0])); });
+    surf.addEventListener('mousedown', (e) => {
+      if (!allowControl) return;
+      const btn = mapBtn(e.button);
+      if (btn < 0) return;
+      e.preventDefault();
+      surf.focus();
+      sendMovePt(e.clientX, e.clientY);
+      heldBtns.add(btn);
+      sendPacket(21, new Uint8Array([btn, 1]));
+    });
     surf.addEventListener('contextmenu', (e) => e.preventDefault());
     surf.addEventListener('wheel', (e) => {
       if (!allowControl) return; e.preventDefault();
-      const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, e.deltaY > 0 ? -120 : 120, true); sendPacket(22, b);
+      const mult = e.deltaMode === 1 ? 34 : (e.deltaMode === 2 ? 400 : 1);
+      const dy = (e.deltaY || 0) * mult;
+      if (dy === 0) return;
+      if ((dy > 0 && wheelAccY < 0) || (dy < 0 && wheelAccY > 0)) wheelAccY = 0;
+      wheelAccY += dy;
+      const steps = Math.trunc(wheelAccY / 100);
+      if (steps !== 0) {
+        wheelAccY -= steps * 100;
+        const outY = Math.max(-32760, Math.min(32760, -steps * 120));
+        const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, outY, true); sendPacket(22, b);
+      }
     }, { passive: false });
-    surf.addEventListener('keydown', (e) => { if (!allowControl) return; e.preventDefault(); sendKey(e.keyCode || 0, true); });
-    surf.addEventListener('keyup', (e) => { if (!allowControl) return; e.preventDefault(); sendKey(e.keyCode || 0, false); });
+    surf.addEventListener('keydown', (e) => {
+      if (!allowControl) return;
+      const vk = e.keyCode || 0;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'v' || e.key === 'V' || vk === 86)) {
+        // Let the browser fire its native `paste` event (works on plain http:// too!) to sync local text before Ctrl+V.
+        pasteHandled = false;
+        clearTimeout(pasteTimer);
+        pasteTimer = setTimeout(() => { if (!pasteHandled) sendCtrlV(); }, 50);
+        return;
+      }
+      e.preventDefault();
+      if (!vk) return;
+      heldKeys.add(vk);
+      sendKey(vk, true);
+    });
     surf.addEventListener('touchstart', (e) => {
       if (!allowControl) return; e.preventDefault(); clearTimeout(lpTimer);
       if (e.touches.length === 1) {
@@ -1178,7 +1422,7 @@ pub fn viewer_html(
       if (e.touches.length === 1) {
         const t = e.touches[0];
         if (Math.hypot(t.clientX - tX, t.clientY - tY) > 8) { tMoved = true; clearTimeout(lpTimer); }
-        if (now - lastMoveSent >= 10) { lastMoveSent = now; sendMovePt(t.clientX, t.clientY); }
+        if (now - lastMoveSent >= 10) sendMovePt(t.clientX, t.clientY);
       } else if (e.touches.length === 2) {
         const mx = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
         const my = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
@@ -1202,8 +1446,9 @@ pub fn viewer_html(
   });
   kbTrap.addEventListener('input', () => {
     if (!allowControl) { kbTrap.value = ''; return; }
-    for (const ch of kbTrap.value) {
-      const code = ch.charCodeAt(0);
+    const val = kbTrap.value;
+    for (let i = 0; i < val.length; i++) {
+      const code = val.charCodeAt(i);
       if (code >= 97 && code <= 122) { const vk = code - 32; sendKey(vk, true); sendKey(vk, false); continue; }
       if (code >= 65 && code <= 90) { sendKey(16, true); sendKey(code, true); sendKey(code, false); sendKey(16, false); continue; }
       if ((code >= 48 && code <= 57) || code === 32) { sendKey(code, true); sendKey(code, false); continue; }

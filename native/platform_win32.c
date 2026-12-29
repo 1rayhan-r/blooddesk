@@ -1177,6 +1177,35 @@ int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
     return (int64_t)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
 }
 
+// Lists regular non-.part files in %USERPROFILE%\Downloads\BloodDesk\ as "name|size\n" lines.
+int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
+    if (!dst || cap < 2u) return 0;
+    wchar_t home[MAX_PATH], pat[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 48) return 0;
+    _snwprintf(pat, MAX_PATH, L"%ls\\Downloads\\BloodDesk\\*", home);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    size_t pos = 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        if (fd.cFileName[0] == L'.') continue;
+        char utf8[260];
+        int ulen = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+        if (ulen <= 1) continue;
+        size_t nlen = (size_t)(ulen - 1);
+        if (nlen >= 5 && strcmp(utf8 + nlen - 5, ".part") == 0) continue;
+        if (strchr(utf8, '|') || strchr(utf8, '\n') || strchr(utf8, '\r')) continue;
+        uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+        int wrote = snprintf((char *)dst + pos, cap - pos, "%s|%llu\n", utf8, (unsigned long long)fsz);
+        if (wrote <= 0 || pos + (size_t)wrote >= cap) break;
+        pos += (size_t)wrote;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return (int32_t)pos;
+}
+
 static FILE    *g_rd_f = NULL;
 static wchar_t  g_rd_path[MAX_PATH] = {0};
 static uint64_t g_rd_pos = 0;

@@ -591,6 +591,7 @@ pub struct HostConfig {
     pub relay_addr: str
     pub gui_ipc: bool
     pub allow_hdr: bool
+    pub view_only: bool
 }
 
 priv struct HostRuntimeCtx {
@@ -604,6 +605,7 @@ priv struct HostRuntimeCtx {
     pub target_fps: u32
     pub default_wan: bool
     pub allow_hdr: bool
+    pub view_only: bool
 }
 
 /// Starts the live BloodDesk Desktop Host + Zero-Install HTTP/WebSocket Browser Viewer + BloodHTTP.
@@ -628,6 +630,7 @@ pub fn run_host(cfg: HostConfig) needs {
     let relay_addr = cfg.relay_addr
     let gui_ipc = cfg.gui_ipc
     let allow_hdr = cfg.allow_hdr
+    let view_only = cfg.view_only
     let sz = blooddesk.platform.DeskPlatform.screen_size()?
     let addr = std.sys.SocketAddr.unspecified(port)
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
@@ -741,6 +744,9 @@ pub fn run_host(cfg: HostConfig) needs {
         blooddesk.term.push_banner(mut out, ansi, "LIVE HOST · Zero-Copy GPU H.265/H.264${hdr_tag} · TLS 1.3 LAN · UDP Input")
         blooddesk.term.push_kv(mut out, ansi, "Device ID   : ", "$device_id_label (persistent)", blooddesk.term.C_BONE)
         blooddesk.term.push_kv(mut out, ansi, "Monitor     : ", "${sz.width}x${sz.height} @ ${target_fps} FPS (GPU H.265/H.264${hdr_tag})", blooddesk.term.C_TEXT)
+        if view_only {
+            blooddesk.term.push_kv(mut out, ansi, "Access Mode : ", "VIEW-ONLY (input, clipboard & file transfer disabled)", blooddesk.term.C_BLOOD_HI)
+        }
         if !ts_line.is_empty() { out.push_str(ts_line) }
         if !wan_line.is_empty() { out.push_str(wan_line) }
         if !relay_line.is_empty() { out.push_str(relay_line) }
@@ -785,6 +791,7 @@ pub fn run_host(cfg: HostConfig) needs {
         target_fps
         default_wan: has_wan
         allow_hdr
+        view_only
     }
 
     // Optional self-hosted relay standby (active ONLY when `--relay <host:port>` is passed; resolves IP & hostnames!).
@@ -928,8 +935,8 @@ pub fn run_host(cfg: HostConfig) needs {
                                     }
                                 }
                             }
-                        } else if req_text.starts_with("POST /api/upload") || req_text.starts_with("GET /api/download") || req_text.starts_with("GET /api/status") {
-                            handle_bloodhttp_request(mut client, raw_req.view_of(), req_text, hctx)
+                        } else if req_text.starts_with("POST /api/upload") || req_text.starts_with("GET /api/download") || req_text.starts_with("GET /api/files") || req_text.starts_with("GET /api/status") {
+                            handle_bloodhttp_request(mut client, raw_req.view_of(), req_text, hctx, false)
                         } else if req_text.starts_with("GET /manifest.webmanifest") {
                             let _ = client.send_all(std.bytes.of_str(manifest_page).view_of())
                         } else if req_text.starts_with("GET / ") || req_text.starts_with("GET /?") || req_text.starts_with("GET /index.html") {
@@ -1072,14 +1079,40 @@ priv const FILE_HANDLE_ABORT_OFF: u64  = 18_446_744_073_709_551_613
 priv const FILE_ERR_DISK_FULL: i32     = -57
 priv const UPLOAD_IDLE_TIMEOUT_NS: u64 = 10_000_000_000
 
-/// High-throughput zero-bloat streaming BloodHTTP handler (`POST /api/upload`, `GET /api/download`, `GET /api/status`).
-/// Writes uploads atomically to `<name>.part`, commits via flush+rename only when `written == total`, and deletes the
-/// partial file while answering 507 / 400 / 408 / 500 on full disk, early disconnect, timeout, or write error.
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c >= 32 {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn safe_header_filename(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if ok { out.push_byte(c) } else if c == ' ' { out.push_byte('_') }
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { "download.bin" } else { s }
+}
+
+/// High-throughput zero-bloat streaming BloodHTTP handler (`POST /api/upload`, `GET /api/files`, `GET /api/download`, `GET /api/status`).
+/// During an active session (`in_session == true`), also answers second viewers clearly instead of raw 403 Forbidden.
 priv fn handle_bloodhttp_request(
     mut conn: blooddesk.lan_tls.Conn,
     raw_req: [u8],
     req_text: str,
     hctx: HostRuntimeCtx,
+    in_session: bool,
 ) needs { std.sys.Net, std.sys.Clock, blooddesk.platform.DeskPlatform } {
     let expected_tok = hctx.http_token
     let device_id_label = hctx.device_id_label
@@ -1088,6 +1121,44 @@ priv fn handle_bloodhttp_request(
     let port = hctx.port
     let line_end = req_text.find("\r\n") catch { std.NotFound => req_text.len() }
     let req_line = req_text[0..line_end]
+
+    if in_session {
+        if req_line.starts_with("GET /ws") {
+            if ws_origin_allowed(req_text) {
+                if blooddesk.web.find_http_header(req_text, "sec-websocket-key") is .Some(ws_key) {
+                    let upg = blooddesk.web.build_ws_upgrade_response(ws_key)
+                    if conn.send_all(std.bytes.of_str(upg).view_of()) {
+                        let bf = std.bytes.Bytes.with_capacity(64)
+                        let wf = std.bytes.Bytes.with_capacity(96)
+                        let _ = send_ws_bdk_checked(mut conn, .AuthReject, 0, 1, std.bytes.of_str("busy").view_of(), mut bf, mut wf)
+                        let cl = std.bytes.Bytes.with_capacity(40)
+                        cl.push_byte(0x03)
+                        cl.push_byte(0xF0)
+                        cl.push_str("Another viewer is connected")
+                        wf.clear()
+                        blooddesk.web.ws_encode_server_frame(mut wf, blooddesk.web.OP_CLOSE, cl.view_of())
+                        let _ = conn.send_all(wf.view_of())
+                    }
+                    return
+                }
+            }
+            let r409 = blooddesk.web.build_http_response("409 Conflict", "text/plain; charset=utf-8", "Another viewer is connected")
+            let _ = conn.send_all(std.bytes.of_str(r409).view_of())
+            return
+        }
+        if req_line.starts_with("GET / ") || req_line.starts_with("GET /?") || req_line.starts_with("GET /index.html") {
+            let busy_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>BloodDesk — Busy</title><style>body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#090a0e;color:#f2f3f6;font-family:system-ui,sans-serif}.box{max-width:360px;padding:24px;border-radius:14px;background:#111319;border:1px solid rgba(255,255,255,.14);text-align:center}h1{font-size:16px;margin:0 0 8px}p{font-size:13px;color:#9ca3b2;margin:0 0 16px}a{display:inline-block;padding:9px 18px;border-radius:8px;background:#d9143a;color:#fff;text-decoration:none;font-size:13px;font-weight:600}</style></head><body><div class=\"box\"><h1>Another viewer is connected</h1><p>This BloodDesk host already has an active session. Retry once the other viewer disconnects.</p><a href=\"/\">Retry</a></div></body></html>"
+            let r409 = blooddesk.web.build_http_response("409 Conflict", "text/html; charset=utf-8", busy_html)
+            let _ = conn.send_all(std.bytes.of_str(r409).view_of())
+            return
+        }
+        if req_line.starts_with("GET /manifest.webmanifest") {
+            let m200 = blooddesk.web.build_http_response("200 OK", "application/manifest+json", blooddesk.web.viewer_manifest())
+            let _ = conn.send_all(std.bytes.of_str(m200).view_of())
+            return
+        }
+    }
+
     let tok = extract_query_param(req_line, "token")
     let tok_ok = !expected_tok.is_empty() && tok.len() == expected_tok.len()
         && blooddesk.crypto.ct_eq_bytes(std.bytes.of_str(tok).view_of(), std.bytes.of_str(expected_tok).view_of())
@@ -1102,7 +1173,7 @@ priv fn handle_bloodhttp_request(
             return
         }
         let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
-        let body = "{\"version\":\"3.3.3\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let body = "{\"version\":\"3.3.4\",\"status\":\"running\",\"busy\":$in_session,\"view_only\":${hctx.view_only},\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
         let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
         let _ = conn.send_all(std.bytes.of_str(r200).view_of())
         return
@@ -1111,6 +1182,43 @@ priv fn handle_bloodhttp_request(
     if !tok_ok {
         let r403 = blooddesk.web.build_http_response("403 Forbidden", "text/plain", "Unauthorized")
         let _ = conn.send_all(std.bytes.of_str(r403).view_of())
+        return
+    }
+
+    if hctx.view_only {
+        let r403 = blooddesk.web.build_http_response("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"view-only mode\"}")
+        let _ = conn.send_all(std.bytes.of_str(r403).view_of())
+        return
+    }
+
+    if req_line.starts_with("GET /api/files") {
+        let raw_list = blooddesk.platform.DeskPlatform.file_list()
+        let jb = std.bytes.Bytes.with_capacity(512)
+        jb.push_str("{\"ok\":true,\"files\":[")
+        let lines = raw_list.split("\n")
+        let first = true
+        for i in 0..lines.len() {
+            let ln = lines[i].trim()
+            if ln.is_empty() { continue }
+            let bar = ln.find("|") catch { std.NotFound => continue }
+            if !first { jb.push_byte(',') }
+            first = false
+            jb.push_str("{\"name\":")
+            push_json_escaped(mut jb, ln[0..bar])
+            let sz_n = std.num.parse_u64(ln[(bar + 1)..]) catch {
+                std.Malformed => 0
+                std.Overflow => 0
+            }
+            jb.push_str(",\"size\":")
+            let sz_txt: str = ""
+            std.text.push_u64(mut sz_txt, sz_n)
+            jb.push_str(sz_txt)
+            jb.push_byte('}')
+        }
+        jb.push_str("]}")
+        let body = jb.to_str() ?? "{\"ok\":true,\"files\":[]}"
+        let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
+        let _ = conn.send_all(std.bytes.of_str(r200).view_of())
         return
     }
 
@@ -1217,7 +1325,8 @@ priv fn handle_bloodhttp_request(
             let _ = conn.send_all(std.bytes.of_str(r404).view_of())
             return
         }
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $fsz\r\nConnection: close\r\n\r\n"
+        let safe_dl = safe_header_filename(fname)
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"$safe_dl\"\r\nX-Content-Type-Options: nosniff\r\nContent-Length: $fsz\r\nConnection: close\r\n\r\n"
         if !conn.send_all(std.bytes.of_str(hdr).view_of()) { return }
         let buf: Vec<u8> = Vec.filled<u8>(1_048_576, 0)
         defer { let _ = blooddesk.platform.DeskPlatform.file_read_chunk("", FILE_HANDLE_CLOSE_OFF, mut buf) }
@@ -1671,7 +1780,7 @@ priv fn serve_ws_session(
                                         }
 
                                         if authed {
-                                            let next_sess = match try sess.step(.SubmitValidAuth { full_control: true }) {
+                                            let next_sess = match try sess.step(.SubmitValidAuth { full_control: !hctx.view_only }) {
                                                 .Ok(ns) => ns
                                                 .Err(_) => {
                                                     let _ = send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .AuthReject, 0, ctrl_seq, std.bytes.of_str("invalid_state").view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
@@ -2144,7 +2253,7 @@ priv fn serve_ws_session(
                         .Wait { pending: keep_sp } => { side_pending.push(move keep_sp) }
                         .Closed => {}
                         .Ready { conn: hconn, raw_req, req_text } => {
-                            handle_bloodhttp_request(mut hconn, raw_req.view_of(), req_text, hctx)
+                            handle_bloodhttp_request(mut hconn, raw_req.view_of(), req_text, hctx, true)
                             hconn.close()
                             last_rx_ns = std.perf.now_ns()
                             next_frame_ns = 0
@@ -2277,8 +2386,8 @@ priv fn serve_ws_session(
             break
         }
 
-        // Automatic PC -> Client clipboard sync (every 500ms, skips password-manager private clipboard entries!).
-        if alive && sess.can_receive_frames() && now_loop >= last_clip_poll_ns && (now_loop - last_clip_poll_ns) >= 500_000_000 {
+        // Automatic PC -> Client clipboard sync (every 500ms, skips password-manager entries & disabled in --view-only!).
+        if alive && sess.can_inject_input() && now_loop >= last_clip_poll_ns && (now_loop - last_clip_poll_ns) >= 500_000_000 {
             last_clip_poll_ns = now_loop
             let cseq = blooddesk.platform.DeskPlatform.clipboard_seq()
             if cseq != 0 && cseq != last_clip_seq {
