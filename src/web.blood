@@ -559,7 +559,7 @@ pub fn viewer_html(
   let monCount = 1, activeMon = 0, nextXferId = 1;
   let challengeNonce = null, challengeSalt = '';
   let frames = 0, bytesRx = 0, lastStat = performance.now();
-  let lastMoveSent = 0, decoding = false, pendingFrame = null;
+  let lastMoveSent = 0, decoding = false, frameQueue = [];
   let qualMode = location.protocol === 'https:' ? 2 : 1;
 
   document.getElementById('langBtn').onclick = () => {
@@ -891,7 +891,10 @@ pub fn viewer_html(
     const w = dv.getUint16(off, true), h = dv.getUint16(off + 2, true);
     const isKey = (dv.getUint8(off + 4) & 1) !== 0, nlen = dv.getUint32(off + 6, true);
     if (10 + nlen > len) return;
-    if (typeof VideoDecoder === 'undefined') { qualMode = 0; syncQualUI(); sendPacket(26, new Uint8Array([0])); return; }
+    if (typeof VideoDecoder === 'undefined') {
+      if (qualMode !== 0) { qualMode = 0; syncQualUI(); sendPacket(26, new Uint8Array([0])); }
+      return;
+    }
     if (!vdec || vdec.state === 'closed' || vdecW !== w || vdecH !== h) {
       if (vdec && vdec.state !== 'closed') { try { vdec.close(); } catch {} }
       vdecW = w; vdecH = h; vdecNeedKey = true;
@@ -920,15 +923,22 @@ pub fn viewer_html(
       const ack = new Uint8Array(4); new DataView(ack.buffer).setUint32(0, seq, true); sendPacket(13, ack);
       return;
     }
-    if (decoding) { pendingFrame = { kind, seq, dv, plen }; return; }
+    // Full KeyFrame (10) repaints the whole screen, so older queued tile/JPEG frames are superseded.
+    if (kind === 10) frameQueue.length = 0;
+    frameQueue.push({ kind, seq, dv, plen });
+    // Cap backlog under extreme decoder stalls and ask the host for a fresh KeyFrame so no stale holes persist.
+    if (frameQueue.length > 24) {
+      frameQueue.length = 0;
+      sendPacket(29, new Uint8Array(0));
+    }
+    if (decoding) return;
     decoding = true;
     try {
-      let cur = { kind, seq, dv, plen };
-      while (cur) {
+      while (frameQueue.length > 0) {
+        const cur = frameQueue.shift();
         if (cur.kind === 12) await decodeJpegFrame(cur.dv, 16, cur.plen);
         else await decodeTileFrame(cur.dv, 16, cur.plen);
         const ack = new Uint8Array(4); new DataView(ack.buffer).setUint32(0, cur.seq, true); sendPacket(13, ack);
-        cur = pendingFrame; pendingFrame = null;
       }
     } finally { decoding = false; }
   }
@@ -1008,7 +1018,7 @@ pub fn viewer_html(
       };
       const offer = await peer.createOffer();
       await peer.setLocalDescription(offer);
-      if (pc === peer && offer.sdp) sendPacket(19, new TextEncoder().encode(offer.sdp));
+      if (pc === peer && qualMode !== 0 && offer.sdp) sendPacket(19, new TextEncoder().encode(offer.sdp));
     } catch { stopBloodRtc(); }
   }
 
@@ -1016,7 +1026,7 @@ pub fn viewer_html(
     errEl.textContent = '';
     if (ws && ws.readyState === 1 && challengeNonce) { sendChallengeAuth(); return; }
     if (ws && ws.readyState === 0) return;
-    challengeNonce = null; challengeSalt = '';
+    challengeNonce = null; challengeSalt = ''; frameQueue.length = 0;
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     ws = new WebSocket(proto + location.host + '/ws');
     ws.binaryType = 'arraybuffer';
@@ -1072,6 +1082,7 @@ pub fn viewer_html(
     };
     ws.onclose = () => {
       clearInterval(pingTimer); dot.classList.remove('live');
+      frameQueue.length = 0;
       stopBloodRtc();
       audioOn = false; audioBtn.classList.remove('on');
       dockWrap.classList.add('hidden-ui'); overlay.classList.remove('hidden');

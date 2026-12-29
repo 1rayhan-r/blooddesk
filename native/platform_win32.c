@@ -62,6 +62,8 @@ static void active_mon_rect(RECT *out) {
 static int                     g_dxgi_tried   = 0;
 static int                     g_dxgi_active  = 0;
 static int                     g_dxgi_has_img = 0;
+static const uint8_t          *g_dxgi_rgba_dst = NULL;
+static int                     g_dxgi_rgba_valid = 0;
 static ID3D11Device           *g_d3d_dev      = NULL;
 static ID3D11DeviceContext    *g_d3d_ctx      = NULL;
 static IDXGIOutputDuplication *g_dupl         = NULL;
@@ -180,6 +182,8 @@ static void dxgi_shutdown(void) {
     if (g_d3d_dev) { ID3D11Device_Release(g_d3d_dev); g_d3d_dev = NULL; }
     g_dxgi_active = 0;
     g_dxgi_has_img = 0;
+    g_dxgi_rgba_dst = NULL;
+    g_dxgi_rgba_valid = 0;
     g_dxgi_w = 0;
     g_dxgi_h = 0;
 }
@@ -259,17 +263,40 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
 
     DXGI_OUTDUPL_FRAME_INFO info;
     IDXGIResource *res = NULL;
+    // Track whether `dst` already matches `g_staging`; fresh/reallocated buffers (e.g. H.264 -> RAW switch) need a full swizzle.
+    int need_full = (!g_dxgi_rgba_valid || g_dxgi_rgba_dst != dst);
     // Wait up to 16 ms for initial GPU frame, 0 ms non-blocking poll afterwards.
     UINT timeout_ms = g_dxgi_has_img ? 0u : 16u;
     HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(g_dupl, timeout_ms, &info, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         if (g_dxgi_has_img) {
+            if (need_full) {
+                D3D11_MAPPED_SUBRESOURCE mapped;
+                hr = ID3D11DeviceContext_Map(g_d3d_ctx, (ID3D11Resource *)g_staging, 0, D3D11_MAP_READ, 0, &mapped);
+                if (FAILED(hr) || !mapped.pData) return -1;
+                const uint8_t *src_base = (const uint8_t *)mapped.pData;
+                size_t dst_stride = (size_t)g_dxgi_w * 4u;
+                for (int y = 0; y < g_dxgi_h; y++) {
+                    swizzle_bgra_to_rgba_row(src_base + (size_t)y * mapped.RowPitch, dst + (size_t)y * dst_stride, g_dxgi_w);
+                }
+                ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
+                g_cur_saved = 0;
+                cursor_draw(dst, g_dxgi_w, g_dxgi_h);
+                g_dxgi_rgba_dst = dst;
+                g_dxgi_rgba_valid = 1;
+                g_bd_win_frame_gen++;
+                return (int32_t)need;
+            }
             // Desktop pixels unchanged — only redraw cursor & bump generation if cursor actually moved!
             CURSORINFO ci;
             ci.cbSize = sizeof(ci);
             int showing = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING);
+            RECT mr;
+            active_mon_rect(&mr);
+            int cx = showing ? (int)(ci.ptScreenPos.x - mr.left) : -1;
+            int cy = showing ? (int)(ci.ptScreenPos.y - mr.top) : -1;
             int moved = (!showing && g_cur_saved) ||
-                (showing && (!g_cur_saved || ci.ptScreenPos.x != g_cur_x || ci.ptScreenPos.y != g_cur_y));
+                (showing && (!g_cur_saved || cx != g_cur_x || cy != g_cur_y));
             if (moved) {
                 cursor_restore(dst, g_dxgi_w, g_dxgi_h);
                 cursor_draw(dst, g_dxgi_w, g_dxgi_h);
@@ -292,7 +319,7 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
     RECT dirty_rects[64];
     UINT dirty_count = 0;
     int use_dirty = 0;
-    if (g_dxgi_has_img && info.TotalMetadataBufferSize > 0 && info.AccumulatedFrames > 0) {
+    if (!need_full && g_dxgi_has_img && info.TotalMetadataBufferSize > 0 && info.AccumulatedFrames > 0) {
         UINT move_req = 0;
         DXGI_OUTDUPL_MOVE_RECT dummy_move[1];
         HRESULT mhr = IDXGIOutputDuplication_GetFrameMoveRects(g_dupl, sizeof(dummy_move), dummy_move, &move_req);
@@ -322,7 +349,8 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
     hr = ID3D11DeviceContext_Map(g_d3d_ctx, (ID3D11Resource *)g_staging, 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr) || !mapped.pData) return -1;
 
-    cursor_restore(dst, g_dxgi_w, g_dxgi_h);
+    if (need_full) g_cur_saved = 0;
+    else cursor_restore(dst, g_dxgi_w, g_dxgi_h);
 
     const uint8_t *src_base = (const uint8_t *)mapped.pData;
     size_t dst_stride = (size_t)g_dxgi_w * 4u;
@@ -351,6 +379,8 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
     ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
     cursor_draw(dst, g_dxgi_w, g_dxgi_h);
     g_dxgi_has_img = 1;
+    g_dxgi_rgba_dst = dst;
+    g_dxgi_rgba_valid = 1;
     g_bd_win_frame_gen++;
     return (int32_t)need;
 }
@@ -439,6 +469,7 @@ int32_t bd_win_dxgi_read_bgra(
     int32_t rc = cb((const uint8_t *)mapped.pData, mapped.RowPitch, (uint32_t)g_dxgi_w, (uint32_t)g_dxgi_h, cur_x, cur_y, cur_vis, ud);
     ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
     g_dxgi_has_img = 1;
+    g_dxgi_rgba_valid = 0;
     s_last_cx = cur_x; s_last_cy = cur_y; s_last_cv = cur_vis;
     g_bd_win_frame_gen++;
     return rc >= 0 ? 1 : rc;
@@ -584,9 +615,10 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
     if (!screen_dc) return -3;
     if (!ensure_dib(screen_dc, w, h)) { ReleaseDC(NULL, screen_dc); return -4; }
 
-    BOOL ok = BitBlt(g_mem_dc, 0, 0, w, h, screen_dc, mr.left, mr.top, SRCCOPY);
+    BOOL ok = BitBlt(g_mem_dc, 0, 0, w, h, screen_dc, mr.left, mr.top, SRCCOPY | CAPTUREBLT);
     ReleaseDC(NULL, screen_dc);
     if (!ok) return -5;
+    g_dxgi_rgba_valid = 0;
 
     const uint8_t *src = (const uint8_t *)g_bits;
     size_t stride = (size_t)w * 4u;

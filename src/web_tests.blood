@@ -42,6 +42,7 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("DecompressionStream('deflate-raw')")
     assert html.contains("manifest.webmanifest")
     assert html.contains("touchstart")
+    assert html.contains("frameQueue.shift()")
     assert html.contains("BDK-TEST-CODE")
     assert viewer_manifest().contains("\"name\":\"BloodDesk\"")
 }
