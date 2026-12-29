@@ -1,0 +1,17 @@
+/// Tests for the command line: a subcommand answers --help, and host stops on an unknown flag.
+namespace blooddesk
+
+test "help is found after any subcommand" {
+    assert wants_help(["host", "--help"])
+    assert wants_help(["host", "-h"])
+    assert wants_help(["view", "code", "--pin", "1", "-h"])
+    assert !wants_help(["host", "--port", "21118"])
+}
+
+test "a mistyped flag is not mistaken for a known one" {
+    let known = ["--port", "--fps", "--pin", "--password", "--public", "--gui-ipc", "--hdr"]
+    assert unknown_flag(["host", "--port", "21118"], known) is .None
+    assert unknown_flag(["host", "--pin", "482917", "--hdr"], known) is .None
+    assert unknown_flag(["host", "--pasword", "x"], known) is .Some("--pasword")
+    assert unknown_flag(["host", "--fps", "60", "--nope"], known) is .Some("--nope")
+}
