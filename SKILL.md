@@ -1,21 +1,27 @@
 # BloodDesk Agent Skill (`SKILL.md`)
 
-Install, configure, operate, and diagnose **BloodDesk** (`https://github.com/Dafenxz0/blooddesk`) — a single-binary (`~1.24 MiB`), zero-dependency remote desktop host written in Blood + C11 supporting **Windows, Linux (X11 & Wayland + native GUI), Android (`173 KB` APK), and macOS (Coming Soon)**, with built-in 1-click auto-updates.
+Install, configure, operate, and diagnose **BloodDesk** (`https://github.com/Dafenxz0/blooddesk`) — an ultra-light (`1.24 MiB` CLI / `1.32 MiB` full desktop), zero-dependency remote desktop host written in Blood + C11 supporting **Windows, Linux (X11 & Wayland + native GUI), Android (`185 KB` APK), and macOS (Coming Soon)**, with built-in 1-click auto-updates.
 
-## 1. Quick Install (Pick Host OS)
+## 1. Quick Install (1-Line CLI or Full Desktop)
 
-### Windows (`x86_64`)
+### Windows (`x86_64`, PowerShell)
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/Dafenxz0/blooddesk/releases/latest/download/blooddesk-windows-x86_64.exe" -OutFile "$env:LOCALAPPDATA\blooddesk.exe"
-& "$env:LOCALAPPDATA\blooddesk.exe" status --json
+# Ultra-light standalone CLI edition (1.24 MiB, custom crimson terminal UI, adds to PATH)
+irm https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.ps1 | iex
+blooddesk status --json
+
+# Or full Desktop GUI + <1 ms native GPU viewer (1.32 MiB)
+$env:BLOODDESK_EDITION="full"; irm https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.ps1 | iex
 ```
 
 ### Linux (`x86_64`)
 ```bash
-# Direct single binary (< 1 MiB)
-curl -fsSL https://github.com/Dafenxz0/blooddesk/releases/latest/download/blooddesk-linux-x86_64 -o ~/.local/bin/blooddesk
-chmod +x ~/.local/bin/blooddesk
+# Ultra-light standalone CLI edition (1.15 MiB, installs into ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.sh | sh
 blooddesk status --json
+
+# Or full Desktop GUI + native X11 viewer (1.19 MiB)
+curl -fsSL https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.sh | sh -s -- --full
 
 # Or install Debian/Ubuntu .deb (includes .desktop launcher + systemd --user service)
 curl -fsSLO https://github.com/Dafenxz0/blooddesk/releases/latest/download/blooddesk-linux-amd64.deb

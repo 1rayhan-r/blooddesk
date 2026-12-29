@@ -22,6 +22,20 @@
 
 ## Ready in 10 Seconds
 
+### 1-Line CLI Install (Ultra-Light `1.24 MiB` Windows / `1.15 MiB` Linux · Branded Terminal UI)
+
+```powershell
+# Windows (PowerShell) — installs `blooddesk` & `blooddesk-cli` onto PATH
+irm https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.ps1 | iex
+```
+
+```bash
+# Linux (x86_64) — installs `blooddesk` & `blooddesk-cli` into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.sh | sh
+```
+
+<sub>Want the full Desktop GUI + `<1 ms` GPU Viewer via command line too? Pass `$env:BLOODDESK_EDITION="full"` (Windows) or `sh -s -- --full` (Linux). Uninstall anytime with `-Uninstall` / `--uninstall`.</sub>
+
 | 1. Open on your PC | 2. Scan QR or Open Link | 3. Control Anything |
 | :--- | :--- | :--- |
 | Run [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.2/blooddesk-windows-x86_64.exe) (`1.32 MiB`), the standalone [`blooddesk-cli-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.2/blooddesk-cli-windows-x86_64.exe) (`1.24 MiB`), or Linux [`.deb`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.2/blooddesk-linux-amd64.deb) / [Arch `.pkg.tar.zst`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.2/blooddesk-linux-x86_64.pkg.tar.zst). | Connect via **native GPU PC viewer** (`blooddesk view`, `120 FPS` · `<1 ms` decode), **any browser** (auto **TLS 1.3 HTTPS/WSS** + **BloodRTC WebRTC** on port `21118`), or the `185 KB` [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.2/blooddesk-android.apk). | **60/120 FPS** `3440×1440` (`H.265` &amp; `HDR10`), **1,455 MiB/s** file transfer (`BloodHTTP`), encrypted **UDP mouse/keyboard**, Lock-Screen/UAC `SYSTEM` service, Wake-on-LAN, Auto Screen-Match, WASAPI audio, clipboard sync, mobile **radial wheel + WASD pad**, and **1-click updates**. |
