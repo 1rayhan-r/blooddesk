@@ -2,10 +2,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__linux__)
+int32_t bd_linux_gui_run(int32_t auto_wan) {
+    (void)auto_wan;
+    return -1;
+}
+#else
 int32_t bd_gui_run(int32_t auto_wan) {
     (void)auto_wan;
     return -1;
 }
+#endif
 
 int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *pin, size_t pin_len) {
     (void)target;
