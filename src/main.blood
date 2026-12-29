@@ -81,6 +81,11 @@ priv fn run_cli() needs {
     }
 
     let cmd = args[0]
+    // Every subcommand answers --help before it does anything, so a typo never starts a host.
+    if cmd != "help" && cmd != "--help" && cmd != "-h" && wants_help(args) {
+        print_usage()?
+        return
+    }
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         print_usage()?
     } else if cmd == "ui" {
@@ -122,6 +127,12 @@ priv fn run_cli() needs {
         let target_id = blooddesk.proto.parse_device_id(raw_id)?
         blooddesk.net.probe_peer(server, target_id)?
     } else if cmd == "host" {
+        let known = ["--port", "--fps", "--pin", "--password", "--public", "--gui-ipc", "--hdr"]
+        if unknown_flag(args, known) is .Some(bad) {
+            std.sys.Stdio.eprintln("[blooddesk] unknown flag: $bad")
+            print_usage()?
+            return
+        }
         let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_HOST_PORT)?
         let raw_fps = parse_u32_flag(args, "--fps", 60)?
         let fps = if raw_fps < 5 { 5 } else if raw_fps > 120 { 120 } else { raw_fps }
@@ -452,6 +463,28 @@ USAGE:
       Show persistent 9-digit Device ID, Ed25519 fingerprint, and display backend.
 """
     std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+}
+
+/// True when the arguments after the subcommand ask for help.
+priv fn wants_help(args: Vec<str>) -> bool {
+    for i in 1..args.len() {
+        if args[i] == "--help" || args[i] == "-h" { return true }
+    }
+    false
+}
+
+/// The first `--flag` in the arguments after the subcommand that `known` does not list.
+priv fn unknown_flag(args: Vec<str>, known: [str]) -> Option<str> {
+    for i in 1..args.len() {
+        let a = args[i]
+        if !a.starts_with("--") { continue }
+        let ok = false
+        for k in known {
+            if a == k { ok = true }
+        }
+        if !ok { return Option.Some(a.clone()) }
+    }
+    Option.None
 }
 
 priv fn has_flag(args: Vec<str>, flag: str) -> bool {
