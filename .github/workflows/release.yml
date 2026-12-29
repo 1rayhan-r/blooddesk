@@ -21,11 +21,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood
+      - name: Install Blood 0.0.26
         run: |
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
-          sh install.sh
+          sh install.sh --version 0.0.26
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
 
       - name: Check, Lint, Test, Build & Package Linux (.deb + Arch .pkg.tar.zst)
         env:
@@ -112,13 +113,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood
+      - name: Install Blood 0.0.26
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           Invoke-WebRequest -UseBasicParsing -MaximumRetryCount 5 -RetryIntervalSec 3 -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile install.ps1
-          ./install.ps1
+          ./install.ps1 -Version 0.0.26
           echo "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" --version
 
       - name: Check, Lint, Test & Build Windows x86_64
         shell: pwsh

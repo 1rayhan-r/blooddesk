@@ -9,10 +9,11 @@ test "help is found after any subcommand" {
 }
 
 test "a mistyped flag is not mistaken for a known one" {
-    let known = ["--port", "--fps", "--pin", "--password", "--public", "--gui-ipc", "--hdr"]
-    let vals = ["--port", "--fps", "--pin", "--password", "--public"]
+    let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--gui-ipc", "--hdr"]
+    let vals = ["--port", "--fps", "--pin", "--password", "--public", "--relay"]
     assert unknown_flag(["host", "--port", "21118"], known) is .None
     assert unknown_flag(["host", "--pin", "482917", "--hdr"], known) is .None
+    assert unknown_flag(["host", "--relay", "127.0.0.1:21116"], known) is .None
     assert unknown_flag(["host", "--pasword", "x"], known) is .Some("--pasword")
     assert unknown_flag(["host", "--fps", "60", "--nope"], known) is .Some("--nope")
     assert unknown_flag(["host", "-x"], known) is .Some("-x")

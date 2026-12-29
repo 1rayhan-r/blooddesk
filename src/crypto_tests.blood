@@ -106,4 +106,23 @@ test "e2ee v2 x25519 challenge-response and aes-256-gcm channel with anti-replay
     opened.clear()
     let rep = try cli_ch.open(s1, aad.view_of(), sealed.view_of(), mut opened)
     assert rep is .Err(.ReplayDetected { .. })
+
+    // Orthogonal UDP input channel: accepts out-of-order packets, deduplicates 2x copies, never collides with TCP.
+    let uaad = std.bytes.of_str("BDU-IN")
+    let c2h_key = std.crypto.AesGcmKey.new(kc.c2h_key)?
+    let u1 = std.bytes.Bytes.with_capacity(64)
+    let u2 = std.bytes.Bytes.with_capacity(64)
+    c2h_key.seal(make_nonce_v2(0x82, 1), uaad.view_of(), std.bytes.of_str("move-1").view_of(), mut u1)?
+    c2h_key.seal(make_nonce_v2(0x82, 2), uaad.view_of(), std.bytes.of_str("click-2").view_of(), mut u2)?
+    // Deliver packet 2 BEFORE packet 1 (out-of-order UDP!)
+    opened.clear()
+    host_ch.open_udp(2, uaad.view_of(), u2.view_of(), mut opened)?
+    assert opened.to_str()? == "click-2"
+    opened.clear()
+    host_ch.open_udp(1, uaad.view_of(), u1.view_of(), mut opened)?
+    assert opened.to_str()? == "move-1"
+    // Redundant duplicate copy of packet 2 must be deduplicated cleanly.
+    opened.clear()
+    let dup = try host_ch.open_udp(2, uaad.view_of(), u2.view_of(), mut opened)
+    assert dup is .Err(.ReplayDetected { .. })
 }

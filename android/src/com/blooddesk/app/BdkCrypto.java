@@ -22,6 +22,7 @@ public final class BdkCrypto {
     private static final BigInteger A24 = BigInteger.valueOf(121665);
     private static final byte[] BASEPOINT = new byte[32];
     private static final byte[] AAD_BDK2 = "BDK2".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] AAD_BDU_IN = "BDU-IN".getBytes(StandardCharsets.US_ASCII);
 
     static {
         BASEPOINT[0] = 9;
@@ -159,6 +160,7 @@ public final class BdkCrypto {
         private final int txDir;
         private final int rxDir;
         private long txSeq = 1L;
+        private long udpTxSeq = 1L;
         private long rxHighest = 0L;
         private long rxBitmap = 0L;
 
@@ -186,6 +188,16 @@ public final class BdkCrypto {
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             c.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, makeNonce(txDir, seq)));
             c.updateAAD(AAD_BDK2);
+            return c.doFinal(plaintext);
+        }
+
+        /** Seals a low-latency UDP input datagram with disjoint direction (`txDir | 0x80`) and AAD `"BDU-IN"`. */
+        public synchronized byte[] sealUdp(byte[] plaintext, long[] outSeq) throws GeneralSecurityException {
+            long seq = udpTxSeq++;
+            if (outSeq != null && outSeq.length > 0) outSeq[0] = seq;
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, makeNonce(txDir | 0x80, seq)));
+            c.updateAAD(AAD_BDU_IN);
             return c.doFinal(plaintext);
         }
 

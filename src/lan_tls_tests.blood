@@ -1,0 +1,16 @@
+namespace blooddesk.lan_tls
+
+test "ephemeral lan tls 1.3 server builds cleanly with ip san" {
+    provide { std.sys.Host } {
+        let srv_opt = create_lan_tls_server("127.0.0.1")
+        let built = false
+        match move srv_opt {
+            .Some(srv) => {
+                built = true
+                tls.TlsServer.close(move srv)
+            }
+            .None => {}
+        }
+        assert built
+    }
+}

@@ -169,6 +169,8 @@ public final class BdkClient {
     private volatile boolean disableUdp;
     private volatile UdpEndpointHook udpEndpointHook;
     private volatile DatagramSocket udpSocket;
+    private volatile InetSocketAddress udpTarget;
+    private volatile int udpTokenVal;
     private Thread udpThread;
     private volatile boolean udpActive;
     private final AtomicInteger udpFramesStat = new AtomicInteger(0);
@@ -369,6 +371,8 @@ public final class BdkClient {
         pendingMove = null;
         DatagramSocket us = udpSocket;
         udpSocket = null;
+        udpTarget = null;
+        udpTokenVal = 0;
         if (udpThread != null) {
             udpThread.interrupt();
             udpThread = null;
@@ -499,6 +503,39 @@ public final class BdkClient {
         return inner;
     }
 
+    private boolean trySendUdpInput(int kind, byte[] payload) {
+        if (!udpActive) return false;
+        if (kind != KIND_MOUSE_MOVE && kind != KIND_MOUSE_BUTTON && kind != KIND_MOUSE_WHEEL && kind != KIND_KEY_EVENT) {
+            return false;
+        }
+        DatagramSocket ds = udpSocket;
+        InetSocketAddress tgt = udpTarget;
+        BdkCrypto.AesGcmSession ch = e2eeSession;
+        int tok = udpTokenVal;
+        if (ds == null || tgt == null || ch == null || tok == 0) return false;
+        try {
+            byte[] inner = encodeBdkPacket(kind, 0, seq++, payload);
+            long[] s = new long[1];
+            byte[] sealed = ch.sealUdp(inner, s);
+            byte[] pkt = new byte[16 + sealed.length];
+            pkt[0] = 'B'; pkt[1] = 'D'; pkt[2] = 'U'; pkt[3] = '1';
+            putU32LE(pkt, 4, tok);
+            pkt[8] = 4; // UDP_KIND_INPUT
+            pkt[9] = 0;
+            putU16LE(pkt, 10, sealed.length);
+            putU32LE(pkt, 12, (int) s[0]);
+            System.arraycopy(sealed, 0, pkt, 16, sealed.length);
+            DatagramPacket dp = new DatagramPacket(pkt, pkt.length, tgt);
+            ds.send(dp);
+            if (kind == KIND_MOUSE_BUTTON || kind == KIND_KEY_EVENT) {
+                ds.send(dp); // 2x copy deduplicated by host's 64-bit sliding window -> 99.96% 0 ms delivery at 2% loss!
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private void startTxThread(final OutputStream os) {
         txThread = new Thread(() -> {
             try {
@@ -509,10 +546,15 @@ public final class BdkClient {
                     TxItem mv = pendingMove;
                     if (mv != null) {
                         pendingMove = null;
-                        byte[] mvPkt = encodeOutPacket(KIND_MOUSE_MOVE, 0, mv.payload);
-                        writeMaskedWsFramePooled(os, 0x02, mvPkt);
+                        if (!trySendUdpInput(KIND_MOUSE_MOVE, mv.payload)) {
+                            byte[] mvPkt = encodeOutPacket(KIND_MOUSE_MOVE, 0, mv.payload);
+                            writeMaskedWsFramePooled(os, 0x02, mvPkt);
+                        }
                     }
                     if (item.opcode >= 0) {
+                        if (item.opcode == 0x02 && trySendUdpInput(item.kind, item.payload)) {
+                            continue;
+                        }
                         byte[] wire = (item.opcode == 0x02)
                                 ? encodeOutPacket(item.kind, item.flags, item.payload)
                                 : item.payload;
@@ -930,6 +972,8 @@ public final class BdkClient {
                 InetSocketAddress target = (hook != null)
                         ? hook.resolve(host, hostUdpPort)
                         : new InetSocketAddress(host, hostUdpPort);
+                udpTarget = target;
+                udpTokenVal = token;
 
                 byte[] hello = new byte[12];
                 hello[0] = 'B'; hello[1] = 'D'; hello[2] = 'U'; hello[3] = '1';

@@ -119,7 +119,13 @@ public final class BdkSelfTest {
             assertTrue(tr != null && !tr.isEmpty(), "i18n non-empty for " + code);
         }
 
-        // 4. RFC 6455 + BDK1 header
+        // 4. RFC 6455 + BDK1 header + orthogonal UDP input AEAD seal
+        byte[] dummyK = new byte[32];
+        for (int i = 0; i < 32; i++) dummyK[i] = (byte) (i + 1);
+        BdkCrypto.AesGcmSession udpSess = new BdkCrypto.AesGcmSession(dummyK, dummyK, true);
+        long[] uSeq = new long[1];
+        byte[] uCt = udpSess.sealUdp("udp-move".getBytes(StandardCharsets.UTF_8), uSeq);
+        assertTrue(uSeq[0] == 1L && uCt.length == 8 + 16, "UDP input AEAD seal");
         String accept = BdkClient.computeWsAccept("dGhlIHNhbXBsZSBub25jZQ==");
         assertEq("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", accept, "RFC 6455 accept key");
 

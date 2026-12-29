@@ -180,8 +180,8 @@ priv fn run_cli() -> u8 needs {
         let target_id = blooddesk.proto.parse_device_id(raw_id)?
         blooddesk.net.probe_peer(server, target_id)?
     } else if cmd == "host" {
-        let known = ["--port", "--fps", "--pin", "--password", "--public", "--gui-ipc", "--hdr"]
-        let takes_val = ["--port", "--fps", "--pin", "--password", "--public"]
+        let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--gui-ipc", "--hdr"]
+        let takes_val = ["--port", "--fps", "--pin", "--password", "--public", "--relay"]
         if unknown_flag_vals(args, known, takes_val) is .Some(bad) {
             std.sys.Stdio.eprintln("[blooddesk] unknown flag: $bad")
             print_usage()?
@@ -195,11 +195,14 @@ priv fn run_cli() -> u8 needs {
         let pin = if !cli_pin.is_empty() { cli_pin } else { env_pin }
         let password = parse_str_flag(args, "--password", "")
         let public_host = parse_str_flag(args, "--public", "")
+        let relay_addr = parse_str_flag(args, "--relay", "")
         let gui_ipc = has_flag(args, "--gui-ipc")
         let allow_hdr = has_flag(args, "--hdr")
         let final_pin = if pin.is_empty() { generate_session_pin()? } else { pin }
         let ident = load_or_create_identity()?
-        let id_label = blooddesk.proto.format_device_id(blooddesk.crypto.device_id_from_pubkey(ident.pubkey))
+        let dev_id = blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
+        let id_label = blooddesk.proto.format_device_id(dev_id)
+        let pk_hex = blooddesk.crypto.pubkey_to_hex(ident.pubkey)
         let pass_hash = if !password.is_empty() {
             let salt_raw = std.sys.Random.bytes(16)?
             let salt_hex = blooddesk.crypto.bytes_to_hex(salt_raw.view_of())
@@ -212,8 +215,11 @@ priv fn run_cli() -> u8 needs {
             target_fps: fps
             pin: final_pin
             unattended_hash: pass_hash
+            device_id: dev_id
             device_id_label: id_label
+            pubkey_hex: pk_hex
             public_host
+            relay_addr
             gui_ipc
             allow_hdr
         })?
@@ -374,11 +380,11 @@ priv fn run_status_cli(as_json: bool) needs {
         }
     }
     if as_json {
-        let j = "{\"version\":\"3.2.2\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
+        let j = "{\"version\":\"3.3.0\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(j).view_of())?
     } else {
         let out = """
-BloodDesk v3.2.2 Status
+BloodDesk v3.3.0 Status
   Device ID      : $id_str
   LAN Address    : http://$lan_ip:21118
   Tailscale IP   : ${if ts_ip.is_empty() { "(none)" } else { ts_ip }}
@@ -480,7 +486,7 @@ priv fn print_info() needs {
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v3.2.2 (written in Blood · BloodRTC H.265/HDR10 + TWCC + FlexFEC-03 · BloodHTTP)
+BloodDesk v3.3.0 (written in Blood · BloodRTC H.265/HDR10 + TLS 1.3 LAN + UDP Input · BloodHTTP)
   Device ID      : $id_str (persistent Ed25519 identity)
   Ed25519 PubKey : $pk_hex
   Unattended Auth: $has_pass
@@ -493,7 +499,7 @@ BloodDesk v3.2.2 (written in Blood · BloodRTC H.265/HDR10 + TWCC + FlexFEC-03 �
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v3.2.2 — 120 FPS WebRTC (H.265/HDR10 + TWCC + 2D FlexFEC-03) remote desktop in Blood
+BloodDesk v3.3.0 — 120 FPS WebRTC (H.265/HDR10 + TLS 1.3 LAN + 2D FlexFEC-03) remote desktop in Blood
 
 USAGE:
   blooddesk [ui]
@@ -502,8 +508,8 @@ USAGE:
   blooddesk view <code|url|host:port> [--pin 482917]
       Open the native GPU viewer (Windows D3D11 + Media Foundation / Linux X11 + low-delay H.264, global Alt+Tab/Win, F11 fullscreen).
 
-  blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--hdr] [--public https://tunnel]
-      Start the live desktop host + embedded zero-install browser viewer + BloodHTTP + LAN/Tailscale/WAN QR.
+  blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--hdr] [--public https://tunnel] [--relay host:21116]
+      Start the live desktop host (auto HTTP + TLS 1.3 HTTPS/WSS on the same port) + BloodHTTP + optional self-hosted relay.
 
   blooddesk status [--json]
       Show human- or machine-readable host status (Device ID, IPs, displays, VDD, SYSTEM service).

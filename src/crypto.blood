@@ -302,7 +302,8 @@ pub fn make_nonce_v2(direction: u8, seq: u64) -> [u8; 12] {
     nonce
 }
 
-/// Hardware-accelerated AES-256-GCM transport channel with strict monotonic anti-replay protection.
+/// Hardware-accelerated AES-256-GCM transport channel with strict monotonic TCP anti-replay
+/// and an orthogonal RFC 6479 64-bit sliding window for out-of-order UDP input datagrams.
 pub struct AesGcmChannel {
     priv tx: std.crypto.AesGcmKey
     priv rx: std.crypto.AesGcmKey
@@ -310,6 +311,8 @@ pub struct AesGcmChannel {
     priv rx_dir: u8
     priv tx_seq: u64
     priv rx_next_seq: u64
+    priv udp_rx_max: u64
+    priv udp_rx_mask: u64
 }
 
 pub fn AesGcmChannel.from_keys(keys: SessionKeys, is_host: bool) -> AesGcmChannel fails { CryptoError } {
@@ -324,6 +327,8 @@ pub fn AesGcmChannel.from_keys(keys: SessionKeys, is_host: bool) -> AesGcmChanne
         rx_dir: if is_host { 2 } else { 1 }
         tx_seq: 1
         rx_next_seq: 1
+        udp_rx_max: 0
+        udp_rx_mask: 0
     }
 }
 
@@ -353,4 +358,34 @@ pub fn AesGcmChannel.open(
     let nonce = make_nonce_v2(ch.rx_dir, seq)
     ch.rx.open(nonce, aad, sealed, mut out) catch { _ => fail .AuthFailed }
     ch.rx_next_seq = seq + 1
+}
+
+/// Opens a low-latency UDP input datagram using the disjoint UDP nonce namespace (`rx_dir | 0x80`)
+/// and an RFC 6479 64-bit sliding anti-replay window (handles out-of-order delivery and deduplicates 2x copies).
+pub fn AesGcmChannel.open_udp(
+    mut ch: AesGcmChannel,
+    seq: u64,
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { CryptoError } {
+    if seq == 0 {
+        fail .ReplayDetected { got_seq: 0, min_seq: 1 }
+    }
+    if seq <= ch.udp_rx_max {
+        let diff = ch.udp_rx_max - seq
+        if diff >= 64 || ((ch.udp_rx_mask >> diff) & 1) != 0 {
+            let min_s = if ch.udp_rx_max >= 63 { ch.udp_rx_max - 63 } else { 1 }
+            fail .ReplayDetected { got_seq: seq, min_seq: min_s }
+        }
+    }
+    let nonce = make_nonce_v2(ch.rx_dir | 0x80, seq)
+    ch.rx.open(nonce, aad, sealed, mut out) catch { _ => fail .AuthFailed }
+    if seq > ch.udp_rx_max {
+        let shift = seq - ch.udp_rx_max
+        ch.udp_rx_mask = if shift >= 64 { 1 } else { (ch.udp_rx_mask << shift) | 1 }
+        ch.udp_rx_max = seq
+    } else {
+        ch.udp_rx_mask = ch.udp_rx_mask | (1 << (ch.udp_rx_max - seq))
+    }
 }

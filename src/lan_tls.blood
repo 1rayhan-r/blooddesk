@@ -1,0 +1,377 @@
+namespace blooddesk.lan_tls
+
+// Native zero-dependency pure-Blood TLS 1.3 LAN transport (auto-detects TLS 0x16 vs plain HTTP on port 21118).
+// Unlocks WebCodecs hardware GPU decoding (VideoDecoder), Clipboard API, and TLS 1.3 encryption in LAN browsers
+// without breaking plain http:// tunnels (cloudflared), Android E2EE, or Native Viewers on the same port.
+
+priv const TLS_RECORD_CHUNK: u64 = 16_384
+
+/// Builds an ephemeral self-signed P-256 TLS 1.3 server with an IP SAN matching `lan_ip`.
+pub fn create_lan_tls_server(lan_ip: str) -> Option<tls.TlsServer> needs {
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let rnd = std.sys.Random.bytes(96) catch { std.os.Errno { .. } => return .None }
+    if rnd.len() < 96 { return .None }
+
+    let ca_key: [u8; 32] = [0; 32]
+    let leaf_key: [u8; 32] = [0; 32]
+    let ca_ser: [u8; 16] = [0; 16]
+    let leaf_ser: [u8; 16] = [0; 16]
+    for i in 0..32 {
+        ca_key[i] = rnd[i]
+        leaf_key[i] = rnd[32 + i]
+    }
+    for i in 0..16 {
+        ca_ser[i] = rnd[64 + i]
+        leaf_ser[i] = rnd[80 + i]
+    }
+    // Ensure positive non-zero DER INTEGER serials (RFC 5280 §4.1.2.2).
+    ca_ser[0] = (ca_ser[0] & 0x7f) | 0x01
+    leaf_ser[0] = (leaf_ser[0] & 0x7f) | 0x02
+
+    let wall = std.sys.Clock.wall()
+    let day_ns: i64 = 86_400_000_000_000
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: wall.ns - day_ns }
+        not_after: std.time.Timestamp { ns: wall.ns + 365 * day_ns }
+    }
+
+    let ca_der = match try tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "BloodDesk LAN CA"
+        key: ca_key
+        serial: ca_ser
+        validity
+    }) {
+        .Ok(der) => move der
+        .Err(_) => return .None
+    }
+
+    let host_san = if lan_ip.is_empty() { "127.0.0.1" } else { lan_ip }
+    let leaf_der = match try tls.cert_leaf_p256(host_san, validity, ca_der.view_of(), ca_key, leaf_key, leaf_ser) {
+        .Ok(der) => move der
+        .Err(_) => return .None
+    }
+    let srv_key = match try tls.ServerKey.p256(leaf_key) {
+        .Ok(k) => move k
+        .Err(_) => return .None
+    }
+
+    let chain: Vec<Vec<u8>> = []
+    chain.push(move leaf_der)
+    chain.push(move ca_der)
+
+    let ids: Vec<tls.ServerIdentity> = []
+    ids.push(tls.ServerIdentity {
+        chain: move chain
+        key: move srv_key
+        names: []
+    })
+
+    let alpn: Vec<str> = []
+    alpn.push("http/1.1")
+
+    let cfg = tls.ServerConfig {
+        identities: move ids
+        fallback: .Some(0)
+        alpn: move alpn
+        suites: []
+        groups: []
+    }
+    match try tls.TlsServer.from_config(move cfg) {
+        .Ok(srv) => .Some(move srv)
+        .Err(_) => .None
+    }
+}
+
+/// Unified client connection supporting both plain TCP and pure-Blood TLS 1.3 on the same listener port.
+pub struct Conn {
+    pub fd: std.os.Fd
+    pub is_tls: bool
+    priv sess: Option<tls.Session>
+    priv rx_raw: std.bytes.Bytes
+    priv plain_buf: std.bytes.Bytes
+    priv plain_off: u64
+    priv tx_raw: std.bytes.Bytes
+    pub peer_eof: bool
+}
+
+priv fn raw_send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sent: u64 = 0
+    let retries: u32 = 0
+    while sent < tx.len() {
+        let step = try std.sys.Net.send_from(fd, tx, sent)
+        match step {
+            .Ok(n) => {
+                if n == 0 { return false }
+                sent += n
+                retries = 0
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock && retries < 2000 {
+                    retries += 1
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn raw_send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    raw_send_bytes(fd, tx)
+}
+
+priv fn flush_tls_tx(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if tx.len() == 0 { return true }
+    let ok = raw_send_bytes(fd, tx)
+    tx.clear()
+    ok
+}
+
+/// Wraps an already-accepted TCP socket without TLS (plain HTTP / relay fallback).
+pub fn Conn.plain(move fd: std.os.Fd) -> Conn {
+    Conn {
+        fd: move fd
+        is_tls: false
+        sess: .None
+        rx_raw: std.bytes.Bytes.with_capacity(0)
+        plain_buf: std.bytes.Bytes.with_capacity(0)
+        plain_off: 0
+        tx_raw: std.bytes.Bytes.with_capacity(0)
+        peer_eof: false
+    }
+}
+
+/// Auto-detects TLS 1.3 (`first_byte == 0x16`) vs plain HTTP on an accepted TCP socket.
+/// Performs the full TLS 1.3 handshake inline when a TLS ClientHello is detected.
+pub fn Conn.accept_with_tls(
+    move fd: std.os.Fd,
+    srv: tls.TlsServer,
+) -> Option<Conn> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let first = std.bytes.Bytes.with_capacity(4096)
+    let got = std.sys.Net.recv_upto(fd, mut first, 4096) catch {
+        std.sys.IoError { .. } => 0
+    }
+    if got == 0 {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+
+    if first.byte(0) != 0x16 {
+        return .Some(Conn {
+            fd: move fd
+            is_tls: false
+            sess: .None
+            rx_raw: std.bytes.Bytes.with_capacity(0)
+            plain_buf: move first
+            plain_off: 0
+            tx_raw: std.bytes.Bytes.with_capacity(0)
+            peer_eof: false
+        })
+    }
+
+    let rnd = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = rnd[i] }
+
+    let hs = srv.handshake(seed)
+    let rx_raw = move first
+    let tx_raw = std.bytes.Bytes.with_capacity(4096)
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+
+    let step_n: u32 = 0
+    while step_n < 32 {
+        step_n += 1
+        let res = try hs.step(mut rx_raw, mut tx_raw)
+        match move res {
+            .Ok(.Established { session, .. }) => {
+                if !flush_tls_tx(fd, mut tx_raw) {
+                    session.abort()
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                return .Some(Conn {
+                    fd: move fd
+                    is_tls: true
+                    sess: .Some(move session)
+                    rx_raw: move rx_raw
+                    plain_buf: std.bytes.Bytes.with_capacity(8192)
+                    plain_off: 0
+                    tx_raw: move tx_raw
+                    peer_eof: false
+                })
+            }
+            .Ok(.NeedMore { hs: next_hs }) => {
+                if !flush_tls_tx(fd, mut tx_raw) {
+                    let _ = next_hs.abort()
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                tmp.clear()
+                let more = std.sys.Net.recv_upto(fd, mut tmp, 4096) catch {
+                    std.sys.IoError { .. } => 0
+                }
+                if more == 0 {
+                    let _ = next_hs.abort()
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                rx_raw.push_bytes(tmp.view_of())
+                hs = move next_hs
+            }
+            .Err(_) => {
+                let _ = flush_tls_tx(fd, mut tx_raw)
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+        }
+    }
+    let _ = hs.abort()
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+priv fn drain_plain_buf(mut c: Conn, mut dst: std.bytes.Bytes, max: u64) -> u64 {
+    let avail = c.plain_buf.len() - c.plain_off
+    if avail == 0 || max == 0 { return 0 }
+    let take = if avail < max { avail } else { max }
+    let end = c.plain_off + take
+    dst.push_bytes(c.plain_buf.view_of()[c.plain_off..end])
+    c.plain_off = end
+    if c.plain_off >= c.plain_buf.len() {
+        c.plain_buf.clear()
+        c.plain_off = 0
+    }
+    take
+}
+
+/// Reads up to `max` decrypted bytes into `dst`. Propagates `WouldBlock` cleanly in non-blocking mode.
+pub fn Conn.recv_upto(
+    mut c: Conn,
+    mut dst: std.bytes.Bytes,
+    max: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if c.plain_off < c.plain_buf.len() {
+        return drain_plain_buf(mut c, mut dst, max)
+    }
+    if !c.is_tls {
+        return std.sys.Net.recv_upto(c.fd, mut dst, max)?
+    }
+    if c.peer_eof { return 0 }
+
+    let tmp = std.bytes.Bytes.with_capacity(16_384)
+    while true {
+        // First decrypt any complete TLS 1.3 record(s) already sitting in `rx_raw`.
+        let need_more_wire = false
+        while !need_more_wire && c.plain_buf.len() == c.plain_off {
+            match move c.sess {
+                .Some(s) => {
+                    let open_r = try s.open(mut c.rx_raw, mut c.plain_buf, mut c.tx_raw)
+                    c.sess = .Some(move s)
+                    if c.tx_raw.len() > 0 {
+                        let _ = flush_tls_tx(c.fd, mut c.tx_raw)
+                    }
+                    match open_r {
+                        .Ok(.Data) => {}
+                        .Ok(.Handled) => {}
+                        .Ok(.NeedMore) => { need_more_wire = true }
+                        .Ok(.PeerClosed) => {
+                            c.peer_eof = true
+                            return 0
+                        }
+                        .Err(_) => {
+                            c.peer_eof = true
+                            return 0
+                        }
+                    }
+                }
+                .None => {
+                    c.sess = .None
+                    c.peer_eof = true
+                    return 0
+                }
+            }
+        }
+        if c.plain_off < c.plain_buf.len() {
+            return drain_plain_buf(mut c, mut dst, max)
+        }
+
+        // Read more encrypted bytes from the TCP socket (propagates WouldBlock when non-blocking).
+        tmp.clear()
+        let got = std.sys.Net.recv_upto(c.fd, mut tmp, 16_384)?
+        if got == 0 {
+            match move c.sess {
+                .Some(s) => {
+                    s.mark_failed()
+                    c.sess = .Some(move s)
+                }
+                .None => { c.sess = .None }
+            }
+            c.peer_eof = true
+            return 0
+        }
+        c.rx_raw.push_bytes(tmp.view_of())
+    }
+    0
+}
+
+/// Sends all bytes of `data` over plain TCP or TLS 1.3 records.
+pub fn Conn.send_all(mut c: Conn, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if data.len == 0 { return true }
+    if !c.is_tls {
+        return raw_send_all(c.fd, data)
+    }
+    let off: u64 = 0
+    while off < data.len {
+        let rem = data.len - off
+        let chunk_len = if rem > TLS_RECORD_CHUNK { TLS_RECORD_CHUNK } else { rem }
+        let chunk = data[off..(off + chunk_len)]
+        let need_cap = tls.sealed_len(chunk_len)
+        c.tx_raw.clear()
+        if c.tx_raw.cap() < need_cap {
+            c.tx_raw = std.bytes.Bytes.with_capacity(need_cap + 64)
+        }
+        let sealed_ok = match move c.sess {
+            .Some(s) => {
+                let r = s.seal(chunk, mut c.tx_raw)
+                c.sess = .Some(move s)
+                r is .Ok(_)
+            }
+            .None => {
+                c.sess = .None
+                false
+            }
+        }
+        if !sealed_ok { return false }
+        if !flush_tls_tx(c.fd, mut c.tx_raw) { return false }
+        off += chunk_len
+    }
+    true
+}
+
+/// Cleanly closes the TLS 1.3 session (sending `close_notify` when alive) and underlying TCP socket.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Clock } {
+    match move c.sess {
+        .Some(s) => {
+            if !c.peer_eof {
+                c.tx_raw.clear()
+                s.close_notify(mut c.tx_raw)
+                let _ = flush_tls_tx(c.fd, mut c.tx_raw)
+            } else {
+                s.abort()
+            }
+        }
+        .None => {}
+    }
+    std.sys.Net.close_quiet(move c.fd)
+}

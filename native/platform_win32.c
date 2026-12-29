@@ -195,30 +195,107 @@ static int dxgi_try_init(void) {
 
     D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
     D3D_FEATURE_LEVEL got_level;
+    RECT want_mr;
+    active_mon_rect(&want_mr);
+
+    // Enumerate ALL DXGI hardware adapters & outputs so hybrid-GPU laptops (Intel/AMD iGPU + NVIDIA dGPU)
+    // bind D3D11 to the exact adapter driving the active monitor instead of falling back to GDI!
+    IDXGIAdapter1 *chosen_adapter = NULL;
+    IDXGIOutput   *chosen_output  = NULL;
+    IDXGIAdapter1 *fallback_adapter = NULL;
+    IDXGIOutput   *fallback_output  = NULL;
+    int attached_seen = 0;
+
+    IDXGIFactory1 *factory = NULL;
+    if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)) && factory) {
+        for (UINT ai = 0; !chosen_output; ai++) {
+            IDXGIAdapter1 *adp = NULL;
+            if (IDXGIFactory1_EnumAdapters1(factory, ai, &adp) == DXGI_ERROR_NOT_FOUND || !adp) break;
+            DXGI_ADAPTER_DESC1 adesc;
+            memset(&adesc, 0, sizeof(adesc));
+            IDXGIAdapter1_GetDesc1(adp, &adesc);
+            if (adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+                IDXGIAdapter1_Release(adp);
+                continue;
+            }
+            for (UINT oi = 0; !chosen_output; oi++) {
+                IDXGIOutput *out = NULL;
+                if (IDXGIAdapter1_EnumOutputs(adp, oi, &out) == DXGI_ERROR_NOT_FOUND || !out) break;
+                DXGI_OUTPUT_DESC odesc;
+                memset(&odesc, 0, sizeof(odesc));
+                if (SUCCEEDED(IDXGIOutput_GetDesc(out, &odesc)) && odesc.AttachedToDesktop) {
+                    int rect_match = (odesc.DesktopCoordinates.left == want_mr.left &&
+                                      odesc.DesktopCoordinates.top == want_mr.top &&
+                                      odesc.DesktopCoordinates.right == want_mr.right &&
+                                      odesc.DesktopCoordinates.bottom == want_mr.bottom);
+                    if (rect_match) {
+                        IDXGIAdapter1_AddRef(adp);
+                        chosen_adapter = adp;
+                        chosen_output = out;
+                        break;
+                    }
+                    if (!fallback_output || attached_seen == g_mon_idx) {
+                        if (fallback_output) IDXGIOutput_Release(fallback_output);
+                        if (fallback_adapter) IDXGIAdapter1_Release(fallback_adapter);
+                        IDXGIAdapter1_AddRef(adp);
+                        IDXGIOutput_AddRef(out);
+                        fallback_adapter = adp;
+                        fallback_output = out;
+                    }
+                    attached_seen++;
+                }
+                IDXGIOutput_Release(out);
+            }
+            IDXGIAdapter1_Release(adp);
+        }
+        IDXGIFactory1_Release(factory);
+    }
+
+    if (!chosen_output && fallback_output) {
+        chosen_adapter = fallback_adapter;
+        chosen_output = fallback_output;
+        fallback_adapter = NULL;
+        fallback_output = NULL;
+    }
+    if (fallback_output) IDXGIOutput_Release(fallback_output);
+    if (fallback_adapter) IDXGIAdapter1_Release(fallback_adapter);
+
     // Host capture runs on a single thread; SINGLETHREADED avoids D3D11 immediate-context mutex per frame.
-    HRESULT hr = D3D11CreateDevice(
-        NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_SINGLETHREADED,
-        levels, 2, D3D11_SDK_VERSION,
-        &g_d3d_dev, &got_level, &g_d3d_ctx);
+    HRESULT hr;
+    if (chosen_adapter && chosen_output) {
+        hr = D3D11CreateDevice(
+            (IDXGIAdapter *)chosen_adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, D3D11_CREATE_DEVICE_SINGLETHREADED,
+            levels, 2, D3D11_SDK_VERSION,
+            &g_d3d_dev, &got_level, &g_d3d_ctx);
+        IDXGIAdapter1_Release(chosen_adapter);
+        chosen_adapter = NULL;
+    } else {
+        if (chosen_adapter) { IDXGIAdapter1_Release(chosen_adapter); chosen_adapter = NULL; }
+        hr = D3D11CreateDevice(
+            NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_SINGLETHREADED,
+            levels, 2, D3D11_SDK_VERSION,
+            &g_d3d_dev, &got_level, &g_d3d_ctx);
+    }
     if (FAILED(hr) || !g_d3d_dev || !g_d3d_ctx) {
+        if (chosen_output) IDXGIOutput_Release(chosen_output);
         dxgi_shutdown();
         return 0;
     }
 
-    IDXGIDevice *dxgi_dev = NULL;
-    hr = ID3D11Device_QueryInterface(g_d3d_dev, &IID_IDXGIDevice, (void **)&dxgi_dev);
-    if (FAILED(hr) || !dxgi_dev) { dxgi_shutdown(); return 0; }
-
-    IDXGIAdapter *adapter = NULL;
-    hr = IDXGIDevice_GetAdapter(dxgi_dev, &adapter);
-    IDXGIDevice_Release(dxgi_dev);
-    if (FAILED(hr) || !adapter) { dxgi_shutdown(); return 0; }
-
-    IDXGIOutput *output = NULL;
-    hr = IDXGIAdapter_EnumOutputs(adapter, (UINT)g_mon_idx, &output);
-    if (FAILED(hr) || !output) hr = IDXGIAdapter_EnumOutputs(adapter, 0, &output);
-    IDXGIAdapter_Release(adapter);
-    if (FAILED(hr) || !output) { dxgi_shutdown(); return 0; }
+    IDXGIOutput *output = chosen_output;
+    if (!output) {
+        IDXGIDevice *dxgi_dev = NULL;
+        hr = ID3D11Device_QueryInterface(g_d3d_dev, &IID_IDXGIDevice, (void **)&dxgi_dev);
+        if (FAILED(hr) || !dxgi_dev) { dxgi_shutdown(); return 0; }
+        IDXGIAdapter *adapter = NULL;
+        hr = IDXGIDevice_GetAdapter(dxgi_dev, &adapter);
+        IDXGIDevice_Release(dxgi_dev);
+        if (FAILED(hr) || !adapter) { dxgi_shutdown(); return 0; }
+        hr = IDXGIAdapter_EnumOutputs(adapter, (UINT)g_mon_idx, &output);
+        if (FAILED(hr) || !output) hr = IDXGIAdapter_EnumOutputs(adapter, 0, &output);
+        IDXGIAdapter_Release(adapter);
+        if (FAILED(hr) || !output) { dxgi_shutdown(); return 0; }
+    }
 
     IDXGIOutput1 *output1 = NULL;
     hr = IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput1, (void **)&output1);

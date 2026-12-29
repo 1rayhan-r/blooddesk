@@ -3,16 +3,16 @@
 </p>
 
 <p align="center">
-  <strong>Control your PC from any browser or phone — fast, private, and ridiculously light.</strong><br/>
-  Pure-Blood <strong>BloodRTC</strong> (<strong>H.265/HEVC · 10-bit HDR10 · H.264</strong> + <strong>TWCC</strong> + <strong>2D FlexFEC-03</strong>) &amp; <strong>1,455 MiB/s BloodHTTP</strong> in a single <code>1.24 MiB</code> binary, with <strong>1-click in-app auto-updates</strong>, native <strong>Windows &amp; Linux GUIs</strong>, and a <code>173 KB</code> Android app — in <strong>8 languages</strong>.
+  <strong>Control your PC from any browser, desktop, or phone — fast, private, and ridiculously light.</strong><br/>
+  Pure-Blood <strong>BloodRTC</strong> (<strong>H.265/HEVC · 10-bit HDR10 · H.264</strong> + <strong>TWCC</strong> + <strong>2D FlexFEC-03</strong>), <strong>native TLS 1.3 LAN HTTPS/WSS</strong>, <strong>&lt;1 ms native GPU PC viewer</strong> (<code>blooddesk view</code>), <strong>1,455 MiB/s BloodHTTP</strong>, and encrypted <strong>UDP input</strong> in a single <code>1.56 MiB</code> binary, with <strong>1-click auto-updates</strong>, native <strong>Windows &amp; Linux GUIs</strong>, and a <code>185 KB</code> Android app — in <strong>8 languages</strong>.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.1.0/blooddesk-windows-x86_64.exe"><img src="https://img.shields.io/badge/Windows-1.24_MiB-d9143a?style=for-the-badge" alt="Download Windows" /></a>
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.1.0/blooddesk-linux-amd64.deb"><img src="https://img.shields.io/badge/Linux_GUI_+.deb_+.pkg-1.05_MiB-111319?style=for-the-badge" alt="Download Linux" /></a>
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.1.0/blooddesk-android.apk"><img src="https://img.shields.io/badge/Android_APK-173_KB-111319?style=for-the-badge" alt="Download Android APK" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.0/blooddesk-windows-x86_64.exe"><img src="https://img.shields.io/badge/Windows-1.56_MiB-d9143a?style=for-the-badge" alt="Download Windows" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.0/blooddesk-linux-amd64.deb"><img src="https://img.shields.io/badge/Linux_GUI_+.deb_+.pkg-x86__64-111319?style=for-the-badge" alt="Download Linux" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.0/blooddesk-android.apk"><img src="https://img.shields.io/badge/Android_APK-185_KB-111319?style=for-the-badge" alt="Download Android APK" /></a>
   <img src="https://img.shields.io/badge/macOS-Coming_Soon-1a1c24?style=for-the-badge" alt="macOS Coming Soon" />
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/Release-v3.1.0-111319?style=for-the-badge" alt="Release v3.1.0" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/tag/v3.3.0"><img src="https://img.shields.io/badge/Release-v3.3.0-111319?style=for-the-badge" alt="Release v3.3.0" /></a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 | 1. Open on your PC | 2. Scan QR or Open Link | 3. Control Anything |
 | :--- | :--- | :--- |
-| Run [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.1.0/blooddesk-windows-x86_64.exe) or install the Linux [`.deb`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.1.0/blooddesk-linux-amd64.deb) / [Arch `.pkg.tar.zst`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.1.0/blooddesk-linux-x86_64.pkg.tar.zst) (native darkroom GUI included). | Open the link in **any browser** (zero install, automatic **BloodRTC WebRTC** over UDP) or scan the QR with the `173 KB` [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.1.0/blooddesk-android.apk). | **60/120 FPS** `3440×1440` (`H.265` &amp; `HDR10`), **1,455 MiB/s** file transfer (`BloodHTTP`), Lock-Screen/UAC `SYSTEM` service, Wake-on-LAN, Auto Screen-Match, WASAPI audio, clipboard sync, mobile **radial wheel + WASD pad**, and **1-click updates** inside the app. |
+| Run [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.0/blooddesk-windows-x86_64.exe) or install the Linux [`.deb`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.0/blooddesk-linux-amd64.deb) / [Arch `.pkg.tar.zst`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.0/blooddesk-linux-x86_64.pkg.tar.zst) (native darkroom GUI + GPU viewer included). | Connect via **native GPU PC viewer** (`blooddesk view`, `<1 ms` decode), **any browser** (auto **TLS 1.3 HTTPS/WSS** + **BloodRTC WebRTC** on port `21118`), or the `185 KB` [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.3.0/blooddesk-android.apk). | **60/120 FPS** `3440×1440` (`H.265` &amp; `HDR10`), **1,455 MiB/s** file transfer (`BloodHTTP`), encrypted **UDP mouse/keyboard**, Lock-Screen/UAC `SYSTEM` service, Wake-on-LAN, Auto Screen-Match, WASAPI audio, clipboard sync, mobile **radial wheel + WASD pad**, and **1-click updates**. |
 
 > **AI Agent Install:** Point any coding agent at [`SKILL.md`](SKILL.md) (`Read https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/SKILL.md`) or inspect live host JSON with `blooddesk status --json`.
 
@@ -49,8 +49,13 @@ Measured back-to-back on the **same Windows x64 PC** (`RTX 5080`, `3440×1440`),
 - **240 ms · 1.5% loss + `±10 ms` jitter:** BloodDesk **`58.9 fps · 0 frz · max 66.6 ms`** vs TailRemote `11.8 fps · 30 frz · max 1,890.9 ms`.
 - **240 ms · 2.0% loss + `±12 ms` jitter:** BloodDesk Edge `H.264` **`59.7 fps · 0 frz · max 42.4 ms`** / Chrome `H.265` **`53.5 fps · 1 frz`** vs TailRemote `3.3 fps · 20 frz · max 4,782.1 ms`.
 - **256 MiB Streaming File Transfer (`BloodHTTP`, up to `4 GiB`, SHA-256 verified):** **`975.4 MiB/s` upload** (`0.262 s`) · **`1,455.1 MiB/s` download** (`0.176 s`) vs TailHTTP `715 MiB/s`.
+- **Processing &amp; Network Latency (`RTX 5080`, `3440×1440`):**
+  - **Host capture + GPU encode:** `~1.51 ms` (`720p`) / `~4.46 ms` (`1440p`) via multi-adapter DXGI + Media Foundation hardware H.264/H.265.
+  - **Native Windows GPU viewer decode + present (`blooddesk view`):** **`0.40 ms` avg** (`405 µs`, `119 FPS` on `3440×1440` via zero-copy D3D11/DXVA flip-model).
+  - **Live 4G / WAN tunnel (`trycloudflare.com`):** `~42–57 ms` RTT (`58–61 FPS`).
+  - **Lossy WAN repair:** `2D FlexFEC-03` recovers 1–3 packet drops in `0 ms` extra RTT; native PC viewer &amp; Android send encrypted mouse/keyboard over `BDU1` UDP (2× deduplicated clicks/keys, zero TCP head-of-line blocking). *(No external high-speed camera glass-to-glass test yet.)*
 - **Memory (`3440×1440`):** Idle headless **`0.30 MB` RSS** (`3.46 MB` priv) · Win32 GUI `6.77 MB` RSS vs TailRemote `55.2 MB` RSS (`27–36 MB` priv). Active streaming: `~108 MB` RSS in both (dominated by NVIDIA D3D11/NVENC DLLs; BloodDesk reclaims to `0.38 MB` on disconnect).
-- **Honest trade-offs:** 2D `FlexFEC-03` uses `1.2–2.7 MB/s` under active loss to eliminate freezes; **macOS host is Coming Soon** (experimental source lives in `native/platform_macos.c`); audio uses E2EE WebSocket `IMA-ADPCM` (not WebRTC Opus yet); CI-built binaries are unsigned (no paid EV Authenticode cert).
+- **Honest trade-offs:** 2D `FlexFEC-03` uses `1.2–2.7 MB/s` under active loss to eliminate freezes; **macOS host is Coming Soon** (experimental source lives in `native/platform_macos.c`); audio uses E2EE WebSocket `IMA-ADPCM` (not WebRTC Opus yet); browser input still uses WebSocket while native PC &amp; Android viewers use encrypted UDP input; CI-built binaries are unsigned (no paid EV Authenticode cert).
 
 </details>
 
@@ -81,12 +86,12 @@ Standard WebRTC remote desktops rely on **RFC 4588 `RTX` (NACK retransmissions)*
 
 <br/>
 
-- **Core engine ([`src/`](src/))** — Written in [**Blood**](https://blood-lang.org): `BloodRTC` (`H.265/HDR10/H.264` + `TWCC` + 2D `FlexFEC-03` + `RTX`), `BloodHTTP` (`4 GiB` streaming files), `BDU1` UDP + Cauchy GF(256) RS-FEC, `BDK1` wire protocol, X25519 + AES-256-GCM E2EE, 64×64 dirty-tile &amp; JPEG fallbacks, embedded HTML5 viewer, and unified Rendezvous + Relay (`blooddesk server`).
+- **Core engine ([`src/`](src/))** — Written in [**Blood `0.0.26`**](https://blood-lang.org): `BloodRTC` (`H.265/HDR10/H.264` + `TWCC` + 2D `FlexFEC-03` + `RTX`), pure-Blood **TLS 1.3 LAN HTTPS/WSS** ([`src/lan_tls.blood`](src/lan_tls.blood), auto-detected on port `21118`), `BloodHTTP` (`4 GiB` streaming files), `BDU1` UDP Cauchy RS-FEC + encrypted zero-HoL UDP input, `BDK1` wire protocol, X25519 + AES-256-GCM E2EE, 64×64 dirty-tile &amp; JPEG fallbacks, embedded HTML5 viewer, and multi-session Rendezvous + Relay (`blooddesk server`).
 - **Native OS / GPU / Audio / UI ([`native/`](native/))** — Zero-dependency C11:
-  - **Windows:** Multi-monitor DXGI + GDI fallback, SSE2 `NV12`/`P010` MF GPU encoder, `LocalSystem` Lock-Screen/UAC service (`SendSAS` + `OpenInputDesktop`), Wake-on-LAN, Auto Screen-Match, WASAPI loopback audio, PS/2 scancodes, and pure Win32 darkroom GUI with **1-click self-update**.
-  - **Linux:** Native zero-dependency C11 X11/XWayland darkroom GUI ([`native/gui_linux.c`](native/gui_linux.c), live QR, 8 languages, **1-click self-update**, verified under `Xvfb`), X11 MIT-SHM + Wayland `grim`, `/dev/uinput` + XTest, VA-API/x265/x264/HDR10, Hyprland/Sway/`xrandr`, `systemd --user`, and `.deb` / Arch `.pkg.tar.zst`.
+  - **Windows:** Multi-GPU/Optimus DXGI (`IDXGIFactory1::EnumAdapters1`) + `CAPTUREBLT` GDI fallback, SSE2 `NV12`/`P010` MF GPU encoder, **zero-copy D3D11+DXVA native GPU viewer** ([`native/viewer_win32.c`](native/viewer_win32.c), `0.40 ms` decode+present, global `Alt+Tab`/`Win`), `LocalSystem` Lock-Screen/UAC service, Wake-on-LAN, Auto Screen-Match, WASAPI loopback audio, PS/2 scancodes, and pure Win32 darkroom GUI with **1-click self-update**.
+  - **Linux:** Native zero-dependency C11 X11/XWayland darkroom GUI ([`native/gui_linux.c`](native/gui_linux.c)) + native X11 viewer ([`native/viewer_linux.c`](native/viewer_linux.c)), X11 MIT-SHM + Wayland `grim`, `/dev/uinput` + XTest, VA-API/x265/x264/HDR10, Hyprland/Sway/`xrandr`, `systemd --user`, and `.deb` / Arch `.pkg.tar.zst`.
   - **macOS:** *Coming soon* (experimental Apple Silicon `CoreGraphics` + `VideoToolbox` + `Security.framework` source in [`native/platform_macos.c`](native/platform_macos.c)).
-- **Android Client ([`android/`](android/))** — Pure Java (`173 KB` APK, zero Gradle/AndroidX), hardware `MediaCodec` H.264, Cauchy GF(256) RS-FEC UDP, `Camera2` + stripped ZXing QR scanner, radial wheel, holdable WASD game pad, and **1-click in-app APK auto-updater**.
+- **Android Client ([`android/`](android/))** — Pure Java (`185 KB` APK, zero Gradle/AndroidX), hardware `MediaCodec` H.264, Cauchy GF(256) RS-FEC UDP + encrypted UDP input, `BloodHTTP` direct file/photo upload, `Camera2` + stripped ZXing QR scanner, radial wheel, holdable WASD game pad, and **1-click in-app APK auto-updater**.
 
 </details>
 
@@ -99,8 +104,12 @@ Standard WebRTC remote desktops rely on **RFC 4588 `RTX` (NACK retransmissions)*
 # Launch native desktop GUI (Windows Win32 or Linux X11/XWayland)
 ./blooddesk ui
 
-# Start headless 60/120 FPS host (optional --hdr for 10-bit HEVC Main10 HDR10)
+# Connect PC-to-PC with the native <1 ms GPU viewer (F11 fullscreen, global Alt+Tab/Win)
+./blooddesk view <code|url|host:21118> --pin 482917
+
+# Start headless 60/120 FPS host (auto HTTP + TLS 1.3 HTTPS/WSS on port 21118; optional --hdr / --relay)
 ./blooddesk host --fps 60 --hdr --password "YourPermanentPassword"
+./blooddesk host --fps 60 --relay your-vps:21116
 
 # Install Windows SYSTEM service (Lock Screen & UAC) or Linux systemd --user service
 ./blooddesk service install
@@ -115,16 +124,16 @@ Standard WebRTC remote desktops rely on **RFC 4588 `RTX` (NACK retransmissions)*
 ./blooddesk display resize --monitor 0 --width 1920 --height 1080 --hz 60
 ./blooddesk display add --width 1920 --height 1080 --hz 60
 
-# Self-hosted Rendezvous + Relay server & microbenchmarks
+# Multi-session self-hosted Rendezvous + Relay server & microbenchmarks
 ./blooddesk server --port 21116
 ./blooddesk bench
 
-# Build & test from source (44/44 Blood tests + 0 lint findings)
+# Build & test from source on Blood 0.0.26 (47/47 Blood tests + 0 lint findings)
 blood check --all-errors && blood lint && blood test && blood build --release --opt z --lto thin -o blooddesk
 ```
 
 ```powershell
-# Build & sign the 173 KB Android APK (also built automatically in GitHub Actions)
+# Build & sign the 185 KB Android APK (also built automatically in GitHub Actions)
 powershell -ExecutionPolicy Bypass -File android/build.ps1
 ```
 
@@ -133,5 +142,5 @@ powershell -ExecutionPolicy Bypass -File android/build.ps1
 <br/>
 
 <p align="center">
-  <sub>All release binaries are built directly by GitHub Actions CI (`44/44` Blood tests + Linux Xvfb GUI smoke test + Android `BdkSelfTest`). Blood is early pre-alpha with unaudited crypto — use over trusted networks or with strong unattended passwords. MIT © <a href="https://github.com/Dafenxz0">Dafenxz0</a> · QR decode via Apache-2.0 <a href="https://github.com/zxing/zxing">ZXing Core</a>.</sub>
+  <sub>All release binaries are built directly by GitHub Actions CI on pinned Blood `0.0.26` (`47/47` Blood tests + Linux Xvfb GUI smoke test + Android `BdkSelfTest`). Blood is early pre-alpha with unaudited crypto — use over trusted networks or with strong unattended passwords. MIT © <a href="https://github.com/Dafenxz0">Dafenxz0</a> · QR decode via Apache-2.0 <a href="https://github.com/zxing/zxing">ZXing Core</a>.</sub>
 </p>

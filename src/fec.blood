@@ -18,6 +18,7 @@ pub const UDP_KIND_HELLO: u8 = 0
 pub const UDP_KIND_SHARD: u8 = 1
 pub const UDP_KIND_ACK: u8 = 2
 pub const UDP_KIND_KEY_REQ: u8 = 3
+pub const UDP_KIND_INPUT: u8 = 4
 
 /// GF(2^8) finite-field lookup tables (primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 = 0x11D).
 pub struct Gf256 {

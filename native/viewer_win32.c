@@ -323,6 +323,7 @@ typedef struct {
     BCRYPT_KEY_HANDLE hTx;
     BCRYPT_KEY_HANDLE hRx;
     uint64_t tx_seq;
+    uint64_t udp_tx_seq;
     uint64_t rx_max_seq;
     uint64_t rx_bitmap;
     int active;
@@ -343,6 +344,7 @@ static int gcm_init(AesGcmCtx *ctx, const uint8_t c2h[32], const uint8_t h2c[32]
     if (BCryptGenerateSymmetricKey(ctx->hAlg, &ctx->hTx, NULL, 0, (PUCHAR)c2h, 32, 0) != 0) { gcm_close(ctx); return -3; }
     if (BCryptGenerateSymmetricKey(ctx->hAlg, &ctx->hRx, NULL, 0, (PUCHAR)h2c, 32, 0) != 0) { gcm_close(ctx); return -4; }
     ctx->tx_seq = 1;
+    ctx->udp_tx_seq = 1;
     ctx->rx_max_seq = 0;
     ctx->rx_bitmap = 0;
     ctx->active = 1;
@@ -361,6 +363,28 @@ static int gcm_seal(AesGcmCtx *ctx, const uint8_t *pt, size_t pt_len, uint8_t *o
     BCRYPT_INIT_AUTH_MODE_INFO(info);
     info.pbNonce = nonce; info.cbNonce = 12;
     info.pbAuthData = (PUCHAR)aad; info.cbAuthData = 4;
+    info.pbTag = tag; info.cbTag = 16;
+
+    ULONG out_len = 0;
+    NTSTATUS st = BCryptEncrypt(ctx->hTx, (PUCHAR)pt, (ULONG)pt_len, &info, NULL, 0, out, (ULONG)pt_len, &out_len, 0);
+    if (st != 0) return -2;
+    memcpy(out + out_len, tag, 16);
+    if (seq_out) *seq_out = sq;
+    return (int)(out_len + 16);
+}
+
+static int gcm_seal_udp(AesGcmCtx *ctx, const uint8_t *pt, size_t pt_len, uint8_t *out, uint64_t *seq_out) {
+    if (!ctx->active) return -1;
+    uint64_t sq = ctx->udp_tx_seq++;
+    uint8_t nonce[12] = {'B','D','2', 0x82u}; // client->host UDP input dir = 2 | 0x80
+    wr_u64le(nonce + 4, sq);
+    static const uint8_t aad[6] = {'B','D','U','-','I','N'};
+    uint8_t tag[16] = {0};
+
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = nonce; info.cbNonce = 12;
+    info.pbAuthData = (PUCHAR)aad; info.cbAuthData = 6;
     info.pbTag = tag; info.cbTag = 16;
 
     ULONG out_len = 0;
@@ -1123,6 +1147,35 @@ static int vw_send_bdk(uint8_t kind, uint8_t flags, const uint8_t *pl, size_t pl
     if (plen > 0 && pl) memcpy(inner + 16, pl, plen);
 
     int rc = -1;
+    int is_udp_input = (kind == BD_KIND_MOUSE_MOVE || kind == BD_KIND_MOUSE_BUTTON ||
+                        kind == BD_KIND_MOUSE_WHEEL || kind == BD_KIND_KEY_EVENT);
+    if (is_udp_input && g_vw.udp_active && g_vw.udp_sock != INVALID_SOCKET && g_vw.gcm.active && in_len <= 128) {
+        uint8_t upkt[192];
+        uint64_t useq = 0;
+        int slen = gcm_seal_udp(&g_vw.gcm, inner, in_len, upkt + 16, &useq);
+        if (slen > 0 && (size_t)(16 + slen) <= sizeof(upkt)) {
+            upkt[0]='B'; upkt[1]='D'; upkt[2]='U'; upkt[3]='1';
+            wr_u32le(upkt + 4, g_vw.udp_token);
+            upkt[8] = 4; // UDP_KIND_INPUT
+            upkt[9] = 0;
+            wr_u16le(upkt + 10, (uint16_t)slen);
+            wr_u32le(upkt + 12, (uint32_t)useq);
+            int copies = (kind == BD_KIND_MOUSE_BUTTON || kind == BD_KIND_KEY_EVENT) ? 2 : 1;
+            int sent = 0;
+            for (int c = 0; c < copies; c++) {
+                if (sendto(g_vw.udp_sock, (const char *)upkt, 16 + slen, 0,
+                        (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst)) > 0) {
+                    sent = 1;
+                }
+            }
+            if (sent) {
+                rc = 0;
+                LeaveCriticalSection(&g_vw.tx_cs);
+                if (inner != stack_inner) free(inner);
+                return rc;
+            }
+        }
+    }
     if (g_vw.hWs && g_vw.running) {
         if (g_vw.gcm.active && kind != BD_KIND_AUTH_PROOF) {
             size_t out_need = 16 + in_len + 16;
