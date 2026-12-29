@@ -211,6 +211,12 @@ priv struct PendingRelay {
     pub created_ns: u64
 }
 
+priv struct PendingCtrl {
+    pub fd: std.os.Fd
+    pub buf: std.bytes.Bytes
+    pub deadline_ns: u64
+}
+
 priv struct ActiveBridge {
     pub a: std.os.Fd
     pub b: std.os.Fd
@@ -218,11 +224,57 @@ priv struct ActiveBridge {
     pub bytes: u64
 }
 
+priv const RELAY_CTRL_DEADLINE_NS: u64 = 2_000_000_000
 priv const RELAY_PENDING_TTL_NS: u64 = 30_000_000_000
 priv const RELAY_IDLE_TTL_NS: u64 = 60_000_000_000
 priv const MAX_RELAY_BRIDGES: u64 = 16
+priv const MAX_RELAY_CTRL_PENDING: u64 = 32
+priv const MAX_RELAY_CTRL_PAYLOAD: u64 = 65_536
+
+/// Resolves an `ip:port` or `hostname:port` string (including `localhost:port` and DNS names) into a `SocketAddr`.
+pub fn resolve_socket_addr(raw: str) -> Option<std.sys.SocketAddr> needs { blooddesk.platform.DeskPlatform } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    match try std.sys.SocketAddr.parse(trimmed) {
+        .Ok(sa) => return .Some(sa)
+        .Err(_) => {}
+    }
+    let colon_opt: Option<u64> = {
+        let found: Option<u64> = .None
+        for i in 0..trimmed.len() {
+            if trimmed.byte(i) == ':' { found = .Some(i) }
+        }
+        found
+    }
+    let colon = match colon_opt {
+        .Some(idx) => idx
+        .None => return .None
+    }
+    let host = trimmed[0..colon].trim()
+    let port_str = trimmed[(colon + 1)..trimmed.len()].trim()
+    if host.is_empty() || !valid_optional_port(port_str) { return .None }
+    if ascii_eq_ignore_case(host, "localhost") {
+        let local_s = "127.0.0.1:$port_str"
+        return match try std.sys.SocketAddr.parse(local_s) {
+            .Ok(sa) => .Some(sa)
+            .Err(_) => .None
+        }
+    }
+    match blooddesk.platform.DeskPlatform.resolve_ipv4(host) {
+        .Some(ip4) => {
+            let ip_s = "${ip4[0]}.${ip4[1]}.${ip4[2]}.${ip4[3]}:$port_str"
+            match try std.sys.SocketAddr.parse(ip_s) {
+                .Ok(sa) => .Some(sa)
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+}
 
 /// Runs the unified Rendezvous + Multi-Session Non-Blocking Relay TCP server (`max_requests == 0` serves forever).
+/// All incoming control connections are read incrementally non-blockingly with a 2 s deadline so one idle/half-open
+/// client never blocks other peers or active relay bridges.
 pub fn serve_rendezvous(
     port: u16,
     max_requests: u64,
@@ -236,9 +288,10 @@ pub fn serve_rendezvous(
     std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk-server] Unified Rendezvous+Relay (multi-session) listening on 0.0.0.0:$port\n").view_of())?
 
     let handled: u64 = 0
-    let payload = std.bytes.Bytes.with_capacity(4096)
     let reply = std.bytes.Bytes.with_capacity(4096)
+    let ctrl_tmp = std.bytes.Bytes.with_capacity(4096)
     let pump_buf = std.bytes.Bytes.with_capacity(16_384)
+    let ctrl_pending: Vec<PendingCtrl> = []
     let pending: Vec<PendingRelay> = []
     let bridges: Vec<ActiveBridge> = []
 
@@ -246,102 +299,150 @@ pub fn serve_rendezvous(
         let progressed = false
         let now_ns = std.sys.Clock.now()
 
-        // 1. Accept any waiting control/relay connections without blocking active relay bridges.
+        // 1. Accept any waiting connections into the non-blocking control pool (never blocks!).
         let accepts: u32 = 0
-        while accepts < 8 && (max_requests == 0 || handled < max_requests) {
+        while accepts < 16 && (max_requests == 0 || handled < max_requests) {
             let acc = try std.sys.Net.accept(listener)
             match move acc {
                 .Ok(client) => {
                     accepts += 1
                     progressed = true
-                    let _ = set_nb(client, false)
-                    let _ = dir.evict_stale(now_ns)
-                    let pkt = recv_bdk_packet(client, mut payload) catch {
-                        std.sys.IoError { .. } => .None
-                        blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => .None
+                    if set_nb(client, true) && ctrl_pending.len() < MAX_RELAY_CTRL_PENDING {
+                        ctrl_pending.push(PendingCtrl {
+                            fd: move client
+                            buf: std.bytes.Bytes.with_capacity(128)
+                            deadline_ns: now_ns + RELAY_CTRL_DEADLINE_NS
+                        })
+                    } else {
+                        std.sys.Net.close_quiet(move client)
                     }
-                    match pkt {
-                        .Some(hdr) => {
-                            if hdr.kind is .RelayReady && payload.len() >= 8 {
-                                let tok = blooddesk.proto.read_u64_le(payload.view_of(), 0) catch {
-                                    blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => 0
-                                }
-                                if tok == 0 {
-                                    let _ = send_bdk_quiet(client, .AuthReject, 0, hdr.seq, [])
-                                    std.sys.Net.close_quiet(move client)
-                                } else {
-                                    // Match against waiting peer with the same relay token (linear-safe `for in move`).
-                                    let old_pending = move pending
-                                    pending = []
-                                    let matched: Option<std.os.Fd> = .None
-                                    for pr in move old_pending {
-                                        if pr.token == tok {
-                                            match move matched {
-                                                .None => {
-                                                    matched = .Some(move pr.fd)
-                                                }
-                                                .Some(prev) => {
-                                                    matched = .Some(move prev)
-                                                    pending.push(move pr)
-                                                }
-                                            }
-                                        } else if now_ns > pr.created_ns && (now_ns - pr.created_ns) > RELAY_PENDING_TTL_NS {
-                                            std.sys.Net.close_quiet(move pr.fd)
-                                        } else {
-                                            pending.push(move pr)
-                                        }
-                                    }
-
-                                    match move matched {
-                                        .Some(peer_a) => {
-                                            if bridges.len() < MAX_RELAY_BRIDGES {
-                                                let ok_a = send_bdk_quiet(peer_a, .RelayData, 0, hdr.seq, payload.view_of())
-                                                let ok_b = send_bdk_quiet(client, .RelayData, 0, hdr.seq, payload.view_of())
-                                                let nb_a = try { std.sys.Net.set_nonblocking(peer_a, true)?; true } catch { std.sys.IoError { .. } => false }
-                                                let nb_b = try { std.sys.Net.set_nonblocking(client, true)?; true } catch { std.sys.IoError { .. } => false }
-                                                if ok_a && ok_b && nb_a && nb_b {
-                                                    bridges.push(ActiveBridge { a: move peer_a, b: move client, last_io_ns: now_ns, bytes: 0 })
-                                                } else {
-                                                    std.sys.Net.close_quiet(move peer_a)
-                                                    std.sys.Net.close_quiet(move client)
-                                                }
-                                            } else {
-                                                let _ = send_bdk_quiet(peer_a, .AuthReject, 0, hdr.seq, [])
-                                                let _ = send_bdk_quiet(client, .AuthReject, 0, hdr.seq, [])
-                                                std.sys.Net.close_quiet(move peer_a)
-                                                std.sys.Net.close_quiet(move client)
-                                            }
-                                        }
-                                        .None => {
-                                            // Keep standby/waiting peer in pending pool (supports both pre-allocated tickets & direct Device ID standby!).
-                                            let _ = dir.claim_relay(tok)
-                                            if pending.len() < 32 {
-                                                pending.push(PendingRelay { token: tok, fd: move client, created_ns: now_ns })
-                                            } else {
-                                                std.sys.Net.close_quiet(move client)
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                let rkind = handle_rendezvous_message(mut dir, hdr, payload.view_of(), now_ns, mut reply) catch {
-                                    blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => .AuthReject
-                                }
-                                let _ = send_bdk_quiet(client, rkind, 0, hdr.seq, reply.view_of())
-                                std.sys.Net.close_quiet(move client)
-                            }
-                        }
-                        .None => {
-                            std.sys.Net.close_quiet(move client)
-                        }
-                    }
-                    handled += 1
                 }
                 .Err(_) => { break }
             }
         }
 
-        // 2. Pump all active bidirectional relay bridges non-blockingly in parallel!
+        // 2. Advance every pending incoming control connection non-blockingly.
+        if ctrl_pending.len() > 0 {
+            let old_ctrl = move ctrl_pending
+            ctrl_pending = []
+            for pc in move old_ctrl {
+                if now_ns >= pc.deadline_ns {
+                    std.sys.Net.close_quiet(move pc.fd)
+                    continue
+                }
+                let ctrl_alive = true
+                ctrl_tmp.clear()
+                match try std.sys.Net.recv_upto(pc.fd, mut ctrl_tmp, 4096) {
+                    .Ok(0) => { ctrl_alive = false }
+                    .Ok(_) => {
+                        pc.buf.push_bytes(ctrl_tmp.view_of())
+                        progressed = true
+                    }
+                    .Err(err) => {
+                        if !(err.kind is .WouldBlock) { ctrl_alive = false }
+                    }
+                }
+                if !ctrl_alive {
+                    std.sys.Net.close_quiet(move pc.fd)
+                    continue
+                }
+                if pc.buf.len() < blooddesk.proto.HEADER_LEN {
+                    ctrl_pending.push(move pc)
+                    continue
+                }
+                let hdr_res = try blooddesk.proto.decode_header(pc.buf.view_of()[0..blooddesk.proto.HEADER_LEN])
+                let hdr = match hdr_res {
+                    .Ok(h) => h
+                    .Err(_) => {
+                        std.sys.Net.close_quiet(move pc.fd)
+                        handled += 1
+                        continue
+                    }
+                }
+                let plen = hdr.payload_len.to_u64()
+                if plen > MAX_RELAY_CTRL_PAYLOAD {
+                    std.sys.Net.close_quiet(move pc.fd)
+                    handled += 1
+                    continue
+                }
+                let need_total = blooddesk.proto.HEADER_LEN + plen
+                if pc.buf.len() < need_total {
+                    ctrl_pending.push(move pc)
+                    continue
+                }
+
+                // Complete BDK1 packet received! Dispatch immediately.
+                progressed = true
+                let _ = dir.evict_stale(now_ns)
+                let pl = pc.buf.view_of()[blooddesk.proto.HEADER_LEN..need_total]
+                if hdr.kind is .RelayReady && pl.len >= 8 {
+                    let tok = blooddesk.proto.read_u64_le(pl, 0) catch {
+                        blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => 0
+                    }
+                    if tok == 0 {
+                        let _ = send_bdk_quiet(pc.fd, .AuthReject, 0, hdr.seq, [])
+                        std.sys.Net.close_quiet(move pc.fd)
+                    } else {
+                        let old_pending = move pending
+                        pending = []
+                        let matched: Option<std.os.Fd> = .None
+                        for pr in move old_pending {
+                            if pr.token == tok {
+                                match move matched {
+                                    .None => { matched = .Some(move pr.fd) }
+                                    .Some(prev) => {
+                                        matched = .Some(move prev)
+                                        pending.push(move pr)
+                                    }
+                                }
+                            } else if now_ns > pr.created_ns && (now_ns - pr.created_ns) > RELAY_PENDING_TTL_NS {
+                                std.sys.Net.close_quiet(move pr.fd)
+                            } else {
+                                pending.push(move pr)
+                            }
+                        }
+                        match move matched {
+                            .Some(peer_a) => {
+                                if bridges.len() < MAX_RELAY_BRIDGES {
+                                    let ok_a = send_bdk_quiet(peer_a, .RelayData, 0, hdr.seq, pl)
+                                    let ok_b = send_bdk_quiet(pc.fd, .RelayData, 0, hdr.seq, pl)
+                                    let nb_a = set_nb(peer_a, true)
+                                    let nb_b = set_nb(pc.fd, true)
+                                    if ok_a && ok_b && nb_a && nb_b {
+                                        bridges.push(ActiveBridge { a: move peer_a, b: move pc.fd, last_io_ns: now_ns, bytes: 0 })
+                                    } else {
+                                        std.sys.Net.close_quiet(move peer_a)
+                                        std.sys.Net.close_quiet(move pc.fd)
+                                    }
+                                } else {
+                                    let _ = send_bdk_quiet(peer_a, .AuthReject, 0, hdr.seq, [])
+                                    let _ = send_bdk_quiet(pc.fd, .AuthReject, 0, hdr.seq, [])
+                                    std.sys.Net.close_quiet(move peer_a)
+                                    std.sys.Net.close_quiet(move pc.fd)
+                                }
+                            }
+                            .None => {
+                                let _ = dir.claim_relay(tok)
+                                if pending.len() < 32 {
+                                    pending.push(PendingRelay { token: tok, fd: move pc.fd, created_ns: now_ns })
+                                } else {
+                                    std.sys.Net.close_quiet(move pc.fd)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let rkind = handle_rendezvous_message(mut dir, hdr, pl, now_ns, mut reply) catch {
+                        blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => .AuthReject
+                    }
+                    let _ = send_bdk_quiet(pc.fd, rkind, 0, hdr.seq, reply.view_of())
+                    std.sys.Net.close_quiet(move pc.fd)
+                }
+                handled += 1
+            }
+        }
+
+        // 3. Pump all active bidirectional relay bridges non-blockingly in parallel!
         if bridges.len() > 0 {
             let old_bridges = move bridges
             bridges = []
@@ -409,6 +510,9 @@ pub fn serve_rendezvous(
         }
     }
 
+    for pc in move ctrl_pending {
+        std.sys.Net.close_quiet(move pc.fd)
+    }
     for pr in move pending {
         std.sys.Net.close_quiet(move pr.fd)
     }
@@ -422,13 +526,16 @@ pub fn serve_rendezvous(
 pub fn probe_peer(
     server_addr: str,
     target_device_id: u32,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, blooddesk.platform.DeskPlatform } fails {
     std.sys.IoError,
     std.os.Errno,
     std.Malformed,
     blooddesk.proto.ProtoError,
 } {
-    let addr = std.sys.SocketAddr.parse(server_addr)?
+    let addr = match resolve_socket_addr(server_addr) {
+        .Some(sa) => sa
+        .None => fail std.Malformed { at: 0 }
+    }
     let fd = std.sys.Net.connect(addr, .None)?
     defer std.sys.Net.close_quiet(move fd)
 
@@ -658,7 +765,6 @@ pub fn run_host(cfg: HostConfig) needs {
     let manifest_page = blooddesk.web.build_http_response("200 OK", "application/manifest+json", blooddesk.web.viewer_manifest())
     let not_found = blooddesk.web.build_http_response("404 Not Found", "text/plain", "Not Found")
 
-    let req_buf = std.bytes.Bytes.with_capacity(8192)
     let forbidden = blooddesk.web.build_http_response("403 Forbidden", "text/plain", "Forbidden Origin")
     let guard = AuthGuard { fail_count: 0, lockout_until_ns: 0 }
     let sess_tok_rnd = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => [] }
@@ -681,12 +787,9 @@ pub fn run_host(cfg: HostConfig) needs {
         allow_hdr
     }
 
-    // Optional self-hosted relay standby (active ONLY when `--relay <host:port>` is passed; 0 setup required by default!).
+    // Optional self-hosted relay standby (active ONLY when `--relay <host:port>` is passed; resolves IP & hostnames!).
     let relay_sock_addr: Option<std.sys.SocketAddr> = if has_relay {
-        match try std.sys.SocketAddr.parse(relay_addr) {
-            .Ok(sa) => .Some(sa)
-            .Err(_) => .None
-        }
+        resolve_socket_addr(relay_addr)
     } else {
         .None
     }
@@ -698,22 +801,31 @@ pub fn run_host(cfg: HostConfig) needs {
         }
     }
     let last_relay_arm_ns: u64 = 0
-    if relay_sock_addr is .Some(_) {
-        let _ = set_nb(listener, true)
+    // Always keep the main listener non-blocking so idle/half-open TCP connections NEVER block real viewers!
+    let _ = set_nb(listener, true)
+    let pending_http: Vec<blooddesk.lan_tls.PendingConn> = []
+    defer {
+        for pc in move pending_http {
+            pc.abort()
+        }
     }
 
     // Trim idle working set before waiting for connections (keeps idle host RAM at ~0.3-5 MiB!).
     blooddesk.platform.DeskPlatform.trim_memory()
 
     let relay_rx = std.bytes.Bytes.with_capacity(64)
+    let http_accept_ttl_ns: u64 = 3_000_000_000
     while true {
-        let incoming_fd: Option<std.os.Fd> = if relay_sock_addr is .Some(rsa) {
-            let now_r = std.perf.now_ns()
+        let now_ns = std.perf.now_ns()
+        let progressed = false
+
+        // 1. Maintain optional relay standby connection when `--relay` is configured.
+        if relay_sock_addr is .Some(rsa) {
             relay_standby = match move relay_standby {
                 .Some(existing) => .Some(move existing)
                 .None => {
-                    if last_relay_arm_ns == 0 || (now_r > last_relay_arm_ns && (now_r - last_relay_arm_ns) >= 3_000_000_000) {
-                        last_relay_arm_ns = now_r
+                    if last_relay_arm_ns == 0 || (now_ns > last_relay_arm_ns && (now_ns - last_relay_arm_ns) >= 3_000_000_000) {
+                        last_relay_arm_ns = now_ns
                         register_with_relay(rsa, device_id, lan_text, port, pubkey_hex)
                         arm_relay_standby(rsa, device_id)
                     } else {
@@ -721,120 +833,123 @@ pub fn run_host(cfg: HostConfig) needs {
                     }
                 }
             }
-            // Check direct listener non-blockingly first, then relay standby for paired RelayData.
+            match move relay_standby {
+                .Some(rfd) => {
+                    relay_rx.clear()
+                    match try std.sys.Net.recv_upto(rfd, mut relay_rx, 24) {
+                        .Ok(n) => {
+                            if n >= 16 && relay_rx.byte(0) == 'B' && relay_rx.byte(4) == blooddesk.proto.PacketKind.RelayData.to_u8() {
+                                let _ = set_nb(rfd, true)
+                                relay_standby = .None
+                                last_relay_arm_ns = 0
+                                if pending_http.len() < 16 {
+                                    pending_http.push(blooddesk.lan_tls.PendingConn.new(move rfd, now_ns + http_accept_ttl_ns))
+                                    progressed = true
+                                } else {
+                                    std.sys.Net.close_quiet(move rfd)
+                                }
+                            } else if n == 0 {
+                                std.sys.Net.close_quiet(move rfd)
+                                relay_standby = .None
+                            } else {
+                                relay_standby = .Some(move rfd)
+                            }
+                        }
+                        .Err(err) => {
+                            if err.kind is .WouldBlock {
+                                relay_standby = .Some(move rfd)
+                            } else {
+                                std.sys.Net.close_quiet(move rfd)
+                                relay_standby = .None
+                            }
+                        }
+                    }
+                }
+                .None => { relay_standby = .None }
+            }
+        }
+
+        // 2. Accept all ready TCP connections non-blockingly into the 16-slot pending HTTP/TLS pool.
+        let acc_cnt: u32 = 0
+        while acc_cnt < 16 {
             match try std.sys.Net.accept(listener) {
                 .Ok(fd) => {
-                    let _ = set_nb(fd, false)
-                    .Some(move fd)
-                }
-                .Err(_) => {
-                    match move relay_standby {
-                        .Some(rfd) => {
-                            relay_rx.clear()
-                            let rr = try std.sys.Net.recv_upto(rfd, mut relay_rx, 24)
-                            match rr {
-                                .Ok(n) => {
-                                    if n >= 16 && relay_rx.byte(0) == 'B' && relay_rx.byte(4) == blooddesk.proto.PacketKind.RelayData.to_u8() {
-                                        let _ = set_nb(rfd, false)
-                                        relay_standby = .None
-                                        last_relay_arm_ns = 0
-                                        .Some(move rfd)
-                                    } else if n == 0 {
-                                        std.sys.Net.close_quiet(move rfd)
-                                        relay_standby = .None
-                                        .None
-                                    } else {
-                                        relay_standby = .Some(move rfd)
-                                        .None
-                                    }
-                                }
-                                .Err(err) => {
-                                    if err.kind is .WouldBlock {
-                                        relay_standby = .Some(move rfd)
-                                    } else {
-                                        std.sys.Net.close_quiet(move rfd)
-                                        relay_standby = .None
-                                    }
-                                    .None
-                                }
-                            }
-                        }
-                        .None => {
-                            relay_standby = .None
-                            .None
-                        }
+                    acc_cnt += 1
+                    progressed = true
+                    if set_nb(fd, true) && pending_http.len() < 16 {
+                        pending_http.push(blooddesk.lan_tls.PendingConn.new(move fd, now_ns + http_accept_ttl_ns))
+                    } else {
+                        std.sys.Net.close_quiet(move fd)
                     }
                 }
+                .Err(_) => { break }
             }
-        } else {
-            let acc_fd = std.sys.Net.accept(listener)?
-            .Some(move acc_fd)
         }
 
-        let raw_fd = match move incoming_fd {
-            .Some(f) => move f
-            .None => {
-                std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
-                continue
-            }
-        }
-        let conn_opt: Option<blooddesk.lan_tls.Conn> = match move tls_srv {
-            .Some(s) => {
-                let c = blooddesk.lan_tls.Conn.accept_with_tls(move raw_fd, s)
-                tls_srv = .Some(move s)
-                move c
-            }
-            .None => {
-                tls_srv = .None
-                .Some(blooddesk.lan_tls.Conn.plain(move raw_fd))
-            }
-        }
-        let client = match move conn_opt {
-            .Some(c) => move c
-            .None => continue
-        }
-
-        req_buf.clear()
-        let req_opt = read_http_request(mut client, mut req_buf)
-        let req_text = match req_opt {
-            .Some(t) => t
-            .None => {
-                client.close()
-                continue
-            }
-        }
-        if req_text.starts_with("GET /ws") {
-            if !ws_origin_allowed(req_text) {
-                let _ = client.send_all(std.bytes.of_str(forbidden).view_of())
-            } else {
-                match blooddesk.web.find_http_header(req_text, "sec-websocket-key") {
-                    .Some(ws_key) => {
-                        let upgrade = blooddesk.web.build_ws_upgrade_response(ws_key)
-                        if client.send_all(std.bytes.of_str(upgrade).view_of()) {
-                            serve_ws_session(mut client, listener, mut tls_srv, hctx, sz.width, sz.height, mut guard)
-                            if relay_sock_addr is .Some(_) {
-                                let _ = set_nb(listener, true)
-                            }
-                        }
+        // 3. Step every pending HTTP/TLS connection incrementally; dispatch ready requests immediately!
+        if pending_http.len() > 0 {
+            let old_http = move pending_http
+            pending_http = []
+            for pconn in move old_http {
+                let step_res = match move tls_srv {
+                    .Some(s) => {
+                        let r = pconn.step_tls(s, now_ns)
+                        tls_srv = .Some(move s)
+                        move r
                     }
                     .None => {
-                        let _ = client.send_all(std.bytes.of_str(not_found).view_of())
+                        tls_srv = .None
+                        pconn.step_plain(now_ns)
+                    }
+                }
+                match move step_res {
+                    .Wait { pending: still_p } => {
+                        pending_http.push(move still_p)
+                    }
+                    .Closed => {
+                        progressed = true
+                    }
+                    .Ready { conn: client, raw_req, req_text } => {
+                        progressed = true
+                        if req_text.starts_with("GET /ws") {
+                            if !ws_origin_allowed(req_text) {
+                                let _ = client.send_all(std.bytes.of_str(forbidden).view_of())
+                            } else {
+                                match blooddesk.web.find_http_header(req_text, "sec-websocket-key") {
+                                    .Some(ws_key) => {
+                                        let upgrade = blooddesk.web.build_ws_upgrade_response(ws_key)
+                                        if client.send_all(std.bytes.of_str(upgrade).view_of()) {
+                                            serve_ws_session(mut client, listener, mut tls_srv, hctx, sz.width, sz.height, mut guard)
+                                            let _ = set_nb(listener, true)
+                                        }
+                                    }
+                                    .None => {
+                                        let _ = client.send_all(std.bytes.of_str(not_found).view_of())
+                                    }
+                                }
+                            }
+                        } else if req_text.starts_with("POST /api/upload") || req_text.starts_with("GET /api/download") || req_text.starts_with("GET /api/status") {
+                            handle_bloodhttp_request(mut client, raw_req.view_of(), req_text, hctx)
+                        } else if req_text.starts_with("GET /manifest.webmanifest") {
+                            let _ = client.send_all(std.bytes.of_str(manifest_page).view_of())
+                        } else if req_text.starts_with("GET / ") || req_text.starts_with("GET /?") || req_text.starts_with("GET /index.html") {
+                            let _ = client.send_all(std.bytes.of_str(http_page).view_of())
+                        } else if req_text.starts_with("HEAD / ") || req_text.starts_with("HEAD /?") {
+                            let head_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
+                            let _ = client.send_all(std.bytes.of_str(head_ok).view_of())
+                        } else {
+                            let _ = client.send_all(std.bytes.of_str(not_found).view_of())
+                        }
+                        client.close()
                     }
                 }
             }
-        } else if req_text.starts_with("POST /api/upload") || req_text.starts_with("GET /api/download") || req_text.starts_with("GET /api/status") {
-            handle_bloodhttp_request(mut client, req_buf.view_of(), req_text, hctx)
-        } else if req_text.starts_with("GET /manifest.webmanifest") {
-            let _ = client.send_all(std.bytes.of_str(manifest_page).view_of())
-        } else if req_text.starts_with("GET / ") || req_text.starts_with("GET /?") || req_text.starts_with("GET /index.html") {
-            let _ = client.send_all(std.bytes.of_str(http_page).view_of())
-        } else if req_text.starts_with("HEAD / ") || req_text.starts_with("HEAD /?") {
-            let head_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
-            let _ = client.send_all(std.bytes.of_str(head_ok).view_of())
-        } else {
-            let _ = client.send_all(std.bytes.of_str(not_found).view_of())
         }
-        client.close()
+
+        if !progressed {
+            let sleep_ns: i64 = if pending_http.len() > 0 { 2_000_000 } else { 10_000_000 }
+            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns })
+        }
     }
 }
 
@@ -951,33 +1066,15 @@ priv fn find_http_header_end(raw: [u8]) -> Option<u64> {
     .None
 }
 
-/// Reads an HTTP request header block (up to 8 KiB) cleanly over plain TCP or TLS 1.3.
-priv fn read_http_request(mut conn: blooddesk.lan_tls.Conn, mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
-    buf.clear()
-    let tmp = std.bytes.Bytes.with_capacity(4096)
-    while buf.len() < 8192 {
-        tmp.clear()
-        let rem = 8192 - buf.len()
-        let want = if rem > 4096 { 4096 } else { rem }
-        let got = conn.recv_upto(mut tmp, want) catch {
-            std.sys.IoError { .. } => 0
-        }
-        if got == 0 { break }
-        buf.push_bytes(tmp.view_of())
-        if find_http_header_end(buf.view_of()) is .Some(_) { break }
-    }
-    if buf.len() == 0 { return .None }
-    let raw = buf.view_of()
-    let hdr_len = find_http_header_end(raw) ?? raw.len
-    let hdr_b = std.bytes.Bytes.with_capacity(hdr_len)
-    hdr_b.push_bytes(raw[0..hdr_len])
-    try { .Some(hdr_b.to_str()?) } catch { std.Malformed { .. } => .None }
-}
-
-priv const FILE_HANDLE_CLOSE_OFF: u64 = 18_446_744_073_709_551_615
+priv const FILE_HANDLE_CLOSE_OFF: u64  = 18_446_744_073_709_551_615
+priv const FILE_HANDLE_COMMIT_OFF: u64 = 18_446_744_073_709_551_614
+priv const FILE_HANDLE_ABORT_OFF: u64  = 18_446_744_073_709_551_613
+priv const FILE_ERR_DISK_FULL: i32     = -57
+priv const UPLOAD_IDLE_TIMEOUT_NS: u64 = 10_000_000_000
 
 /// High-throughput zero-bloat streaming BloodHTTP handler (`POST /api/upload`, `GET /api/download`, `GET /api/status`).
-/// Streams multi-GiB files directly in 1 MiB chunks over plain TCP or TLS 1.3 with cached OS handles and <2 MiB RAM overhead!
+/// Writes uploads atomically to `<name>.part`, commits via flush+rename only when `written == total`, and deletes the
+/// partial file while answering 507 / 400 / 408 / 500 on full disk, early disconnect, timeout, or write error.
 priv fn handle_bloodhttp_request(
     mut conn: blooddesk.lan_tls.Conn,
     raw_req: [u8],
@@ -1005,7 +1102,7 @@ priv fn handle_bloodhttp_request(
             return
         }
         let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
-        let body = "{\"version\":\"3.3.2\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let body = "{\"version\":\"3.3.3\",\"status\":\"running\",\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
         let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
         let _ = conn.send_all(std.bytes.of_str(r200).view_of())
         return
@@ -1020,7 +1117,7 @@ priv fn handle_bloodhttp_request(
     if req_line.starts_with("POST /api/upload") {
         let fname = extract_query_param(req_line, "name")
         if fname.is_empty() {
-            let r400 = blooddesk.web.build_http_response("400 Bad Request", "text/plain", "Missing name")
+            let r400 = blooddesk.web.build_http_response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing name\"}")
             let _ = conn.send_all(std.bytes.of_str(r400).view_of())
             return
         }
@@ -1031,42 +1128,87 @@ priv fn handle_bloodhttp_request(
         }
         let max_up: u64 = 4_294_967_296
         if total == 0 || total > max_up {
-            let r413 = blooddesk.web.build_http_response("413 Payload Too Large", "text/plain", "Invalid size")
+            let r413 = blooddesk.web.build_http_response("413 Payload Too Large", "application/json", "{\"ok\":false,\"error\":\"invalid size\"}")
             let _ = conn.send_all(std.bytes.of_str(r413).view_of())
             return
         }
         let hdr_end = find_http_header_end(raw_req) ?? raw_req.len
         let body_start: u64 = if hdr_end + 4 <= raw_req.len { hdr_end + 4 } else { raw_req.len }
         let written: u64 = 0
+        let write_err: i32 = 0
+        let timed_out = false
         defer { let _ = blooddesk.platform.DeskPlatform.file_write_chunk("", FILE_HANDLE_CLOSE_OFF, []) }
         if body_start < raw_req.len {
             let init_len = raw_req.len - body_start
             let take = if init_len > total { total } else { init_len }
             let wr = blooddesk.platform.DeskPlatform.file_write_chunk(fname, 0, raw_req[body_start..(body_start + take)])
             if wr < 0 {
-                let r500 = blooddesk.web.build_http_response("500 Internal Server Error", "text/plain", "Write failed")
-                let _ = conn.send_all(std.bytes.of_str(r500).view_of())
-                return
+                write_err = wr
+            } else {
+                written += wr.to_u64()
             }
-            written += wr.to_u64()
         }
         let chunk = std.bytes.Bytes.with_capacity(1_048_576)
-        while written < total {
+        let last_io_ns = std.perf.now_ns()
+        while write_err == 0 && written < total {
             let rem = total - written
             let want = if rem > 1_048_576 { 1_048_576 } else { rem }
             chunk.clear()
-            let got = conn.recv_upto(mut chunk, want) catch {
-                std.sys.IoError { .. } => 0
+            match try conn.recv_upto(mut chunk, want) {
+                .Ok(0) => { break }
+                .Ok(_) => {
+                    last_io_ns = std.perf.now_ns()
+                    let wr = blooddesk.platform.DeskPlatform.file_write_chunk(fname, written, chunk.view_of())
+                    if wr < 0 {
+                        write_err = wr
+                        break
+                    }
+                    written += wr.to_u64()
+                }
+                .Err(err) => {
+                    if err.kind is .WouldBlock {
+                        let now_u = std.perf.now_ns()
+                        if now_u > last_io_ns && (now_u - last_io_ns) >= UPLOAD_IDLE_TIMEOUT_NS {
+                            timed_out = true
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                    } else {
+                        break
+                    }
+                }
             }
-            if got == 0 { break }
-            let wr = blooddesk.platform.DeskPlatform.file_write_chunk(fname, written, chunk.view_of())
-            if wr < 0 { break }
-            written += wr.to_u64()
         }
-        let _ = blooddesk.platform.DeskPlatform.file_write_chunk("", FILE_HANDLE_CLOSE_OFF, [])
-        let ok_body = "{\"ok\":true,\"bytes\":$written}"
-        let r200 = blooddesk.web.build_http_response("200 OK", "application/json", ok_body)
-        let _ = conn.send_all(std.bytes.of_str(r200).view_of())
+
+        if write_err == 0 && !timed_out && written == total {
+            let cm = blooddesk.platform.DeskPlatform.file_write_chunk(fname, FILE_HANDLE_COMMIT_OFF, [])
+            if cm == 0 {
+                let ok_body = "{\"ok\":true,\"bytes\":$written}"
+                let r200 = blooddesk.web.build_http_response("200 OK", "application/json", ok_body)
+                let _ = conn.send_all(std.bytes.of_str(r200).view_of())
+                return
+            }
+            write_err = cm
+        }
+
+        let _ = blooddesk.platform.DeskPlatform.file_write_chunk(fname, FILE_HANDLE_ABORT_OFF, [])
+        if write_err == FILE_ERR_DISK_FULL {
+            let b507 = "{\"ok\":false,\"error\":\"disk full\",\"bytes\":$written}"
+            let r507 = blooddesk.web.build_http_response("507 Insufficient Storage", "application/json", b507)
+            let _ = conn.send_all(std.bytes.of_str(r507).view_of())
+        } else if write_err < 0 {
+            let b500 = "{\"ok\":false,\"error\":\"write failed\",\"bytes\":$written}"
+            let r500 = blooddesk.web.build_http_response("500 Internal Server Error", "application/json", b500)
+            let _ = conn.send_all(std.bytes.of_str(r500).view_of())
+        } else if timed_out {
+            let b408 = "{\"ok\":false,\"error\":\"upload timeout\",\"bytes\":$written}"
+            let r408 = blooddesk.web.build_http_response("408 Request Timeout", "application/json", b408)
+            let _ = conn.send_all(std.bytes.of_str(r408).view_of())
+        } else {
+            let b400 = "{\"ok\":false,\"error\":\"incomplete upload\",\"bytes\":$written,\"expected\":$total}"
+            let r400 = blooddesk.web.build_http_response("400 Bad Request", "application/json", b400)
+            let _ = conn.send_all(std.bytes.of_str(r400).view_of())
+        }
     } else if req_line.starts_with("GET /api/download") {
         let fname = extract_query_param(req_line, "name")
         let fsz = if fname.is_empty() { -1 } else { blooddesk.platform.DeskPlatform.file_size(fname) }
@@ -1262,6 +1404,12 @@ priv fn serve_ws_session(
 
     // Compact session buffers; 52 MB fallback RGBA/Tile buffers stay 0 bytes until actually needed!
     let jpeg_scratch: Vec<u8> = []
+    let side_pending: Vec<blooddesk.lan_tls.PendingConn> = []
+    defer {
+        for sp in move side_pending {
+            sp.abort()
+        }
+    }
     let tile_payload = std.bytes.Bytes.with_capacity(65_536)
     let bdk_frame = std.bytes.Bytes.with_capacity(65_536)
     let ws_out = std.bytes.Bytes.with_capacity(65_536)
@@ -1923,13 +2071,17 @@ priv fn serve_ws_session(
                                                 } else {
                                                     -1
                                                 }
-                                                if wr >= 0 && off + wr.to_u64() >= xfer_total {
-                                                    let _ = blooddesk.platform.DeskPlatform.file_write_chunk("", FILE_HANDLE_CLOSE_OFF, [])
+                                                let ok_chunk = wr >= 0
+                                                if ok_chunk && off + wr.to_u64() >= xfer_total {
+                                                    let cm = blooddesk.platform.DeskPlatform.file_write_chunk(xfer_name, FILE_HANDLE_COMMIT_OFF, [])
+                                                    if cm < 0 { ok_chunk = false }
+                                                } else if !ok_chunk {
+                                                    let _ = blooddesk.platform.DeskPlatform.file_write_chunk(xfer_name, FILE_HANDLE_ABORT_OFF, [])
                                                 }
                                                 let ack_b = std.bytes.Bytes.with_capacity(13)
                                                 ack_b.push_u32_le(cid)
-                                                ack_b.push_u64_le(if wr >= 0 { off + wr.to_u64() } else { off })
-                                                ack_b.push_byte(if wr >= 0 { 0 } else { 1 })
+                                                ack_b.push_u64_le(if ok_chunk { off + wr.to_u64() } else { off })
+                                                ack_b.push_byte(if ok_chunk { 0 } else { 1 })
                                                 let _ = send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .FileAck, 0, ctrl_seq, ack_b.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
                                                 ctrl_seq += 1
                                             }
@@ -1958,47 +2110,47 @@ priv fn serve_ws_session(
             }
         }
 
-        // 1a. Throttled non-blocking BloodHTTP accept (every 200 ms -> avoids hot-loop syscall storm during 60/120 FPS video!).
+        // 1a. Non-blocking BloodHTTP side-accept pool (idle/half-open connections NEVER stall live video!).
         let now_http = std.perf.now_ns()
-        if alive && now_http >= last_http_poll_ns && (now_http - last_http_poll_ns) >= 200_000_000 {
+        let poll_iv: u64 = if side_pending.len() > 0 { 10_000_000 } else { 200_000_000 }
+        if alive && now_http >= last_http_poll_ns && (now_http - last_http_poll_ns) >= poll_iv {
             last_http_poll_ns = now_http
-            let side = try std.sys.Net.accept(listener)
-            match move side {
+            match try std.sys.Net.accept(listener) {
                 .Ok(http_fd) => {
-                    // Accepted sockets inherit non-blocking mode from listener on Windows; switch back to blocking for streaming I/O.
-                    let _blk: bool = try {
-                        std.sys.Net.set_nonblocking(http_fd, false)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false
+                    if set_nb(http_fd, true) && side_pending.len() < 8 {
+                        side_pending.push(blooddesk.lan_tls.PendingConn.new(move http_fd, now_http + 3_000_000_000))
+                    } else {
+                        std.sys.Net.close_quiet(move http_fd)
                     }
-                    let hconn_opt: Option<blooddesk.lan_tls.Conn> = match move tls_srv {
+                }
+                .Err(_) => {}
+            }
+            if side_pending.len() > 0 {
+                let old_side = move side_pending
+                side_pending = []
+                for sp in move old_side {
+                    let sres = match move tls_srv {
                         .Some(s) => {
-                            let c = blooddesk.lan_tls.Conn.accept_with_tls(move http_fd, s)
+                            let r = sp.step_tls(s, now_http)
                             tls_srv = .Some(move s)
-                            move c
+                            move r
                         }
                         .None => {
                             tls_srv = .None
-                            .Some(blooddesk.lan_tls.Conn.plain(move http_fd))
+                            sp.step_plain(now_http)
                         }
                     }
-                    match move hconn_opt {
-                        .Some(hconn) => {
-                            let hreq = std.bytes.Bytes.with_capacity(8192)
-                            match read_http_request(mut hconn, mut hreq) {
-                                .Some(htxt) => handle_bloodhttp_request(mut hconn, hreq.view_of(), htxt, hctx)
-                                .None => {}
-                            }
+                    match move sres {
+                        .Wait { pending: keep_sp } => { side_pending.push(move keep_sp) }
+                        .Closed => {}
+                        .Ready { conn: hconn, raw_req, req_text } => {
+                            handle_bloodhttp_request(mut hconn, raw_req.view_of(), req_text, hctx)
                             hconn.close()
+                            last_rx_ns = std.perf.now_ns()
+                            next_frame_ns = 0
                         }
-                        .None => {}
                     }
-                    // Keep WS session alive & responsive immediately after BloodHTTP file uploads (e.g. over 4G).
-                    last_rx_ns = std.perf.now_ns()
-                    next_frame_ns = 0
                 }
-                .Err(_) => {}
             }
         }
 

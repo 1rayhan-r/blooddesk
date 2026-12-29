@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <netinet/in.h>
+#include <netdb.h>
 #include <dlfcn.h>
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
@@ -118,16 +119,64 @@ static int sanitize_posix_download(const uint8_t *name, size_t name_len, char *f
 }
 
 static FILE    *g_wr_f = NULL;
-static char     g_wr_path[600] = {0};
+static char     g_wr_path[624] = {0};
+static char     g_wr_tmp[624] = {0};
 static uint64_t g_wr_pos = 0;
+
+static int posix_is_disk_full(int e) {
+    return e == ENOSPC
+#ifdef EDQUOT
+        || e == EDQUOT
+#endif
+        ;
+}
+
+static void posix_wr_abort(void) {
+    if (g_wr_f) {
+        fclose(g_wr_f);
+        g_wr_f = NULL;
+    }
+    if (g_wr_tmp[0] != '\0') {
+        unlink(g_wr_tmp);
+        g_wr_tmp[0] = '\0';
+    }
+    g_wr_path[0] = '\0';
+    g_wr_pos = 0;
+}
 
 int32_t bd_win_file_write_chunk(
     const uint8_t *name, size_t name_len,
     uint64_t offset,
     const uint8_t *data, size_t data_len
 ) {
-    if (offset == UINT64_MAX) {
-        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = '\0'; g_wr_pos = 0; }
+    if (offset == UINT64_MAX || offset == (UINT64_MAX - 2ull)) {
+        posix_wr_abort();
+        return 0;
+    }
+    if (offset == (UINT64_MAX - 1ull)) {
+        if (!g_wr_f || g_wr_tmp[0] == '\0' || g_wr_path[0] == '\0') return -5;
+        errno = 0;
+        int fl = fflush(g_wr_f);
+        int fl_err = errno;
+        errno = 0;
+        int cl = fclose(g_wr_f);
+        int cl_err = errno;
+        g_wr_f = NULL;
+        if (fl != 0 || cl != 0) {
+            unlink(g_wr_tmp);
+            g_wr_tmp[0] = '\0';
+            g_wr_path[0] = '\0';
+            g_wr_pos = 0;
+            return (posix_is_disk_full(fl_err) || posix_is_disk_full(cl_err)) ? -57 : -5;
+        }
+        errno = 0;
+        int rn = rename(g_wr_tmp, g_wr_path);
+        int rn_err = errno;
+        if (rn != 0) unlink(g_wr_tmp);
+        g_wr_tmp[0] = '\0';
+        g_wr_path[0] = '\0';
+        g_wr_pos = 0;
+        if (rn != 0) return posix_is_disk_full(rn_err) ? -57 : -5;
         return 0;
     }
     const uint64_t max_file = 4ull * 1024ull * 1024ull * 1024ull;
@@ -136,22 +185,33 @@ int32_t bd_win_file_write_chunk(
     if (!sanitize_posix_download(name, name_len, full, sizeof(full))) return -1;
 
     if (!g_wr_f || offset == 0 || strcmp(full, g_wr_path) != 0) {
-        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; }
-        g_wr_f = fopen(full, offset == 0 ? "wb" : "r+b");
-        if (!g_wr_f && offset > 0) g_wr_f = fopen(full, "wb");
-        if (!g_wr_f) { g_wr_path[0] = '\0'; return -2; }
+        posix_wr_abort();
+        snprintf(g_wr_tmp, sizeof(g_wr_tmp), "%s.part", full);
+        errno = 0;
+        g_wr_f = fopen(g_wr_tmp, offset == 0 ? "wb" : "r+b");
+        if (!g_wr_f && offset > 0) g_wr_f = fopen(g_wr_tmp, "wb");
+        if (!g_wr_f) {
+            int e = errno;
+            g_wr_tmp[0] = '\0';
+            g_wr_path[0] = '\0';
+            return posix_is_disk_full(e) ? -57 : -2;
+        }
         setvbuf(g_wr_f, NULL, _IOFBF, 1024 * 1024);
         strncpy(g_wr_path, full, sizeof(g_wr_path) - 1);
         g_wr_path[sizeof(g_wr_path) - 1] = '\0';
         g_wr_pos = 0;
     }
     if (offset != g_wr_pos) {
-        if (fseeko(g_wr_f, (off_t)offset, SEEK_SET) != 0) { fclose(g_wr_f); g_wr_f = NULL; return -3; }
+        if (fseeko(g_wr_f, (off_t)offset, SEEK_SET) != 0) { posix_wr_abort(); return -3; }
         g_wr_pos = offset;
     }
+    errno = 0;
     size_t wr = (data && data_len > 0) ? fwrite(data, 1, data_len, g_wr_f) : 0;
     g_wr_pos += wr;
-    return (wr == data_len) ? (int32_t)wr : -4;
+    if (wr != data_len) {
+        return posix_is_disk_full(errno) ? -57 : -4;
+    }
+    return (int32_t)wr;
 }
 
 int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
@@ -1106,4 +1166,21 @@ int32_t bd_term_init(void) {
     const char *term = getenv("TERM");
     if (term && strcmp(term, "dumb") == 0) return 0;
     return 1;
+}
+
+int32_t bd_resolve_ipv4(const uint8_t *host, size_t host_len, uint8_t *out_ip4) {
+    if (!host || host_len == 0 || host_len > 253u || !out_ip4) return -1;
+    char hbuf[256];
+    memcpy(hbuf, host, host_len);
+    hbuf[host_len] = '\0';
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(hbuf, NULL, &hints, &res) != 0 || !res) return -2;
+    struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+    memcpy(out_ip4, &sin->sin_addr, 4u);
+    freeaddrinfo(res);
+    return 0;
 }

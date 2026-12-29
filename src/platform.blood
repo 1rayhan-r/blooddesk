@@ -112,6 +112,7 @@ extern service NativeHost {
     fn service_run() -> i32 = "bd_service_run"
     fn send_sas() -> i32 = "bd_send_sas"
     fn term_init() -> i32 = "bd_term_init"
+    fn resolve_ipv4(@ptr host: [u8], host_len: u64, @ptr mut out_ip4: [u8]) -> i32 = "bd_resolve_ipv4"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -185,6 +186,7 @@ pub service DeskPlatform {
     fn service_run() -> i32
     fn send_sas() -> bool
     fn term_init() -> bool
+    fn resolve_ipv4(host: str) -> Option<[u8; 4]>
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -499,6 +501,16 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn term_init() -> bool {
         NativeHost.term_init() == 1
+    }
+
+    fn resolve_ipv4(host: str) -> Option<[u8; 4]> {
+        let hb = std.bytes.of_str(host)
+        let out: [u8; 4] = [0, 0, 0, 0]
+        if NativeHost.resolve_ipv4(hb.view_of(), hb.len(), mut out) == 0 {
+            .Some(out)
+        } else {
+            .None
+        }
     }
 }
 

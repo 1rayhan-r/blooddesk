@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 
 // ---- Persistent GDI fallback state ----
 static HDC     g_mem_dc   = NULL;
@@ -1066,17 +1067,66 @@ static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t 
 }
 
 static FILE    *g_wr_f = NULL;
-static wchar_t  g_wr_path[MAX_PATH] = {0};
+static wchar_t  g_wr_path[MAX_PATH + 16] = {0};
+static wchar_t  g_wr_tmp[MAX_PATH + 16] = {0};
 static uint64_t g_wr_pos = 0;
 
-// Writes a sanitized file transfer chunk safely inside %USERPROFILE%\Downloads\BloodDesk\ (4 GiB cap, cached handle, zero path traversal).
+static int win_is_disk_full(int err_no, DWORD win_err) {
+    return err_no == ENOSPC || win_err == ERROR_DISK_FULL || win_err == ERROR_HANDLE_DISK_FULL;
+}
+
+static void win_wr_abort(void) {
+    if (g_wr_f) {
+        fclose(g_wr_f);
+        g_wr_f = NULL;
+    }
+    if (g_wr_tmp[0] != L'\0') {
+        DeleteFileW(g_wr_tmp);
+        g_wr_tmp[0] = L'\0';
+    }
+    g_wr_path[0] = L'\0';
+    g_wr_pos = 0;
+}
+
+// Writes a sanitized file transfer chunk atomically to `<name>.part` inside %USERPROFILE%\Downloads\BloodDesk\ (4 GiB cap).
+// Sentinel offsets: UINT64_MAX-1 = flush+commit atomic rename, UINT64_MAX-2 = abort+delete partial, UINT64_MAX = close+cleanup.
+// Returns bytes written (>=0), -57 on disk full (ENOSPC), or negative error code on I/O failure.
 int32_t bd_win_file_write_chunk(
     const uint8_t *name, size_t name_len,
     uint64_t offset,
     const uint8_t *data, size_t data_len
 ) {
-    if (offset == UINT64_MAX) {
-        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = L'\0'; g_wr_pos = 0; }
+    if (offset == UINT64_MAX || offset == (UINT64_MAX - 2ull)) {
+        win_wr_abort();
+        return 0;
+    }
+    if (offset == (UINT64_MAX - 1ull)) {
+        if (!g_wr_f || g_wr_tmp[0] == L'\0' || g_wr_path[0] == L'\0') return -5;
+        errno = 0;
+        SetLastError(0);
+        int fl = fflush(g_wr_f);
+        int fl_err = errno;
+        DWORD fl_werr = GetLastError();
+        errno = 0;
+        SetLastError(0);
+        int cl = fclose(g_wr_f);
+        int cl_err = errno;
+        DWORD cl_werr = GetLastError();
+        g_wr_f = NULL;
+        if (fl != 0 || cl != 0) {
+            DeleteFileW(g_wr_tmp);
+            g_wr_tmp[0] = L'\0';
+            g_wr_path[0] = L'\0';
+            g_wr_pos = 0;
+            return (win_is_disk_full(fl_err, fl_werr) || win_is_disk_full(cl_err, cl_werr)) ? -57 : -5;
+        }
+        BOOL mv = MoveFileExW(g_wr_tmp, g_wr_path, MOVEFILE_REPLACE_EXISTING);
+        DWORD mv_werr = mv ? 0 : GetLastError();
+        if (!mv) DeleteFileW(g_wr_tmp);
+        g_wr_tmp[0] = L'\0';
+        g_wr_path[0] = L'\0';
+        g_wr_pos = 0;
+        if (!mv) return win_is_disk_full(0, mv_werr) ? -57 : -5;
         return 0;
     }
     const uint64_t max_file = 4ull * 1024ull * 1024ull * 1024ull;
@@ -1085,21 +1135,35 @@ int32_t bd_win_file_write_chunk(
     if (!sanitize_download_path(name, name_len, full, MAX_PATH)) return -1;
 
     if (!g_wr_f || offset == 0 || wcscmp(full, g_wr_path) != 0) {
-        if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; }
-        g_wr_f = _wfopen(full, offset == 0 ? L"wb" : L"r+b");
-        if (!g_wr_f && offset > 0) g_wr_f = _wfopen(full, L"wb");
-        if (!g_wr_f) { g_wr_path[0] = L'\0'; return -2; }
+        win_wr_abort();
+        _snwprintf(g_wr_tmp, MAX_PATH + 16, L"%ls.part", full);
+        errno = 0;
+        SetLastError(0);
+        g_wr_f = _wfopen(g_wr_tmp, offset == 0 ? L"wb" : L"r+b");
+        if (!g_wr_f && offset > 0) g_wr_f = _wfopen(g_wr_tmp, L"wb");
+        if (!g_wr_f) {
+            int e = errno; DWORD we = GetLastError();
+            g_wr_tmp[0] = L'\0';
+            g_wr_path[0] = L'\0';
+            return win_is_disk_full(e, we) ? -57 : -2;
+        }
         setvbuf(g_wr_f, NULL, _IOFBF, 1024 * 1024);
         wcscpy(g_wr_path, full);
         g_wr_pos = 0;
     }
     if (offset != g_wr_pos) {
-        if (_fseeki64(g_wr_f, (long long)offset, SEEK_SET) != 0) { fclose(g_wr_f); g_wr_f = NULL; return -3; }
+        if (_fseeki64(g_wr_f, (long long)offset, SEEK_SET) != 0) { win_wr_abort(); return -3; }
         g_wr_pos = offset;
     }
+    errno = 0;
+    SetLastError(0);
     size_t wr = (data && data_len > 0) ? fwrite(data, 1, data_len, g_wr_f) : 0;
     g_wr_pos += wr;
-    return (wr == data_len) ? (int32_t)wr : -4;
+    if (wr != data_len) {
+        int e = errno; DWORD we = GetLastError();
+        return win_is_disk_full(e, we) ? -57 : -4;
+    }
+    return (int32_t)wr;
 }
 
 // Returns sanitized file size in %USERPROFILE%\Downloads\BloodDesk\ (or -1 if missing) for BloodHTTP downloads.
@@ -1718,4 +1782,24 @@ int32_t bd_term_init(void) {
     SetConsoleMode(hOut, mode | 0x0004u /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
     SetConsoleTitleW(L"BloodDesk CLI");
     return 1;
+}
+
+// Resolves an IPv4 hostname (e.g. "localhost", "relay.example.com") via OS getaddrinfo into 4 octets.
+int32_t bd_resolve_ipv4(const uint8_t *host, size_t host_len, uint8_t *out_ip4) {
+    if (!host || host_len == 0 || host_len > 253u || !out_ip4) return -1;
+    char hbuf[256];
+    memcpy(hbuf, host, host_len);
+    hbuf[host_len] = '\0';
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(hbuf, NULL, &hints, &res) != 0 || !res) return -2;
+    struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+    memcpy(out_ip4, &sin->sin_addr, 4u);
+    freeaddrinfo(res);
+    return 0;
 }

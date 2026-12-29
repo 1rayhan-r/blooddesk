@@ -374,3 +374,293 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Clock } {
     }
     std.sys.Net.close_quiet(move c.fd)
 }
+
+priv fn find_hdr_end(raw: [u8]) -> Option<u64> {
+    if raw.len < 4 { return .None }
+    let lim = raw.len - 3
+    for i in 0..lim {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Outcome of one non-blocking poll step on an incoming TCP connection (HTTP or TLS 1.3).
+pub enum PendingStep {
+    Wait { pending: PendingConn }
+    Ready { conn: Conn, raw_req: std.bytes.Bytes, req_text: str }
+    Closed
+}
+
+/// Non-blocking incremental HTTP/TLS-1.3 acceptor with a hard deadline (eliminates idle-connection blocking).
+pub enum PendingConn {
+    Detect { fd: std.os.Fd, deadline_ns: u64 }
+    Tls { fd: std.os.Fd, hs: tls.ServerHandshake, rx_raw: std.bytes.Bytes, tx_raw: std.bytes.Bytes, deadline_ns: u64 }
+    Http { conn: Conn, req_buf: std.bytes.Bytes, deadline_ns: u64 }
+}
+
+/// Wraps an already-accepted non-blocking socket with an absolute deadline (in `std.perf.now_ns()`).
+pub fn PendingConn.new(move fd: std.os.Fd, deadline_ns: u64) -> PendingConn {
+    .Detect { fd: move fd, deadline_ns }
+}
+
+/// Aborts and closes any socket, TLS handshake, or session owned by `p`.
+pub fn PendingConn.abort(move p: PendingConn) needs { std.sys.Net, std.sys.Clock } {
+    match move p {
+        .Detect { fd, .. } => std.sys.Net.close_quiet(move fd)
+        .Tls { fd, hs, .. } => {
+            let _ = hs.abort()
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Http { conn, .. } => conn.close()
+    }
+}
+
+priv fn flush_nonblocking_tx(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if tx.len() == 0 { return true }
+    let sent: u64 = 0
+    while sent < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                sent += n
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                return false
+            }
+        }
+    }
+    if sent >= tx.len() {
+        tx.clear()
+    } else if sent > 0 {
+        let rest = std.bytes.Bytes.with_capacity(tx.len() - sent)
+        rest.push_bytes(tx.view_of()[sent..tx.len()])
+        tx = move rest
+    }
+    true
+}
+
+priv fn step_http_stage(
+    move conn: Conn,
+    move req_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> PendingStep needs { std.sys.Net, std.sys.Clock } {
+    if conn.tx_raw.len() > 0 {
+        if !flush_nonblocking_tx(conn.fd, mut conn.tx_raw) {
+            conn.close()
+            return .Closed
+        }
+    }
+    if find_hdr_end(req_buf.view_of()) is .None && req_buf.len() < 8192 {
+        let tmp = std.bytes.Bytes.with_capacity(4096)
+        let rem = 8192 - req_buf.len()
+        let want = if rem > 4096 { 4096 } else { rem }
+        match try conn.recv_upto(mut tmp, want) {
+            .Ok(0) => {
+                conn.close()
+                return .Closed
+            }
+            .Ok(_) => { req_buf.push_bytes(tmp.view_of()) }
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) {
+                    conn.close()
+                    return .Closed
+                }
+            }
+        }
+    }
+    match find_hdr_end(req_buf.view_of()) {
+        .Some(hdr_len) => {
+            let hdr_b = std.bytes.Bytes.with_capacity(hdr_len)
+            hdr_b.push_bytes(req_buf.view_of()[0..hdr_len])
+            let txt_opt: Option<str> = try { .Some(hdr_b.to_str()?) } catch { std.Malformed { .. } => .None }
+            match txt_opt {
+                .Some(req_text) => .Ready { conn: move conn, raw_req: move req_buf, req_text }
+                .None => { conn.close(); .Closed }
+            }
+        }
+        .None => {
+            if req_buf.len() >= 8192 {
+                conn.close()
+                return .Closed
+            }
+            .Wait { pending: .Http { conn: move conn, req_buf: move req_buf, deadline_ns } }
+        }
+    }
+}
+
+priv fn step_tls_stage(
+    move fd: std.os.Fd,
+    move hs: tls.ServerHandshake,
+    move rx_raw: std.bytes.Bytes,
+    move tx_raw: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> PendingStep needs { std.sys.Net, std.sys.Clock } {
+    if !flush_nonblocking_tx(fd, mut tx_raw) {
+        let _ = hs.abort()
+        std.sys.Net.close_quiet(move fd)
+        return .Closed
+    }
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    match try std.sys.Net.recv_upto(fd, mut tmp, 4096) {
+        .Ok(0) => {
+            let _ = hs.abort()
+            std.sys.Net.close_quiet(move fd)
+            return .Closed
+        }
+        .Ok(_) => { rx_raw.push_bytes(tmp.view_of()) }
+        .Err(err) => {
+            if !(err.kind is .WouldBlock) {
+                let _ = hs.abort()
+                std.sys.Net.close_quiet(move fd)
+                return .Closed
+            }
+        }
+    }
+    if rx_raw.len() > 32_768 {
+        let _ = hs.abort()
+        std.sys.Net.close_quiet(move fd)
+        return .Closed
+    }
+    match move try hs.step(mut rx_raw, mut tx_raw) {
+        .Ok(.Established { session, .. }) => {
+            if !flush_nonblocking_tx(fd, mut tx_raw) {
+                session.abort()
+                std.sys.Net.close_quiet(move fd)
+                return .Closed
+            }
+            let tls_conn = Conn {
+                fd: move fd
+                is_tls: true
+                sess: .Some(move session)
+                rx_raw: move rx_raw
+                rx_tmp: std.bytes.Bytes.with_capacity(16_384)
+                plain_buf: std.bytes.Bytes.with_capacity(8192)
+                plain_off: 0
+                tx_raw: move tx_raw
+                peer_eof: false
+            }
+            step_http_stage(move tls_conn, std.bytes.Bytes.with_capacity(4096), deadline_ns)
+        }
+        .Ok(.NeedMore { hs: next_hs }) => {
+            if !flush_nonblocking_tx(fd, mut tx_raw) {
+                let _ = next_hs.abort()
+                std.sys.Net.close_quiet(move fd)
+                return .Closed
+            }
+            .Wait { pending: .Tls { fd: move fd, hs: move next_hs, rx_raw: move rx_raw, tx_raw: move tx_raw, deadline_ns } }
+        }
+        .Err(_) => {
+            let _ = flush_nonblocking_tx(fd, mut tx_raw)
+            std.sys.Net.close_quiet(move fd)
+            .Closed
+        }
+    }
+}
+
+/// Advances `p` by one non-blocking tick with TLS 1.3 auto-detection enabled (never blocks other peers).
+pub fn PendingConn.step_tls(
+    move p: PendingConn,
+    srv: tls.TlsServer,
+    now_ns: u64,
+) -> PendingStep needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    match move p {
+        .Detect { fd, deadline_ns } => {
+            if now_ns >= deadline_ns {
+                std.sys.Net.close_quiet(move fd)
+                return .Closed
+            }
+            let first = std.bytes.Bytes.with_capacity(4096)
+            match try std.sys.Net.recv_upto(fd, mut first, 4096) {
+                .Ok(0) => {
+                    std.sys.Net.close_quiet(move fd)
+                    .Closed
+                }
+                .Ok(_) => {
+                    if first.byte(0) == 0x16 {
+                        let rnd = std.sys.Random.bytes(32) catch {
+                            std.os.Errno { .. } => {
+                                std.sys.Net.close_quiet(move fd)
+                                return .Closed
+                            }
+                        }
+                        let seed: [u8; 32] = [0; 32]
+                        for i in 0..32 { seed[i] = rnd[i] }
+                        let hs = srv.handshake(seed)
+                        step_tls_stage(move fd, move hs, move first, std.bytes.Bytes.with_capacity(4096), deadline_ns)
+                    } else {
+                        step_http_stage(Conn.plain(move fd), move first, deadline_ns)
+                    }
+                }
+                .Err(err) => {
+                    if err.kind is .WouldBlock {
+                        .Wait { pending: .Detect { fd: move fd, deadline_ns } }
+                    } else {
+                        std.sys.Net.close_quiet(move fd)
+                        .Closed
+                    }
+                }
+            }
+        }
+        .Tls { fd, hs, rx_raw, tx_raw, deadline_ns } => {
+            if now_ns >= deadline_ns {
+                let _ = hs.abort()
+                std.sys.Net.close_quiet(move fd)
+                return .Closed
+            }
+            step_tls_stage(move fd, move hs, move rx_raw, move tx_raw, deadline_ns)
+        }
+        .Http { conn, req_buf, deadline_ns } => {
+            if now_ns >= deadline_ns {
+                conn.close()
+                return .Closed
+            }
+            step_http_stage(move conn, move req_buf, deadline_ns)
+        }
+    }
+}
+
+/// Advances `p` by one non-blocking tick in plain-HTTP mode (when no TLS server is configured).
+pub fn PendingConn.step_plain(
+    move p: PendingConn,
+    now_ns: u64,
+) -> PendingStep needs { std.sys.Net, std.sys.Clock } {
+    match move p {
+        .Detect { fd, deadline_ns } => {
+            if now_ns >= deadline_ns {
+                std.sys.Net.close_quiet(move fd)
+                return .Closed
+            }
+            let first = std.bytes.Bytes.with_capacity(4096)
+            match try std.sys.Net.recv_upto(fd, mut first, 4096) {
+                .Ok(0) => {
+                    std.sys.Net.close_quiet(move fd)
+                    .Closed
+                }
+                .Ok(_) => step_http_stage(Conn.plain(move fd), move first, deadline_ns)
+                .Err(err) => {
+                    if err.kind is .WouldBlock {
+                        .Wait { pending: .Detect { fd: move fd, deadline_ns } }
+                    } else {
+                        std.sys.Net.close_quiet(move fd)
+                        .Closed
+                    }
+                }
+            }
+        }
+        .Tls { fd, hs, .. } => {
+            let _ = hs.abort()
+            std.sys.Net.close_quiet(move fd)
+            .Closed
+        }
+        .Http { conn, req_buf, deadline_ns } => {
+            if now_ns >= deadline_ns {
+                conn.close()
+                return .Closed
+            }
+            step_http_stage(move conn, move req_buf, deadline_ns)
+        }
+    }
+}

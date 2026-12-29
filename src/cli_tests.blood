@@ -44,3 +44,33 @@ test "personalized terminal banner emits ANSI only on interactive TTY" {
     assert has_esc_tty
     assert cv.len > pv.len
 }
+
+test "validate_cli_flags rejects missing or empty values for value-taking flags (#10)" {
+    let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--gui-ipc", "--hdr"]
+    let vals = ["--port", "--fps", "--pin", "--password", "--public", "--relay"]
+
+    // Missing value at end of command line
+    assert validate_cli_flags(["host", "--password"], known, vals) is .Some(_)
+    assert validate_cli_flags(["server", "--port"], ["--port"], ["--port"]) is .Some(_)
+    // Missing value followed by another known flag
+    assert validate_cli_flags(["host", "--password", "--fps", "30"], known, vals) is .Some(_)
+    // Empty string value
+    assert validate_cli_flags(["host", "--password", ""], known, vals) is .Some(_)
+    // Valid values (including a secret starting with '-' that is NOT a known flag)
+    assert validate_cli_flags(["host", "--password", "--secret", "--fps", "60"], known, vals) is .None
+    assert validate_cli_flags(["host", "--relay", "localhost:21116", "--hdr"], known, vals) is .None
+}
+
+test "resolve_socket_addr handles IP literals and localhost hostnames (#10)" {
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        assert blooddesk.net.resolve_socket_addr("127.0.0.1:21116") is .Some(_)
+        assert blooddesk.net.resolve_socket_addr("localhost:21116") is .Some(_)
+        assert blooddesk.net.resolve_socket_addr("LOCALHOST:21116") is .Some(_)
+        assert blooddesk.net.resolve_socket_addr("localhost") is .None
+        assert blooddesk.net.resolve_socket_addr(":21116") is .None
+        assert blooddesk.net.resolve_socket_addr("localhost:99999") is .None
+    }
+}

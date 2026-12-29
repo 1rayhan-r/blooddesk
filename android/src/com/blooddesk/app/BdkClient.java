@@ -306,11 +306,19 @@ public final class BdkClient {
             if (code != 200) {
                 throw new IOException("HTTP " + code);
             }
-            // Drain short JSON response cleanly
+            // Verify JSON response confirms ok:true and exact written byte count
+            StringBuilder respBody = new StringBuilder();
             try (InputStream resp = conn.getInputStream()) {
                 byte[] drain = new byte[256];
-                while (resp.read(drain) != -1) { /* drain */ }
+                int n;
+                while ((n = resp.read(drain)) != -1 && respBody.length() < 1024) {
+                    respBody.append(new String(drain, 0, n, StandardCharsets.UTF_8));
+                }
             } catch (IOException ignored) {}
+            String rb = respBody.toString();
+            if (!rb.contains("\"ok\":true") || !rb.contains("\"bytes\":" + sent)) {
+                throw new IOException("Incomplete upload: " + rb);
+            }
             long ms = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
             return new UploadResult(sent, ms);
         } finally {
