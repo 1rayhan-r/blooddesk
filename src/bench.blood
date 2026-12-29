@@ -13,11 +13,11 @@ pub fn run_all() needs {
     blooddesk.pqc.PqcError,
     blooddesk.proto.ProtoError,
 } {
+    let ansi = blooddesk.term.init()
     let start_rss = std.perf.rss_bytes()
-    println("====================================================================")?
-    println("  BloodDesk v3.3.1 — Reproducible Performance Benchmark Suite")?
-    println("  Zero-Copy GPU DXGI->NVENC · TLS 1.3 · ML-KEM-768 · 2D FlexFEC-03")?
-    println("====================================================================")?
+    let hdr = std.bytes.Bytes.with_capacity(1024)
+    blooddesk.term.push_banner(mut hdr, ansi, "Reproducible Benchmark Suite · Zero-Copy GPU · TLS 1.3 · 2D FlexFEC-03")
+    std.sys.Stdio.write_out(hdr.view_of())?
     if start_rss is .Some(r0) {
         println("  Startup RSS (idle)    : ${r0 / 1_048_576}.${((r0 % 1_048_576) / 1024) / 100} MiB (${r0} bytes)")?
     }

@@ -31,9 +31,12 @@ jobs:
       - name: Run Tests & Formal Model Checking (Native)
         run: blood test
 
-      - name: Build, Benchmark & Smoke-Test Linux GUI (Xvfb)
+      - name: Build, Benchmark & Smoke-Test Linux GUI (Xvfb) + CLI Edition
         run: |
-          blood build --release --opt z --lto thin -o blooddesk
+          blood build --release --opt z --lto full -o blooddesk
+          bash scripts/build-cli.sh blooddesk-cli
+          ./blooddesk-cli
+          ./blooddesk-cli status --json
           ./blooddesk info
           ./blooddesk status --json
           ./blooddesk bench
@@ -63,7 +66,10 @@ jobs:
           blood check --all-errors
           blood lint
           blood test
-          blood build --release --opt z --lto thin -o blooddesk.exe
+          blood build --release --opt z --lto full -o blooddesk.exe
+          powershell -ExecutionPolicy Bypass -File scripts/build-cli.ps1 -Out blooddesk-cli.exe
+          ./blooddesk-cli.exe
+          ./blooddesk-cli.exe status --json
           ./blooddesk.exe info
           ./blooddesk.exe bench
 

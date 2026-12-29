@@ -36,8 +36,9 @@ jobs:
           blood check --all-errors
           blood lint
           blood test
-          blood build --release --opt z --lto thin -o blooddesk-linux-x86_64
-          chmod +x blooddesk-linux-x86_64
+          blood build --release --opt z --lto full -o blooddesk-linux-x86_64
+          bash scripts/build-cli.sh blooddesk-cli-linux-x86_64
+          chmod +x blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64
           VER="${REL_TAG#v}"
 
           # Build Debian/Ubuntu .deb with .desktop launcher + systemd --user host unit
@@ -91,7 +92,7 @@ jobs:
           license = MIT
           EOF
           tar --zstd -cf blooddesk-linux-x86_64.pkg.tar.zst -C pkg_arch .PKGINFO usr
-          ls -lh blooddesk-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst
+          ls -lh blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst
 
       - name: Attach Linux binaries & packages to Release
         env:
@@ -100,12 +101,12 @@ jobs:
         run: |
           for i in 1 2 3 4 5; do
             if gh release view "$REL_TAG" >/dev/null 2>&1; then
-              gh release upload "$REL_TAG" blooddesk-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --clobber
+              gh release upload "$REL_TAG" blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --clobber
               exit 0
             fi
             sleep 5
           done
-          gh release create "$REL_TAG" blooddesk-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --title "BloodDesk $REL_TAG" --generate-notes
+          gh release create "$REL_TAG" blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --title "BloodDesk $REL_TAG" --generate-notes
 
   build-windows:
     name: Build & Upload blooddesk-windows-x86_64.exe
@@ -130,9 +131,10 @@ jobs:
           blood check --all-errors
           blood lint
           blood test
-          blood build --release --opt z --lto thin -o blooddesk-windows-x86_64.exe
-          Compress-Archive -Path blooddesk-windows-x86_64.exe, SKILL.md -DestinationPath blooddesk-windows-x64.zip -Force
-          (Get-Item blooddesk-windows-x86_64.exe, blooddesk-windows-x64.zip) | Select-Object Name, Length
+          blood build --release --opt z --lto full -o blooddesk-windows-x86_64.exe
+          powershell -ExecutionPolicy Bypass -File scripts/build-cli.ps1 -Out blooddesk-cli-windows-x86_64.exe
+          Compress-Archive -Path blooddesk-windows-x86_64.exe, blooddesk-cli-windows-x86_64.exe, SKILL.md -DestinationPath blooddesk-windows-x64.zip -Force
+          (Get-Item blooddesk-windows-x86_64.exe, blooddesk-cli-windows-x86_64.exe, blooddesk-windows-x64.zip) | Select-Object Name, Length
 
       - name: Attach Windows binaries to Release
         shell: pwsh
@@ -143,12 +145,12 @@ jobs:
           for ($i = 0; $i -lt 5; $i++) {
             gh release view $env:REL_TAG 2>$null | Out-Null
             if ($LASTEXITCODE -eq 0) {
-              gh release upload $env:REL_TAG blooddesk-windows-x86_64.exe blooddesk-windows-x64.zip --clobber
+              gh release upload $env:REL_TAG blooddesk-windows-x86_64.exe blooddesk-cli-windows-x86_64.exe blooddesk-windows-x64.zip --clobber
               exit 0
             }
             Start-Sleep -Seconds 5
           }
-          gh release create $env:REL_TAG blooddesk-windows-x86_64.exe blooddesk-windows-x64.zip --title "BloodDesk $($env:REL_TAG)" --generate-notes
+          gh release create $env:REL_TAG blooddesk-windows-x86_64.exe blooddesk-cli-windows-x86_64.exe blooddesk-windows-x64.zip --title "BloodDesk $($env:REL_TAG)" --generate-notes
 
   build-android:
     name: Test, Build & Upload blooddesk-android.apk

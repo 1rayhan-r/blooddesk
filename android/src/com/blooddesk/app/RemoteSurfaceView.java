@@ -499,7 +499,9 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         if (vw <= 0 || vh <= 0 || remoteW <= 0 || remoteH <= 0) return;
         computeDstRect(vw, vh, remoteW, remoteH, dstRect);
         if (h264Mode && videoView.isAvailable()) {
-            videoView.setOpaque(true);
+            boolean fillsView = (dstRect.left <= 0.5f && dstRect.top <= 0.5f
+                    && dstRect.right >= vw - 0.5f && dstRect.bottom >= vh - 0.5f);
+            videoView.setOpaque(fillsView);
             videoView.setVisibility(View.VISIBLE);
             float sx = dstRect.width() / (float) vw;
             float sy = dstRect.height() / (float) vh;

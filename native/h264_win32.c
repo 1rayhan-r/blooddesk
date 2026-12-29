@@ -31,6 +31,7 @@ static const GUID H264_IID_ID3D11VideoContext = {
 
 // Shared dirty-frame generation counter and 1-pass DXGI BGRA / VRAM GPU readers from platform_win32.c.
 extern uint64_t g_bd_win_frame_gen;
+extern uint64_t g_bd_d3d_dev_gen;
 extern ID3D11Device *bd_win_dxgi_get_device(void);
 extern int32_t bd_win_dxgi_read_gpu(
     int32_t (*cb)(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *tex,
@@ -76,8 +77,8 @@ static size_t                  g_sps_pps_len   = 0;
 // Zero-Copy VRAM GPU Pipeline (DXGI -> ID3D11VideoProcessor BGRA->NV12/P010 -> NVENC/QSV/AMF!)
 static int                            g_gpu_enc_active = 0;
 static IMFDXGIDeviceManager          *g_gpu_mgr        = NULL;
-static UINT                           g_gpu_token      = 0;
 static ID3D11Device                  *g_gpu_dev        = NULL;
+static uint64_t                       g_gpu_dev_gen    = 0;
 static ID3D11VideoDevice             *g_gpu_vdev       = NULL;
 static ID3D11VideoContext            *g_gpu_vctx       = NULL;
 static ID3D11VideoProcessorEnumerator *g_gpu_vpenum    = NULL;
@@ -106,7 +107,8 @@ static void gpu_enc_shutdown(void) {
     if (g_gpu_vctx)   { ID3D11VideoContext_Release(g_gpu_vctx); g_gpu_vctx = NULL; }
     if (g_gpu_vdev)   { ID3D11VideoDevice_Release(g_gpu_vdev); g_gpu_vdev = NULL; }
     if (g_gpu_mgr)    { IMFDXGIDeviceManager_Release(g_gpu_mgr); g_gpu_mgr = NULL; }
-    g_gpu_dev = NULL;
+    if (g_gpu_dev)    { ID3D11Device_Release(g_gpu_dev); g_gpu_dev = NULL; }
+    g_gpu_dev_gen = 0;
     g_gpu_vp_sw = 0;
     g_gpu_vp_sh = 0;
     g_gpu_slot = 0;
@@ -429,8 +431,9 @@ static int try_activate_mft(IMFActivate *act, int is_hw_cand, int is_hevc, int i
     g_sps_pps_len = 0;
     if (gpu_attached && gpu_mgr && gpu_dev) {
         g_gpu_mgr = gpu_mgr;
-        g_gpu_token = gpu_token;
+        ID3D11Device_AddRef(gpu_dev);
         g_gpu_dev = gpu_dev;
+        g_gpu_dev_gen = g_bd_d3d_dev_gen;
         g_gpu_enc_active = 1;
     }
     return 1;
@@ -1451,7 +1454,7 @@ static int32_t encode_nv12_buffer(
 
 // Ensures GPU VideoProcessor + 4-slot VRAM NV12/P010 ring + BGRA cursor sprite exist for zero-copy encode.
 static int gpu_enc_ensure_vp(ID3D11Device *dev, ID3D11DeviceContext *ctx, uint32_t sw, uint32_t sh) {
-    if (!dev || !ctx || dev != g_gpu_dev) return 0;
+    if (!dev || !ctx || dev != g_gpu_dev || g_bd_d3d_dev_gen != g_gpu_dev_gen) return 0;
     if (g_gpu_vp && g_gpu_vp_sw == sw && g_gpu_vp_sh == sh && g_gpu_out_view[0]) return 1;
 
     for (int i = 0; i < 4; i++) {
@@ -1583,9 +1586,13 @@ static int32_t on_dxgi_gpu_tex(
     if (cur_vis && g_gpu_cur_view && cur_x >= 0 && cur_y >= 0 && sw > 0 && sh > 0) {
         LONG dx0 = (LONG)(((uint64_t)cur_x * g_enc_w) / sw);
         LONG dy0 = (LONG)(((uint64_t)cur_y * g_enc_h) / sh);
-        if (dx0 < (LONG)g_enc_w && dy0 < (LONG)g_enc_h) {
-            RECT csrc = { 0, 0, 16, 16 };
-            RECT cdst = { dx0, dy0, dx0 + 16, dy0 + 16 };
+        LONG cw = (LONG)g_enc_w - dx0;
+        LONG ch = (LONG)g_enc_h - dy0;
+        if (cw > 16) cw = 16;
+        if (ch > 16) ch = 16;
+        if (dx0 >= 0 && dy0 >= 0 && cw > 0 && ch > 0) {
+            RECT csrc = { 0, 0, cw, ch };
+            RECT cdst = { dx0, dy0, dx0 + cw, dy0 + ch };
             ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(g_gpu_vctx, g_gpu_vp, 1, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             ID3D11VideoContext_VideoProcessorSetStreamSourceRect(g_gpu_vctx, g_gpu_vp, 1, TRUE, &csrc);
             ID3D11VideoContext_VideoProcessorSetStreamDestRect(g_gpu_vctx, g_gpu_vp, 1, TRUE, &cdst);
@@ -1624,18 +1631,27 @@ int32_t bd_h264_capture_and_encode(
     if (out_flags) *out_flags = 0;
 
     if (g_gpu_enc_active) {
-        GpuConvCtx gc = { NULL };
-        int32_t grc = bd_win_dxgi_read_gpu(on_dxgi_gpu_tex, &gc, force_key);
-        if (grc == 0) return 0; // Desktop + cursor idle -> 0.01 ms skip!
-        if (grc > 0 && gc.mb) {
-            int32_t enc = encode_nv12_buffer(gc.mb, force_key, bitrate_bps, out_buf, out_cap, out_flags);
-            if (enc >= 0) {
-                if (out_flags) *out_flags |= 0x80u; // bit 7 = zero-copy VRAM GPU pipeline active
-                return enc;
-            }
+        // Recover zero-copy GPU cleanly after monitor switch / UAC / DXGI_ERROR_ACCESS_LOST device recreation.
+        if (g_bd_d3d_dev_gen != g_gpu_dev_gen && bd_win_dxgi_get_device() != NULL) {
+            uint32_t rw = g_enc_w, rh = g_enc_h, rfps = g_enc_fps, rbr = g_enc_bitrate;
+            int rhevc = g_is_hevc, rhdr = g_is_hdr10;
+            release_mft_only();
+            if (init_video_mft(rhevc, rhdr, rw, rh, rfps, rbr) != 0) return -1;
         }
-        // Gracefully disable zero-copy GPU path if driver rejected surface input, falling back cleanly to 4-thread SSE2.
-        g_gpu_enc_active = 0;
+        if (g_gpu_enc_active) {
+            GpuConvCtx gc = { NULL };
+            int32_t grc = bd_win_dxgi_read_gpu(on_dxgi_gpu_tex, &gc, force_key);
+            if (grc == 0) return 0; // Desktop + cursor idle -> 0.01 ms skip!
+            if (grc > 0 && gc.mb) {
+                int32_t enc = encode_nv12_buffer(gc.mb, force_key, bitrate_bps, out_buf, out_cap, out_flags);
+                if (enc >= 0) {
+                    if (out_flags) *out_flags |= 0x80u; // bit 7 = zero-copy VRAM GPU pipeline active
+                    return enc;
+                }
+            }
+            // Gracefully disable zero-copy GPU path if driver rejected surface input, falling back cleanly to 4-thread SSE2.
+            g_gpu_enc_active = 0;
+        }
     }
 
     BgraConvCtx ctx = { g_enc_w, g_enc_h, NULL };

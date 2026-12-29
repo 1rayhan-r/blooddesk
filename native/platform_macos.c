@@ -942,4 +942,11 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
 int32_t bd_service_manage(int32_t action) { (void)action; return 0; }
 int32_t bd_service_run(void) { return -1; }
 int32_t bd_send_sas(void) { return -1; }
+int32_t bd_term_init(void) {
+    if (!isatty(STDOUT_FILENO)) return 0;
+    if (getenv("NO_COLOR") != NULL) return 0;
+    const char *term = getenv("TERM");
+    if (term && strcmp(term, "dumb") == 0) return 0;
+    return 1;
+}
 #endif

@@ -111,6 +111,7 @@ extern service NativeHost {
     fn service_manage(action: i32) -> i32 = "bd_service_manage"
     fn service_run() -> i32 = "bd_service_run"
     fn send_sas() -> i32 = "bd_send_sas"
+    fn term_init() -> i32 = "bd_term_init"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -183,6 +184,7 @@ pub service DeskPlatform {
     fn service_manage(action: i32) -> i32
     fn service_run() -> i32
     fn send_sas() -> bool
+    fn term_init() -> bool
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -493,6 +495,10 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn send_sas() -> bool {
         NativeHost.send_sas() == 0
+    }
+
+    fn term_init() -> bool {
+        NativeHost.term_init() == 1
     }
 }
 

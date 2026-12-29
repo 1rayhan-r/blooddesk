@@ -1,0 +1,161 @@
+namespace blooddesk.term
+
+// Personalized obsidian-crimson BloodDesk terminal UI (24-bit ANSI TrueColor + UTF-8).
+// Automatically falls back to clean plain text when stdout is piped or NO_COLOR is set.
+
+pub const VERSION: str = "3.3.2"
+
+/// Initializes UTF-8 + VT100 TrueColor + custom terminal window title on interactive TTYs.
+/// Returns `true` when ANSI styling is safe to emit.
+pub fn init() -> bool needs { std.sys.Stdio, blooddesk.platform.DeskPlatform } {
+    let ok = blooddesk.platform.DeskPlatform.term_init()
+    if ok {
+        // Set xterm/Windows Terminal tab title via OSC 0 (harmless no-op if unsupported).
+        let osc = std.bytes.Bytes.with_capacity(32)
+        osc.push_byte(27)
+        osc.push_str("]0;BloodDesk CLI v")
+        osc.push_str(VERSION)
+        osc.push_byte(7)
+        let wrote: bool = try {
+            std.sys.Stdio.write_out(osc.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote { return false }
+    }
+    ok
+}
+
+/// Appends an ANSI SGR sequence (`ESC[<codes>m`) when `ansi` is true.
+pub fn push_sgr(mut out: std.bytes.Bytes, ansi: bool, codes: str) {
+    if !ansi { return }
+    out.push_byte(27)
+    out.push_byte('[')
+    out.push_str(codes)
+    out.push_byte('m')
+}
+
+/// Appends styled text and resets formatting when `ansi` is true.
+pub fn push_styled(mut out: std.bytes.Bytes, ansi: bool, codes: str, text: str) {
+    if ansi {
+        push_sgr(mut out, true, codes)
+        out.push_str(text)
+        push_sgr(mut out, true, "0")
+    } else {
+        out.push_str(text)
+    }
+}
+
+/// Crimson accent (`#DF1514` bold).
+pub const C_BLOOD: str = "1;38;2;223;21;20"
+/// Bright crimson glow (`#FF3330` bold).
+pub const C_BLOOD_HI: str = "1;38;2;255;51;48"
+/// Bone-white primary ink (`#EFECE6` bold).
+pub const C_BONE: str = "1;38;2;239;236;230"
+/// Secondary soft white (`#D4D0C8`).
+pub const C_TEXT: str = "38;2;212;208;200"
+/// Muted ash grey (`#7D8291`).
+pub const C_MUTED: str = "38;2;125;130;145"
+/// Emerald live status (`#18C97E` bold).
+pub const C_LIVE: str = "1;38;2;24;201;126"
+/// Hairline rule grey (`#363946`).
+pub const C_RULE: str = "38;2;54;57;70"
+
+/// Renders the signature BloodDesk blood-drop emblem + wordmark banner into `out`.
+pub fn push_banner(mut out: std.bytes.Bytes, ansi: bool, subtitle: str) {
+    if ansi {
+        out.push_str("\n")
+        out.push_str("    ")
+        push_styled(mut out, true, C_BLOOD_HI, "  ▄▄  ")
+        out.push_str("   ")
+        push_styled(mut out, true, C_BLOOD_HI, "██████╗ ██╗      ██████╗  ██████╗ ██████╗ ")
+        push_styled(mut out, true, C_BONE, "██████╗ ███████╗███████╗██╗  ██╗\n")
+
+        out.push_str("    ")
+        push_styled(mut out, true, C_BLOOD_HI, " ▄██▄ ")
+        out.push_str("   ")
+        push_styled(mut out, true, C_BLOOD_HI, "██╔══██╗██║     ██╔═══██╗██╔═══██╗██╔══██╗")
+        push_styled(mut out, true, C_BONE, "██╔══██╗██╔════╝██╔════╝██║ ██╔╝\n")
+
+        out.push_str("    ")
+        push_styled(mut out, true, C_BLOOD, "██████")
+        out.push_str("   ")
+        push_styled(mut out, true, C_BLOOD, "██████╔╝██║     ██║   ██║██║   ██║██║  ██║")
+        push_styled(mut out, true, C_BONE, "██║  ██║█████╗  ███████╗█████╔╝ \n")
+
+        out.push_str("    ")
+        push_styled(mut out, true, C_BLOOD, "██████")
+        out.push_str("   ")
+        push_styled(mut out, true, C_BLOOD, "██╔══██╗██║     ██║   ██║██║   ██║██║  ██║")
+        push_styled(mut out, true, C_BONE, "██║  ██║██╔══╝  ╚════██║██╔═██╗ \n")
+
+        out.push_str("    ")
+        push_styled(mut out, true, C_BLOOD, " ▀██▀ ")
+        out.push_str("   ")
+        push_styled(mut out, true, C_BLOOD, "██████╔╝███████╗╚██████╔╝╚██████╔╝██████╔╝")
+        push_styled(mut out, true, C_BONE, "██████╔╝███████╗███████║██║  ██╗\n")
+
+        out.push_str("             ")
+        push_styled(mut out, true, C_MUTED, "╚═════╝ ╚══════╝ ╚═════╝  ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝╚══════╝╚═╝  ╚═╝\n")
+
+        out.push_str("    ")
+        push_styled(mut out, true, C_BLOOD, "━━━━━━")
+        push_styled(mut out, true, C_RULE, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+        out.push_str("    ")
+        push_styled(mut out, true, C_BLOOD_HI, "● ")
+        push_styled(mut out, true, C_BONE, "v")
+        push_styled(mut out, true, C_BONE, VERSION)
+        push_styled(mut out, true, C_MUTED, "  ·  ")
+        push_styled(mut out, true, C_TEXT, subtitle)
+        out.push_str("\n")
+        out.push_str("    ")
+        push_styled(mut out, true, C_RULE, "────────────────────────────────────────────────────────────────────────────────────\n")
+    } else {
+        out.push_str("====================================================================\n")
+        out.push_str("  BloodDesk v")
+        out.push_str(VERSION)
+        out.push_str(" — ")
+        out.push_str(subtitle)
+        out.push_str("\n====================================================================\n")
+    }
+}
+
+/// Appends a horizontal rule matching the BloodDesk darkroom theme.
+pub fn push_rule(mut out: std.bytes.Bytes, ansi: bool) {
+    if ansi {
+        out.push_str("    ")
+        push_styled(mut out, true, C_RULE, "────────────────────────────────────────────────────────────────────────────────────\n")
+    } else {
+        out.push_str("--------------------------------------------------------------------\n")
+    }
+}
+
+/// Appends a crimson section label (`▸ TITLE`).
+pub fn push_section(mut out: std.bytes.Bytes, ansi: bool, title: str) {
+    if ansi {
+        out.push_str("\n    ")
+        push_styled(mut out, true, C_BLOOD_HI, "▸ ")
+        push_styled(mut out, true, C_BONE, title)
+        out.push_str("\n")
+    } else {
+        out.push_str("\n")
+        out.push_str(title)
+        out.push_str(":\n")
+    }
+}
+
+/// Appends an aligned key-value row with optional color styling.
+pub fn push_kv(mut out: std.bytes.Bytes, ansi: bool, key: str, val: str, val_style: str) {
+    if ansi {
+        out.push_str("      ")
+        push_styled(mut out, true, C_MUTED, key)
+        push_styled(mut out, true, val_style, val)
+        out.push_str("\n")
+    } else {
+        out.push_str("  ")
+        out.push_str(key)
+        out.push_str(val)
+        out.push_str("\n")
+    }
+}

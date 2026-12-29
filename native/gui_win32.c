@@ -55,7 +55,7 @@
 #define WM_UPD_READY    (WM_USER + 3)
 #define WM_UPD_DONE     (WM_USER + 4)
 
-#define BD_CUR_VERSION  "3.3.1"
+#define BD_CUR_VERSION  "3.3.2"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 // ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
@@ -1675,7 +1675,7 @@ static void paint_app(HDC hdc) {
     int st_tw = measure_text_utf8(st_txt, g_app.f_small);
     if (st_tw > dp(128)) st_tw = dp(128);
     int st_tx = sx + sw - st_tw;
-    fill_circle((float)(st_tx - dp(8)), (float)dp(34), (float)dp(3.5f), dot_c);
+    fill_circle((float)(st_tx - dp(8)), (float)dp(34), (float)dp(7) * 0.5f, dot_c);
     draw_text_utf8(st_txt, st_tx, dp(22), st_tw + dp(2), dp(24), g_app.f_small, C_SEC, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Precision darkroom QR instrument frame (nested 12px outer card -> 8px ivory QR tray)

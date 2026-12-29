@@ -78,6 +78,7 @@ static const GUID BD_PLAT_IID_ID3D10Multithread = {
 };
 
 // Shared capture generation counter read by h264_win32.c to skip RGBA->NV12 when desktop + cursor are idle.
+uint64_t g_bd_d3d_dev_gen = 0;
 uint64_t g_bd_win_frame_gen = 0;
 
 // ---- Software cursor composite (saved background prevents trails on partial DXGI dirty updates) ----
@@ -369,6 +370,7 @@ static int dxgi_try_init(void) {
     }
 
     g_dxgi_active = 1;
+    g_bd_d3d_dev_gen++;
     return 1;
 }
 
@@ -1702,4 +1704,18 @@ int32_t bd_service_manage(int32_t action) {
     }
     CloseServiceHandle(scm);
     return -1;
+}
+
+// Enables UTF-8 + 24-bit ANSI VT100 styling & sets custom terminal window title when attached to a real console TTY.
+// Returns 1 on interactive TTY, 0 when redirected/piped (keeps --json & scripts 100% clean plain text).
+int32_t bd_term_init(void) {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!hOut || hOut == INVALID_HANDLE_VALUE) return 0;
+    DWORD mode = 0;
+    if (!GetConsoleMode(hOut, &mode)) return 0;
+    if (getenv("NO_COLOR") != NULL) return 0;
+    SetConsoleOutputCP(65001u);
+    SetConsoleMode(hOut, mode | 0x0004u /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
+    SetConsoleTitleW(L"BloodDesk CLI");
+    return 1;
 }

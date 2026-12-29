@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "3.3.1"
+    version: "3.3.2"
     entry: "blooddesk.main"
     src: "src"
     deps: [
@@ -59,20 +59,21 @@ Package {
             "bd_service_manage",
             "bd_service_run",
             "bd_send_sas",
+            "bd_term_init",
         ]
         windows: Link {
             c_sources: ["native/platform_win32.c", "native/bd_jpeg.c", "native/h264_win32.c", "native/audio_win32.c", "native/gui_win32.c", "native/viewer_win32.c"]
-            c_flags: ["-std=c11", "-O3", "-Wall", "-Wextra"]
+            c_flags: ["-std=c11", "-Oz", "-ffunction-sections", "-fdata-sections", "-D_CRT_SECURE_NO_WARNINGS", "-Wall", "-Wextra"]
             libs: ["user32", "gdi32", "d3d11", "dxgi", "winmm", "dxguid", "mfplat", "mfuuid", "ole32", "oleaut32", "strmiids", "dwmapi", "shell32", "ws2_32", "advapi32", "bcrypt", "wtsapi32", "winhttp"]
         }
         linux: Link {
             c_sources: ["native/platform_posix.c", "native/gui_linux.c", "native/viewer_linux.c", "native/bd_jpeg.c"]
-            c_flags: ["-std=c11", "-O3", "-Wall", "-Wextra"]
+            c_flags: ["-std=c11", "-Oz", "-ffunction-sections", "-fdata-sections", "-Wall", "-Wextra"]
             libs: ["dl", "m", "pthread"]
         }
         macos: Link {
             c_sources: ["native/platform_macos.c", "native/bd_jpeg.c"]
-            c_flags: ["-std=c11", "-O3", "-Wall", "-Wextra"]
+            c_flags: ["-std=c11", "-Oz", "-ffunction-sections", "-fdata-sections", "-Wall", "-Wextra"]
             libs: ["dl", "m", "pthread"]
         }
     }

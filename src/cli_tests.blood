@@ -21,3 +21,26 @@ test "a mistyped flag is not mistaken for a known one" {
     assert unknown_flag_vals(["host", "--password", "--secret"], known, vals) is .None
     assert unknown_flag_vals(["host", "--password", "--secret", "--bogus"], known, vals) is .Some("--bogus")
 }
+
+test "personalized terminal banner emits ANSI only on interactive TTY" {
+    let plain = std.bytes.Bytes.with_capacity(512)
+    blooddesk.term.push_banner(mut plain, false, "Plain Test")
+    blooddesk.term.push_kv(mut plain, false, "Key : ", "Val", blooddesk.term.C_BLOOD_HI)
+    let pv = plain.view_of()
+    let has_esc_plain = false
+    for i in 0..pv.len {
+        if pv[i] == 27 { has_esc_plain = true }
+    }
+    assert !has_esc_plain
+
+    let colored = std.bytes.Bytes.with_capacity(2048)
+    blooddesk.term.push_banner(mut colored, true, "TTY Test")
+    blooddesk.term.push_kv(mut colored, true, "Key : ", "Val", blooddesk.term.C_BLOOD_HI)
+    let cv = colored.view_of()
+    let has_esc_tty = false
+    for i in 0..cv.len {
+        if cv[i] == 27 { has_esc_tty = true }
+    }
+    assert has_esc_tty
+    assert cv.len > pv.len
+}

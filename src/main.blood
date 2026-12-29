@@ -75,7 +75,7 @@ priv fn run_cli() -> u8 needs {
     let args = std.os.args()
     if args.len() == 0 {
         let rc = blooddesk.platform.DeskPlatform.gui_run(true)
-        if rc < 0 { print_usage()? }
+        if rc < 0 { print_cli_home()? }
         return 0
     }
 
@@ -109,6 +109,10 @@ priv fn run_cli() -> u8 needs {
         let target = args[1]
         let pin = parse_str_flag(args, "--pin", "")
         let rc = blooddesk.platform.DeskPlatform.viewer_run(target, pin)
+        if rc == -99 {
+            std.sys.Stdio.eprintln("[blooddesk-cli] Native GPU viewer requires the full desktop edition (blooddesk). Use a browser or download blooddesk-windows-x86_64.exe.")
+            return 1
+        }
         if rc != 0 {
             std.sys.Stdio.eprintln("[blooddesk] Native viewer exited with code $rc")
             return 1
@@ -380,20 +384,21 @@ priv fn run_status_cli(as_json: bool) needs {
         }
     }
     if as_json {
-        let j = "{\"version\":\"3.3.1\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
+        let j = "{\"version\":\"3.3.2\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(j).view_of())?
     } else {
-        let out = """
-BloodDesk v3.3.1 Status
-  Device ID      : $id_str
-  LAN Address    : http://$lan_ip:21118
-  Tailscale IP   : ${if ts_ip.is_empty() { "(none)" } else { ts_ip }}
-  Active Display : $sz_txt ($mon_cnt monitor(s))
-  Virtual Display: $vdd_lbl
-  System Service : $svc_lbl (Lock Screen / UAC)
-  Unattended Auth: $has_pass
-"""
-        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+        let ansi = blooddesk.term.init()
+        let out = std.bytes.Bytes.with_capacity(2048)
+        blooddesk.term.push_banner(mut out, ansi, "Host Telemetry & Status")
+        blooddesk.term.push_kv(mut out, ansi, "Device ID       : ", id_str, blooddesk.term.C_BONE)
+        blooddesk.term.push_kv(mut out, ansi, "LAN HTTPS       : ", "https://$lan_ip:21118 (TLS 1.3)", blooddesk.term.C_BLOOD_HI)
+        blooddesk.term.push_kv(mut out, ansi, "Tailscale IP    : ", if ts_ip.is_empty() { "(none)" } else { ts_ip }, blooddesk.term.C_TEXT)
+        blooddesk.term.push_kv(mut out, ansi, "Active Display  : ", "$sz_txt ($mon_cnt monitor(s))", blooddesk.term.C_TEXT)
+        blooddesk.term.push_kv(mut out, ansi, "Virtual Display : ", vdd_lbl, blooddesk.term.C_TEXT)
+        blooddesk.term.push_kv(mut out, ansi, "System Service  : ", "$svc_lbl (Lock Screen / UAC)", if svc_rc == 2 { blooddesk.term.C_LIVE } else { blooddesk.term.C_MUTED })
+        blooddesk.term.push_kv(mut out, ansi, "Unattended Auth : ", "$has_pass", if has_pass { blooddesk.term.C_LIVE } else { blooddesk.term.C_MUTED })
+        blooddesk.term.push_rule(mut out, ansi)
+        std.sys.Stdio.write_out(out.view_of())?
     }
 }
 
@@ -485,22 +490,63 @@ priv fn print_info() needs {
         .Ok(sz) => "${sz.width}x${sz.height} RGBA (native capture active)"
         .Err(_) => "synthetic/headless fallback"
     }
-    let out = """
-BloodDesk v3.3.1 (written in Blood · Zero-Copy GPU BloodRTC H.265/HDR10 + TLS 1.3 LAN + UDP Input · BloodHTTP)
-  Device ID      : $id_str (persistent Ed25519 identity)
-  Ed25519 PubKey : $pk_hex
-  Unattended Auth: $has_pass
-  Wire Security  : DTLS 1.2 + SRTP-GCM (Browser) · X25519 + AES-256-GCM (Native)
-  Display        : $mon
-  Wire Protocol  : BloodRTC (H.265/HDR10/H.264 + TWCC + 2D FlexFEC-03 + RTX) · BloodHTTP · BDU1
-"""
-    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    let ansi = blooddesk.term.init()
+    let out = std.bytes.Bytes.with_capacity(2048)
+    blooddesk.term.push_banner(mut out, ansi, "Zero-Copy GPU BloodRTC · TLS 1.3 LAN · UDP Input")
+    blooddesk.term.push_kv(mut out, ansi, "Device ID       : ", "$id_str (persistent Ed25519)", blooddesk.term.C_BONE)
+    blooddesk.term.push_kv(mut out, ansi, "Ed25519 PubKey  : ", pk_hex, blooddesk.term.C_MUTED)
+    blooddesk.term.push_kv(mut out, ansi, "Unattended Auth : ", "$has_pass", if has_pass { blooddesk.term.C_LIVE } else { blooddesk.term.C_MUTED })
+    blooddesk.term.push_kv(mut out, ansi, "Wire Security   : ", "DTLS 1.2 + SRTP-GCM · TLS 1.3 LAN · X25519 + AES-256-GCM", blooddesk.term.C_TEXT)
+    blooddesk.term.push_kv(mut out, ansi, "Display         : ", mon, blooddesk.term.C_TEXT)
+    blooddesk.term.push_kv(mut out, ansi, "Wire Protocol   : ", "BloodRTC (H.265/HDR10/H.264 + TWCC + 2D FlexFEC-03) · BloodHTTP · BDU1", blooddesk.term.C_BLOOD_HI)
+    blooddesk.term.push_rule(mut out, ansi)
+    std.sys.Stdio.write_out(out.view_of())?
 }
 
-priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let msg = """
-BloodDesk v3.3.1 — 120 FPS Zero-Copy GPU WebRTC (H.265/HDR10 + TLS 1.3 LAN + 2D FlexFEC-03) remote desktop in Blood
+priv fn print_cli_home() needs {
+    std.sys.Stdio,
+    std.sys.Random,
+    std.sys.Net,
+    blooddesk.platform.DeskPlatform,
+} fails { std.sys.IoError, std.os.Errno } {
+    let ansi = blooddesk.term.init()
+    let ident = load_or_create_identity()?
+    let dev_id = blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
+    let id_str = blooddesk.proto.format_device_id(dev_id)
+    let sz_txt = match try blooddesk.platform.DeskPlatform.screen_size() {
+        .Ok(sz) => "${sz.width}x${sz.height}"
+        .Err(_) => "headless"
+    }
+    let addrs = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => [] }
+    let lan_ip = "127.0.0.1"
+    for i in 0..addrs.len() {
+        let o = addrs[i].octets()
+        if ((o[0] == 192 && o[1] == 168 && o[2] != 56 && o[2] != 137) || o[0] == 10) && lan_ip == "127.0.0.1" {
+            lan_ip = addrs[i].text()
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(3072)
+    blooddesk.term.push_banner(mut out, ansi, "Ultra-Light CLI Edition · Zero-Copy GPU 120 FPS · TLS 1.3 LAN")
+    blooddesk.term.push_kv(mut out, ansi, "Device ID : ", id_str, blooddesk.term.C_BONE)
+    blooddesk.term.push_kv(mut out, ansi, "Monitor   : ", sz_txt, blooddesk.term.C_TEXT)
+    blooddesk.term.push_kv(mut out, ansi, "LAN Ready : ", "https://$lan_ip:21118", blooddesk.term.C_BLOOD_HI)
+    blooddesk.term.push_section(mut out, ansi, "QUICK START")
+    blooddesk.term.push_kv(mut out, ansi, "blooddesk-cli host --fps 120    ", "Start 120 FPS zero-copy GPU host + QR + TLS 1.3", blooddesk.term.C_TEXT)
+    blooddesk.term.push_kv(mut out, ansi, "blooddesk-cli status [--json]   ", "Show Device ID, IPs, monitors & service state", blooddesk.term.C_TEXT)
+    blooddesk.term.push_kv(mut out, ansi, "blooddesk-cli server            ", "Run self-hosted multi-session Rendezvous+Relay", blooddesk.term.C_TEXT)
+    blooddesk.term.push_kv(mut out, ansi, "blooddesk-cli display list      ", "Manage physical & virtual displays", blooddesk.term.C_TEXT)
+    blooddesk.term.push_kv(mut out, ansi, "blooddesk-cli wake <MAC>        ", "Wake a sleeping PC via Wake-on-LAN", blooddesk.term.C_TEXT)
+    blooddesk.term.push_kv(mut out, ansi, "blooddesk-cli bench             ", "Run live GPU + codec + crypto benchmarks", blooddesk.term.C_TEXT)
+    blooddesk.term.push_kv(mut out, ansi, "blooddesk-cli help              ", "Full command reference", blooddesk.term.C_MUTED)
+    blooddesk.term.push_rule(mut out, ansi)
+    std.sys.Stdio.write_out(out.view_of())?
+}
 
+priv fn print_usage() needs { std.sys.Stdio, blooddesk.platform.DeskPlatform } fails { std.sys.IoError } {
+    let ansi = blooddesk.term.init()
+    let out = std.bytes.Bytes.with_capacity(4096)
+    blooddesk.term.push_banner(mut out, ansi, "120 FPS Zero-Copy GPU WebRTC · TLS 1.3 LAN · 2D FlexFEC-03")
+    let msg = """
 USAGE:
   blooddesk [ui]
       Launch the native Desktop GUI (Windows Win32 & Linux X11/XWayland darkroom UI, live QR, 8 languages).
@@ -530,12 +576,13 @@ USAGE:
       Resolve a 9-digit Device ID via the BloodDesk Rendezvous server.
 
   blooddesk bench
-      Run reproducible 1080p/1440p dirty-tile, AEAD, wire, and live capture benchmarks.
+      Run reproducible 1080p/1440p dirty-tile, AEAD, wire, and live zero-copy GPU benchmarks.
 
   blooddesk info
       Show persistent 9-digit Device ID, Ed25519 fingerprint, and display backend.
 """
-    std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    out.push_str(msg)
+    std.sys.Stdio.write_out(out.view_of())?
 }
 
 /// True when the arguments after the subcommand ask for help (before `--`).

@@ -4,7 +4,9 @@
 // + Direct3D 11 Flip-Model VideoProcessor GPU NV12->BGRA presentation + WH_KEYBOARD_LL global shortcuts.
 
 #if defined(_WIN32)
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <winsock2.h>
@@ -778,13 +780,17 @@ typedef struct {
     RECT video_rc;
 } VideoPipeline;
 
-static void vp_release_views(VideoPipeline *v) {
+static void vp_clear_zv_cache(VideoPipeline *v) {
     for (int i = 0; i < v->zv_count; i++) {
         if (v->zv_view[i]) { ID3D11VideoProcessorInputView_Release(v->zv_view[i]); v->zv_view[i] = NULL; }
         v->zv_tex[i] = NULL;
         v->zv_sub[i] = 0;
     }
     v->zv_count = 0;
+}
+
+static void vp_release_views(VideoPipeline *v) {
+    vp_clear_zv_cache(v);
     if (v->in_view)  { ID3D11VideoProcessorInputView_Release(v->in_view); v->in_view = NULL; }
     if (v->nv12_tex) { ID3D11Texture2D_Release(v->nv12_tex); v->nv12_tex = NULL; }
     if (v->vp)       { ID3D11VideoProcessor_Release(v->vp); v->vp = NULL; }
@@ -810,6 +816,7 @@ static void vp_destroy_d3d(VideoPipeline *v) {
 }
 
 static void vp_destroy_dec(VideoPipeline *v) {
+    vp_clear_zv_cache(v);
     if (v->in_buf)  { IMFMediaBuffer_Release(v->in_buf); v->in_buf = NULL; }
     if (v->in_samp) { IMFSample_Release(v->in_samp); v->in_samp = NULL; }
     v->in_buf_cap = 0;

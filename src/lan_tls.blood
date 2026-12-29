@@ -90,6 +90,7 @@ pub struct Conn {
     pub is_tls: bool
     priv sess: Option<tls.Session>
     priv rx_raw: std.bytes.Bytes
+    priv rx_tmp: std.bytes.Bytes
     priv plain_buf: std.bytes.Bytes
     priv plain_off: u64
     priv tx_raw: std.bytes.Bytes
@@ -120,12 +121,6 @@ priv fn raw_send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.s
     true
 }
 
-priv fn raw_send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let tx = std.bytes.Bytes.with_capacity(data.len)
-    tx.push_bytes(data)
-    raw_send_bytes(fd, tx)
-}
-
 priv fn flush_tls_tx(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
     if tx.len() == 0 { return true }
     let ok = raw_send_bytes(fd, tx)
@@ -140,6 +135,7 @@ pub fn Conn.plain(move fd: std.os.Fd) -> Conn {
         is_tls: false
         sess: .None
         rx_raw: std.bytes.Bytes.with_capacity(0)
+        rx_tmp: std.bytes.Bytes.with_capacity(0)
         plain_buf: std.bytes.Bytes.with_capacity(0)
         plain_off: 0
         tx_raw: std.bytes.Bytes.with_capacity(0)
@@ -168,6 +164,7 @@ pub fn Conn.accept_with_tls(
             is_tls: false
             sess: .None
             rx_raw: std.bytes.Bytes.with_capacity(0)
+            rx_tmp: std.bytes.Bytes.with_capacity(0)
             plain_buf: move first
             plain_off: 0
             tx_raw: std.bytes.Bytes.with_capacity(0)
@@ -205,6 +202,7 @@ pub fn Conn.accept_with_tls(
                     is_tls: true
                     sess: .Some(move session)
                     rx_raw: move rx_raw
+                    rx_tmp: std.bytes.Bytes.with_capacity(16_384)
                     plain_buf: std.bytes.Bytes.with_capacity(8192)
                     plain_off: 0
                     tx_raw: move tx_raw
@@ -269,7 +267,6 @@ pub fn Conn.recv_upto(
     }
     if c.peer_eof { return 0 }
 
-    let tmp = std.bytes.Bytes.with_capacity(16_384)
     while true {
         // First decrypt any complete TLS 1.3 record(s) already sitting in `rx_raw`.
         let need_more_wire = false
@@ -306,9 +303,9 @@ pub fn Conn.recv_upto(
             return drain_plain_buf(mut c, mut dst, max)
         }
 
-        // Read more encrypted bytes from the TCP socket (propagates WouldBlock when non-blocking).
-        tmp.clear()
-        let got = std.sys.Net.recv_upto(c.fd, mut tmp, 16_384)?
+        // Read more encrypted bytes from the TCP socket (propagates WouldBlock when non-blocking, zero alloc).
+        c.rx_tmp.clear()
+        let got = std.sys.Net.recv_upto(c.fd, mut c.rx_tmp, 16_384)?
         if got == 0 {
             match move c.sess {
                 .Some(s) => {
@@ -320,7 +317,7 @@ pub fn Conn.recv_upto(
             c.peer_eof = true
             return 0
         }
-        c.rx_raw.push_bytes(tmp.view_of())
+        c.rx_raw.push_bytes(c.rx_tmp.view_of())
     }
     0
 }
@@ -329,7 +326,9 @@ pub fn Conn.recv_upto(
 pub fn Conn.send_all(mut c: Conn, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
     if data.len == 0 { return true }
     if !c.is_tls {
-        return raw_send_all(c.fd, data)
+        c.tx_raw.clear()
+        c.tx_raw.push_bytes(data)
+        return flush_tls_tx(c.fd, mut c.tx_raw)
     }
     let off: u64 = 0
     while off < data.len {
