@@ -1023,10 +1023,6 @@ int32_t bd_audio_read_adpcm(uint8_t *dst, size_t cap) { (void)dst; (void)cap; re
 void bd_audio_stop(void) {}
 void bd_win_trim_memory(void) {}
 int32_t bd_gui_run(int32_t auto_wan) { (void)auto_wan; return -1; }
-int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *pin, size_t pin_len) {
-    (void)target; (void)target_len; (void)pin; (void)pin_len;
-    return -1;
-}
 int32_t bd_service_manage(int32_t action) { (void)action; return 0; }
 int32_t bd_service_run(void) { return -1; }
 int32_t bd_send_sas(void) { return -1; }

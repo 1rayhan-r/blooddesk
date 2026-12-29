@@ -420,6 +420,7 @@ pub fn viewer_html(
   <button class="dock-handle" id="dockToggle" type="button" aria-label="Toggle toolbar">▴</button>
 </div>
 <input id="filePicker" type="file" multiple style="display:none" />
+<input id="dirPicker" type="file" webkitdirectory multiple style="display:none" />
 
 <div class="pop" id="viewPop" popover="auto">
   <div class="pop-title">Video quality</div>
@@ -462,6 +463,7 @@ pub fn viewer_html(
   <div class="pop-title" id="filePopTitle">PC Files (Downloads/BloodDesk)</div>
   <div class="pop-row">
     <button class="btn primary" id="fileUploadBtn" type="button">Upload files</button>
+    <button class="btn" id="dirUploadBtn" type="button">Upload folder</button>
     <button class="btn" id="fileRefreshBtn" type="button">Refresh</button>
   </div>
   <div class="file-list" id="fileList"><div class="file-empty">—</div></div>
@@ -536,14 +538,14 @@ pub fn viewer_html(
   const toastEl = document.getElementById('toast');
 
   const I18N = {
-    es:{pinLabel:'PIN o contraseña',connect:'Conectar',connecting:'Conectando...',qrCode:'Código QR',view:'Vista',keys:'Atajos',clip:'Portapapeles',file:'Archivos',kb:'Teclado',fs:'Completa',exit:'Salir',qTitle:'Calidad de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exacto',fit:'Ajustar',ctrl:'Control',viewOnly:'Solo ver',kTitle:'Atajos rápidos',cad:'Ctrl+Alt+Supr',cTitle:'Portapapeles remoto',cPh:'Texto para enviar al PC...',cSend:'Enviar al PC',cPull:'Traer del PC',fTitle:'Archivos del PC (Downloads/BloodDesk)',fUp:'Subir archivos',fRef:'Actualizar',fEmpty:'Carpeta vacía — sube o guarda archivos en Downloads/BloodDesk',qrTitle:'Conectar desde el móvil',qrSub:'Escanea con la app BloodDesk Android',copyCode:'Copiar código',close:'Cerrar',copied:'Código copiado',copyFail:'Selecciona y pulsa Ctrl+C para copiar',sent:'Enviado al PC',pulled:'Portapapeles traído del PC',badPin:'PIN o contraseña incorrectos',locked:'Sesión bloqueada tras 3 intentos',busy:'Otro visor ya está conectado',connFailed:'No se pudo conectar con el equipo',disconnected:'Conexión perdida con el equipo',barLbl:'Controles de sesión',metricsLbl:'Métricas',toggleBarLbl:'Mostrar u ocultar barra',kbLbl:'Entrada de teclado móvil'},
-    en:{pinLabel:'PIN or password',connect:'Connect',connecting:'Connecting...',qrCode:'QR Code',view:'View',keys:'Shortcuts',clip:'Clipboard',file:'Files',kb:'Keyboard',fs:'Fullscreen',exit:'Exit',qTitle:'Video quality',q2:'Fast',q1:'Sharp',q0:'Exact',fit:'Fit',ctrl:'Control',viewOnly:'View only',kTitle:'Quick shortcuts',cad:'Ctrl+Alt+Del',cTitle:'Remote clipboard',cPh:'Text to send to PC...',cSend:'Send to PC',cPull:'Pull from PC',fTitle:'PC Files (Downloads/BloodDesk)',fUp:'Upload files',fRef:'Refresh',fEmpty:'Folder is empty — upload or place files in Downloads/BloodDesk',qrTitle:'Connect from mobile',qrSub:'Scan with BloodDesk Android app',copyCode:'Copy code',close:'Close',copied:'Code copied',copyFail:'Select and press Ctrl+C to copy',sent:'Sent to PC',pulled:'Clipboard pulled from PC',badPin:'Invalid PIN or password',locked:'Session locked after 3 attempts',busy:'Another viewer is connected',connFailed:'Could not connect to host',disconnected:'Connection lost',barLbl:'Session controls',metricsLbl:'Metrics',toggleBarLbl:'Toggle toolbar',kbLbl:'Mobile keyboard input'},
-    fr:{pinLabel:'PIN ou mot de passe',connect:'Connecter',connecting:'Connexion...',qrCode:'Code QR',view:'Vue',keys:'Raccourcis',clip:'Presse-papiers',file:'Fichiers',kb:'Clavier',fs:'Plein écran',exit:'Quitter',qTitle:'Qualité vidéo',q2:'Rapide',q1:'Net',q0:'Exact',fit:'Ajuster',ctrl:'Contrôle',viewOnly:'Lecture seule',kTitle:'Raccourcis',cad:'Ctrl+Alt+Suppr',cTitle:'Presse-papiers',cPh:'Texte à envoyer au PC...',cSend:'Envoyer au PC',cPull:'Récupérer',fTitle:'Fichiers du PC (Downloads/BloodDesk)',fUp:'Envoyer des fichiers',fRef:'Actualiser',fEmpty:'Dossier vide',qrTitle:'Connecter sur mobile',qrSub:'Scannez avec BloodDesk Android',copyCode:'Copier le code',close:'Fermer',copied:'Code copié',copyFail:'Sélectionnez et faites Ctrl+C',sent:'Envoyé au PC',pulled:'Presse-papiers reçu',badPin:'PIN ou mot de passe invalide',locked:'Verrouillé après 3 essais',busy:'Un autre utilisateur est connecté',connFailed:'Impossible de se connecter à l’hôte',disconnected:'Connexion perdue',barLbl:'Contrôles de session',metricsLbl:'Métriques',toggleBarLbl:'Afficher ou masquer la barre',kbLbl:'Saisie clavier mobile'},
-    de:{pinLabel:'PIN oder Passwort',connect:'Verbinden',connecting:'Verbinde...',qrCode:'QR-Code',view:'Ansicht',keys:'Tasten',clip:'Zwischenablage',file:'Dateien',kb:'Tastatur',fs:'Vollbild',exit:'Beenden',qTitle:'Videoqualität',q2:'Schnell',q1:'Scharf',q0:'Exakt',fit:'Anpassen',ctrl:'Steuerung',viewOnly:'Nur Ansicht',kTitle:'Kurzbefehle',cad:'Strg+Alt+Entf',cTitle:'Zwischenablage',cPh:'Text an PC senden...',cSend:'An PC senden',cPull:'Vom PC holen',fTitle:'PC-Dateien (Downloads/BloodDesk)',fUp:'Dateien hochladen',fRef:'Aktualisieren',fEmpty:'Ordner ist leer',qrTitle:'Per Handy verbinden',qrSub:'Mit BloodDesk Android scannen',copyCode:'Code kopieren',close:'Schließen',copied:'Code kopiert',copyFail:'Markieren und Strg+C drücken',sent:'An PC gesendet',pulled:'Vom PC geholt',badPin:'PIN oder Passwort falsch',locked:'Nach 3 Versuchen gesperrt',busy:'Ein anderer Betrachter ist verbunden',connFailed:'Verbindung zum Host fehlgeschlagen',disconnected:'Verbindung verloren',barLbl:'Sitzungssteuerung',metricsLbl:'Metriken',toggleBarLbl:'Leiste ein- oder ausblenden',kbLbl:'Mobile Tastatureingabe'},
-    pt:{pinLabel:'PIN ou senha',connect:'Conectar',connecting:'Conectando...',qrCode:'Código QR',view:'Tela',keys:'Atalhos',clip:'Área de transf.',file:'Arquivos',kb:'Teclado',fs:'Tela cheia',exit:'Sair',qTitle:'Qualidade de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exato',fit:'Ajustar',ctrl:'Controle',viewOnly:'Só ver',kTitle:'Atalhos rápidos',cad:'Ctrl+Alt+Del',cTitle:'Área de transferência',cPh:'Texto para enviar ao PC...',cSend:'Enviar ao PC',cPull:'Trazer do PC',fTitle:'Arquivos do PC (Downloads/BloodDesk)',fUp:'Enviar arquivos',fRef:'Atualizar',fEmpty:'Pasta vazia',qrTitle:'Conectar pelo celular',qrSub:'Escaneie no BloodDesk Android',copyCode:'Copiar código',close:'Fechar',copied:'Código copiado',copyFail:'Selecione e pressione Ctrl+C',sent:'Enviado ao PC',pulled:'Texto trazido do PC',badPin:'PIN ou senha incorretos',locked:'Bloqueado após 3 tentativas',busy:'Outro visualizador já está conectado',connFailed:'Não foi possível conectar ao host',disconnected:'Conexão perdida',barLbl:'Controles da sessão',metricsLbl:'Métricas',toggleBarLbl:'Mostrar ou ocultar barra',kbLbl:'Entrada de teclado móvel'},
-    it:{pinLabel:'PIN o password',connect:'Connetti',connecting:'Connessione...',qrCode:'Codice QR',view:'Vista',keys:'Tasti',clip:'Appunti',file:'File',kb:'Tastiera',fs:'Schermo intero',exit:'Esci',qTitle:'Qualità video',q2:'Veloce',q1:'Nitido',q0:'Esatto',fit:'Adatta',ctrl:'Controllo',viewOnly:'Solo vista',kTitle:'Scorciatoie',cad:'Ctrl+Alt+Canc',cTitle:'Appunti remoti',cPh:'Testo da inviare al PC...',cSend:'Invia al PC',cPull:'Prendi dal PC',fTitle:'File sul PC (Downloads/BloodDesk)',fUp:'Carica file',fRef:'Aggiorna',fEmpty:'Cartella vuota',qrTitle:'Connetti da mobile',qrSub:'Scansiona con BloodDesk Android',copyCode:'Copia codice',close:'Chiudi',copied:'Codice copiato',copyFail:'Seleziona e premi Ctrl+C',sent:'Inviato al PC',pulled:'Appunti ricevuti',badPin:'PIN o password errati',locked:'Bloccato dopo 3 tentativi',busy:'Un altro utente è già connesso',connFailed:'Impossibile connettersi all’host',disconnected:'Connessione persa',barLbl:'Controlli sessione',metricsLbl:'Metriche',toggleBarLbl:'Mostra o nascondi barra',kbLbl:'Input tastiera mobile'},
-    ja:{pinLabel:'PIN またはパスワード',connect:'接続',connecting:'接続中...',qrCode:'QRコード',view:'表示',keys:'ショートカット',clip:'クリップボード',file:'ファイル',kb:'キーボード',fs:'全画面',exit:'終了',qTitle:'映像品質',q2:'高速',q1:'鮮明',q0:'原画',fit:'合わせる',ctrl:'操作',viewOnly:'閲覧のみ',kTitle:'クイックキー',cad:'Ctrl+Alt+Del',cTitle:'クリップボード',cPh:'PCへ送るテキスト...',cSend:'PCへ送信',cPull:'PCから取得',fTitle:'PCファイル (Downloads/BloodDesk)',fUp:'ファイル送信',fRef:'更新',fEmpty:'フォルダは空です',qrTitle:'スマホから接続',qrSub:'BloodDesk Androidでスキャン',copyCode:'コードをコピー',close:'閉じる',copied:'コピーしました',copyFail:'選択してCtrl+Cでコピーしてください',sent:'PCへ送信しました',pulled:'PCから取得しました',badPin:'PINまたはパスワードが違います',locked:'3回失敗のためロックされました',busy:'別のビューアが接続中です',connFailed:'ホストに接続できませんでした',disconnected:'接続が切れました',barLbl:'セッション操作',metricsLbl:'メトリクス',toggleBarLbl:'ツールバー切替',kbLbl:'モバイルキーボード入力'},
-    zh:{pinLabel:'PIN 码或固定密码',connect:'连接',connecting:'正在连接...',qrCode:'二维码',view:'画面',keys:'快捷键',clip:'剪贴板',file:'文件',kb:'键盘',fs:'全屏',exit:'退出',qTitle:'画质模式',q2:'流畅',q1:'高清',q0:'无损',fit:'适应',ctrl:'控制',viewOnly:'仅查看',kTitle:'常用快捷键',cad:'Ctrl+Alt+Del',cTitle:'远程剪贴板',cPh:'要发送到电脑的文本...',cSend:'发送到电脑',cPull:'从电脑获取',fTitle:'电脑文件 (Downloads/BloodDesk)',fUp:'上传文件',fRef:'刷新',fEmpty:'文件夹为空',qrTitle:'手机扫码连接',qrSub:'使用 BloodDesk Android 扫码',copyCode:'复制访问码',close:'关闭',copied:'已复制',copyFail:'请选中后按 Ctrl+C 复制',sent:'已发送到电脑',pulled:'已获取电脑剪贴板',badPin:'PIN 或密码错误',locked:'失败3次已锁定',busy:'已有其他客户端连接',connFailed:'无法连接到主机',disconnected:'连接已断开',barLbl:'会话控制',metricsLbl:'指标',toggleBarLbl:'显示或隐藏工具栏',kbLbl:'手机键盘输入'}
+    es:{pinLabel:'PIN o contraseña',connect:'Conectar',connecting:'Conectando...',qrCode:'Código QR',view:'Vista',keys:'Atajos',clip:'Portapapeles',file:'Archivos',kb:'Teclado',fs:'Completa',exit:'Salir',qTitle:'Calidad de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exacto',fit:'Ajustar',ctrl:'Control',viewOnly:'Solo ver',kTitle:'Atajos rápidos',cad:'Ctrl+Alt+Supr',cTitle:'Portapapeles remoto',cPh:'Texto para enviar al PC...',cSend:'Enviar al PC',cPull:'Traer del PC',fTitle:'Archivos del PC (Downloads/BloodDesk)',fUp:'Subir archivos',fDir:'Subir carpeta',fRef:'Actualizar',fEmpty:'Carpeta vacía — sube o guarda archivos en Downloads/BloodDesk',qrTitle:'Conectar desde el móvil',qrSub:'Escanea con la app BloodDesk Android',copyCode:'Copiar código',close:'Cerrar',copied:'Código copiado',copyFail:'Selecciona y pulsa Ctrl+C para copiar',sent:'Enviado al PC',pulled:'Portapapeles traído del PC',badPin:'PIN o contraseña incorrectos',locked:'Sesión bloqueada tras 3 intentos',busy:'Otro visor ya está conectado',takenOver:'Otro dispositivo ha tomado el control de la sesión',connFailed:'No se pudo conectar con el equipo',disconnected:'Conexión perdida con el equipo',barLbl:'Controles de sesión',metricsLbl:'Métricas',toggleBarLbl:'Mostrar u ocultar barra',kbLbl:'Entrada de teclado móvil'},
+    en:{pinLabel:'PIN or password',connect:'Connect',connecting:'Connecting...',qrCode:'QR Code',view:'View',keys:'Shortcuts',clip:'Clipboard',file:'Files',kb:'Keyboard',fs:'Fullscreen',exit:'Exit',qTitle:'Video quality',q2:'Fast',q1:'Sharp',q0:'Exact',fit:'Fit',ctrl:'Control',viewOnly:'View only',kTitle:'Quick shortcuts',cad:'Ctrl+Alt+Del',cTitle:'Remote clipboard',cPh:'Text to send to PC...',cSend:'Send to PC',cPull:'Pull from PC',fTitle:'PC Files (Downloads/BloodDesk)',fUp:'Upload files',fDir:'Upload folder',fRef:'Refresh',fEmpty:'Folder is empty — upload or place files in Downloads/BloodDesk',qrTitle:'Connect from mobile',qrSub:'Scan with BloodDesk Android app',copyCode:'Copy code',close:'Close',copied:'Code copied',copyFail:'Select and press Ctrl+C to copy',sent:'Sent to PC',pulled:'Clipboard pulled from PC',badPin:'Invalid PIN or password',locked:'Session locked after 3 attempts',busy:'Another viewer is connected',takenOver:'Session taken over by another viewer',connFailed:'Could not connect to host',disconnected:'Connection lost',barLbl:'Session controls',metricsLbl:'Metrics',toggleBarLbl:'Toggle toolbar',kbLbl:'Mobile keyboard input'},
+    fr:{pinLabel:'PIN ou mot de passe',connect:'Connecter',connecting:'Connexion...',qrCode:'Code QR',view:'Vue',keys:'Raccourcis',clip:'Presse-papiers',file:'Fichiers',kb:'Clavier',fs:'Plein écran',exit:'Quitter',qTitle:'Qualité vidéo',q2:'Rapide',q1:'Net',q0:'Exact',fit:'Ajuster',ctrl:'Contrôle',viewOnly:'Lecture seule',kTitle:'Raccourcis',cad:'Ctrl+Alt+Suppr',cTitle:'Presse-papiers',cPh:'Texte à envoyer au PC...',cSend:'Envoyer au PC',cPull:'Récupérer',fTitle:'Fichiers du PC (Downloads/BloodDesk)',fUp:'Envoyer fichiers',fDir:'Envoyer dossier',fRef:'Actualiser',fEmpty:'Dossier vide',qrTitle:'Connecter sur mobile',qrSub:'Scannez avec BloodDesk Android',copyCode:'Copier le code',close:'Fermer',copied:'Code copié',copyFail:'Sélectionnez et faites Ctrl+C',sent:'Envoyé au PC',pulled:'Presse-papiers reçu',badPin:'PIN ou mot de passe invalide',locked:'Verrouillé après 3 essais',busy:'Un autre utilisateur est connecté',takenOver:'Un autre appareil a repris la session',connFailed:'Impossible de se connecter à l’hôte',disconnected:'Connexion perdue',barLbl:'Contrôles de session',metricsLbl:'Métriques',toggleBarLbl:'Afficher ou masquer la barre',kbLbl:'Saisie clavier mobile'},
+    de:{pinLabel:'PIN oder Passwort',connect:'Verbinden',connecting:'Verbinde...',qrCode:'QR-Code',view:'Ansicht',keys:'Tasten',clip:'Zwischenablage',file:'Dateien',kb:'Tastatur',fs:'Vollbild',exit:'Beenden',qTitle:'Videoqualität',q2:'Schnell',q1:'Scharf',q0:'Exakt',fit:'Anpassen',ctrl:'Steuerung',viewOnly:'Nur Ansicht',kTitle:'Kurzbefehle',cad:'Strg+Alt+Entf',cTitle:'Zwischenablage',cPh:'Text an PC senden...',cSend:'An PC senden',cPull:'Vom PC holen',fTitle:'PC-Dateien (Downloads/BloodDesk)',fUp:'Dateien',fDir:'Ordner',fRef:'Aktualisieren',fEmpty:'Ordner ist leer',qrTitle:'Per Handy verbinden',qrSub:'Mit BloodDesk Android scannen',copyCode:'Code kopieren',close:'Schließen',copied:'Code kopiert',copyFail:'Markieren und Strg+C drücken',sent:'An PC gesendet',pulled:'Vom PC geholt',badPin:'PIN oder Passwort falsch',locked:'Nach 3 Versuchen gesperrt',busy:'Ein anderer Betrachter ist verbunden',takenOver:'Sitzung von einem anderen Gerät übernommen',connFailed:'Verbindung zum Host fehlgeschlagen',disconnected:'Verbindung verloren',barLbl:'Sitzungssteuerung',metricsLbl:'Metriken',toggleBarLbl:'Leiste ein- oder ausblenden',kbLbl:'Mobile Tastatureingabe'},
+    pt:{pinLabel:'PIN ou senha',connect:'Conectar',connecting:'Conectando...',qrCode:'Código QR',view:'Tela',keys:'Atalhos',clip:'Área de transf.',file:'Arquivos',kb:'Teclado',fs:'Tela cheia',exit:'Sair',qTitle:'Qualidade de vídeo',q2:'Rápido',q1:'Nítido',q0:'Exato',fit:'Ajustar',ctrl:'Controle',viewOnly:'Só ver',kTitle:'Atalhos rápidos',cad:'Ctrl+Alt+Del',cTitle:'Área de transferência',cPh:'Texto para enviar ao PC...',cSend:'Enviar ao PC',cPull:'Trazer do PC',fTitle:'Arquivos do PC (Downloads/BloodDesk)',fUp:'Enviar arquivos',fDir:'Enviar pasta',fRef:'Atualizar',fEmpty:'Pasta vazia',qrTitle:'Conectar pelo celular',qrSub:'Escaneie no BloodDesk Android',copyCode:'Copiar código',close:'Fechar',copied:'Código copiado',copyFail:'Selecione e pressione Ctrl+C',sent:'Enviado ao PC',pulled:'Texto trazido do PC',badPin:'PIN ou senha incorretos',locked:'Bloqueado após 3 tentativas',busy:'Outro visualizador já está conectado',takenOver:'Sessão assumida por outro dispositivo',connFailed:'Não foi possível conectar ao host',disconnected:'Conexão perdida',barLbl:'Controles da sessão',metricsLbl:'Métricas',toggleBarLbl:'Mostrar ou ocultar barra',kbLbl:'Entrada de teclado móvel'},
+    it:{pinLabel:'PIN o password',connect:'Connetti',connecting:'Connessione...',qrCode:'Codice QR',view:'Vista',keys:'Tasti',clip:'Appunti',file:'File',kb:'Tastiera',fs:'Schermo intero',exit:'Esci',qTitle:'Qualità video',q2:'Veloce',q1:'Nitido',q0:'Esatto',fit:'Adatta',ctrl:'Controllo',viewOnly:'Solo vista',kTitle:'Scorciatoie',cad:'Ctrl+Alt+Canc',cTitle:'Appunti remoti',cPh:'Testo da inviare al PC...',cSend:'Invia al PC',cPull:'Prendi dal PC',fTitle:'File sul PC (Downloads/BloodDesk)',fUp:'Carica file',fDir:'Carica cartella',fRef:'Aggiorna',fEmpty:'Cartella vuota',qrTitle:'Connetti da mobile',qrSub:'Scansiona con BloodDesk Android',copyCode:'Copia codice',close:'Chiudi',copied:'Codice copiato',copyFail:'Seleziona e premi Ctrl+C',sent:'Inviato al PC',pulled:'Appunti ricevuti',badPin:'PIN o password errati',locked:'Bloccato dopo 3 tentativi',busy:'Un altro utente è già connesso',takenOver:'Sessione presa in carico da un altro dispositivo',connFailed:'Impossibile connettersi all’host',disconnected:'Connessione persa',barLbl:'Controlli sessione',metricsLbl:'Metriche',toggleBarLbl:'Mostra o nascondi barra',kbLbl:'Input tastiera mobile'},
+    ja:{pinLabel:'PIN またはパスワード',connect:'接続',connecting:'接続中...',qrCode:'QRコード',view:'表示',keys:'ショートカット',clip:'クリップボード',file:'ファイル',kb:'キーボード',fs:'全画面',exit:'終了',qTitle:'映像品質',q2:'高速',q1:'鮮明',q0:'原画',fit:'合わせる',ctrl:'操作',viewOnly:'閲覧のみ',kTitle:'クイックキー',cad:'Ctrl+Alt+Del',cTitle:'クリップボード',cPh:'PCへ送るテキスト...',cSend:'PCへ送信',cPull:'PCから取得',fTitle:'PCファイル (Downloads/BloodDesk)',fUp:'ファイル送信',fDir:'フォルダ送信',fRef:'更新',fEmpty:'フォルダは空です',qrTitle:'スマホから接続',qrSub:'BloodDesk Androidでスキャン',copyCode:'コードをコピー',close:'閉じる',copied:'コピーしました',copyFail:'選択してCtrl+Cでコピーしてください',sent:'PCへ送信しました',pulled:'PCから取得しました',badPin:'PINまたはパスワードが違います',locked:'3回失敗のためロックされました',busy:'別のビューアが接続中です',takenOver:'別のデバイスがセッションを引き継ぎました',connFailed:'ホストに接続できませんでした',disconnected:'接続が切れました',barLbl:'セッション操作',metricsLbl:'メトリクス',toggleBarLbl:'ツールバー切替',kbLbl:'モバイルキーボード入力'},
+    zh:{pinLabel:'PIN 码或固定密码',connect:'连接',connecting:'正在连接...',qrCode:'二维码',view:'画面',keys:'快捷键',clip:'剪贴板',file:'文件',kb:'键盘',fs:'全屏',exit:'退出',qTitle:'画质模式',q2:'流畅',q1:'高清',q0:'无损',fit:'适应',ctrl:'控制',viewOnly:'仅查看',kTitle:'常用快捷键',cad:'Ctrl+Alt+Del',cTitle:'远程剪贴板',cPh:'要发送到电脑的文本...',cSend:'发送到电脑',cPull:'从电脑获取',fTitle:'电脑文件 (Downloads/BloodDesk)',fUp:'上传文件',fDir:'上传文件夹',fRef:'刷新',fEmpty:'文件夹为空',qrTitle:'手机扫码连接',qrSub:'使用 BloodDesk Android 扫码',copyCode:'复制访问码',close:'关闭',copied:'已复制',copyFail:'请选中后按 Ctrl+C 复制',sent:'已发送到电脑',pulled:'已获取电脑剪贴板',badPin:'PIN 或密码错误',locked:'失败3次已锁定',busy:'已有其他客户端连接',takenOver:'另一台设备已接管会话',connFailed:'无法连接到主机',disconnected:'连接已断开',barLbl:'会话控制',metricsLbl:'指标',toggleBarLbl:'显示或隐藏工具栏',kbLbl:'手机键盘输入'}
   };
   const LANG_LIST = Object.keys(I18N);
   const connectBtn = document.getElementById('connectBtn');
@@ -583,6 +585,7 @@ pub fn viewer_html(
     document.getElementById('clipPullBtn').textContent = t.cPull;
     document.getElementById('filePopTitle').textContent = t.fTitle;
     document.getElementById('fileUploadBtn').textContent = t.fUp;
+    document.getElementById('dirUploadBtn').textContent = t.fDir;
     document.getElementById('fileRefreshBtn').textContent = t.fRef;
     document.getElementById('qrTitle').textContent = t.qrTitle;
     document.querySelector('.qr-box p').textContent = t.qrSub;
@@ -700,14 +703,48 @@ pub fn viewer_html(
     src.start(nextAudT); nextAudT += ab.duration;
   }
 
-  // High-throughput BloodHTTP multi-file upload + PC Downloads/BloodDesk file browser & download
+  // High-throughput BloodHTTP multi-file & folder upload + PC Downloads/BloodDesk file browser & download
   const filePicker = document.getElementById('filePicker');
+  const dirPicker = document.getElementById('dirPicker');
   document.getElementById('fileBtn').addEventListener('click', () => { refreshFiles(); });
   document.getElementById('fileUploadBtn').onclick = () => { if (allowControl) filePicker.click(); };
+  document.getElementById('dirUploadBtn').onclick = () => { if (allowControl) dirPicker.click(); };
   document.getElementById('fileRefreshBtn').onclick = () => { refreshFiles(); };
   filePicker.onchange = () => { if (filePicker.files?.length) uploadFiles(filePicker.files); filePicker.value = ''; };
+  dirPicker.onchange = () => { if (dirPicker.files?.length) uploadFiles(dirPicker.files); dirPicker.value = ''; };
+  async function collectEntryFiles(entry, prefix, out) {
+    if (!entry) return;
+    if (entry.isFile) {
+      await new Promise((res) => entry.file((f) => { out.push({ file: f, name: prefix ? (prefix + '__' + f.name) : f.name }); res(); }, () => res()));
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const nextPre = prefix ? (prefix + '__' + entry.name) : entry.name;
+      while (true) {
+        const batch = await new Promise((res) => reader.readEntries((e) => res(e), () => res([])));
+        if (!batch || !batch.length) break;
+        for (const child of batch) await collectEntryFiles(child, nextPre, out);
+      }
+    }
+  }
   stage.addEventListener('dragover', (e) => { e.preventDefault(); });
-  stage.addEventListener('drop', (e) => { e.preventDefault(); if (allowControl && e.dataTransfer?.files?.length) uploadFiles(e.dataTransfer.files); });
+  stage.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    if (!allowControl || !e.dataTransfer) return;
+    const items = e.dataTransfer.items;
+    if (items && items.length && typeof items[0].webkitGetAsEntry === 'function') {
+      const entries = [];
+      for (let i = 0; i < items.length; i++) {
+        const ent = items[i].webkitGetAsEntry();
+        if (ent) entries.push(ent);
+      }
+      if (entries.some((ent) => ent.isDirectory)) {
+        const collected = [];
+        for (const ent of entries) await collectEntryFiles(ent, '', collected);
+        if (collected.length) { await uploadNamedFiles(collected); return; }
+      }
+    }
+    if (e.dataTransfer.files?.length) uploadFiles(e.dataTransfer.files);
+  });
   function fmtBytes(n) {
     if (n < 1024) return n + ' B';
     if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
@@ -751,23 +788,30 @@ pub fn viewer_html(
     } catch {}
   }
   async function uploadFiles(fileList) {
-    const list = Array.from(fileList || []);
-    if (!list.length) return;
+    const items = Array.from(fileList || []).map((f) => ({
+      file: f,
+      name: (f.webkitRelativePath && f.webkitRelativePath.includes('/')) ? f.webkitRelativePath.replace(/[\\/]+/g, '__') : f.name
+    }));
+    await uploadNamedFiles(items);
+  }
+  async function uploadNamedFiles(items) {
+    if (!items.length) return;
     let okCount = 0;
-    for (let i = 0; i < list.length; i++) {
-      const ok = await uploadFile(list[i], list.length > 1 ? ((i + 1) + '/' + list.length + ' ') : '');
+    for (let i = 0; i < items.length; i++) {
+      const ok = await uploadFile(items[i].file, items.length > 1 ? ((i + 1) + '/' + items.length + ' ') : '', items[i].name);
       if (ok) okCount++;
     }
-    if (list.length > 1 && okCount === list.length) showToast('✓ ' + okCount + '/' + list.length);
+    if (items.length > 1 && okCount === items.length) showToast('✓ ' + okCount + '/' + items.length);
     refreshFiles();
   }
-  async function uploadFile(file, prefix) {
+  async function uploadFile(file, prefix, uploadName) {
     if (!ws || ws.readyState !== 1) return false;
-    const tag = (prefix || '') + file.name;
+    const uname = uploadName || file.name;
+    const tag = (prefix || '') + uname;
     if (httpToken) {
       showToast('↗ ' + tag);
       try {
-        const res = await fetch('/api/upload?name=' + encodeURIComponent(file.name) + '&token=' + encodeURIComponent(httpToken), {
+        const res = await fetch('/api/upload?name=' + encodeURIComponent(uname) + '&token=' + encodeURIComponent(httpToken), {
           method: 'POST', body: file
         });
         let j = null;
@@ -781,7 +825,7 @@ pub fn viewer_html(
       }
     }
     if (file.size > 67108864) { showToast('Max 64 MB (WS)'); return false; }
-    const id = nextXferId++, nameB = new TextEncoder().encode(file.name), chunkSz = 32768;
+    const id = nextXferId++, nameB = new TextEncoder().encode(uname), chunkSz = 32768;
     const offer = new Uint8Array(18 + nameB.length), dv = new DataView(offer.buffer);
     dv.setUint32(0, id, true); dv.setUint32(4, file.size >>> 0, true); dv.setUint32(8, Math.floor(file.size / 4294967296), true);
     dv.setUint32(12, chunkSz, true); dv.setUint16(16, nameB.length, true); offer.set(nameB, 18);
@@ -1202,7 +1246,7 @@ pub fn viewer_html(
         connectBtn.disabled = false;
         connectBtn.textContent = T().connect;
         const msg = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
-        errEl.textContent = msg === 'locked' ? T().locked : (msg === 'busy' ? T().busy : T().badPin);
+        errEl.textContent = msg === 'locked' ? T().locked : (msg === 'busy' ? T().busy : (msg === 'taken_over' ? T().takenOver : T().badPin));
         dot.classList.add('err'); pinInput.select();
       } else if (kind === 16 && plen >= 2) {
         monCount = dv.getUint8(16); activeMon = dv.getUint8(17);
@@ -1395,7 +1439,16 @@ pub fn viewer_html(
         // Let the browser fire its native `paste` event (works on plain http:// too!) to sync local text before Ctrl+V.
         pasteHandled = false;
         clearTimeout(pasteTimer);
-        pasteTimer = setTimeout(() => { if (!pasteHandled) sendCtrlV(); }, 50);
+        pasteTimer = setTimeout(async () => {
+          if (pasteHandled) return;
+          if (navigator.clipboard && navigator.clipboard.readText) {
+            try {
+              const txt = await navigator.clipboard.readText();
+              if (txt) sendPacket(24, new TextEncoder().encode(txt));
+            } catch {}
+          }
+          sendCtrlV();
+        }, 50);
         return;
       }
       e.preventDefault();

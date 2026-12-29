@@ -1,0 +1,1587 @@
+// BloodDesk Native macOS (Apple Silicon & Intel) Hardware H.264 Viewer — Zero external dependencies.
+// Pure C11 loading AppKit, CoreGraphics, CoreFoundation, VideoToolbox, CoreMedia, CoreVideo,
+// Security.framework (TLS wss://), and libobjc via dlopen at runtime.
+// Features: Apple VideoToolbox HW H.264 decode -> CoreAnimation Metal CALayer presentation,
+// E2EE v2 (RFC 7748 X25519 + pure C11 AES-256-GCM), ws:// & wss://, full macOS keyboard/shortcut
+// forwarding (Option+Tab, Cmd/Win, F11/Ctrl+Cmd+F fullscreen), automatic pbpaste sync before Cmd+V/Ctrl+V,
+// incoming pbcopy sync, precise trackpad scroll accumulation, and focus-loss key/button auto-release.
+
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+enum {
+    MV_KIND_AUTH_CHALLENGE = 3,
+    MV_KIND_AUTH_PROOF     = 4,
+    MV_KIND_AUTH_OK        = 5,
+    MV_KIND_AUTH_REJECT    = 6,
+    MV_KIND_FRAME_ACK      = 13,
+    MV_KIND_H264_FRAME     = 14,
+    MV_KIND_ENCRYPTED      = 15,
+    MV_KIND_MONITOR_INFO   = 16,
+    MV_KIND_UDP_INFO       = 18,
+    MV_KIND_MOUSE_MOVE     = 20,
+    MV_KIND_MOUSE_BUTTON   = 21,
+    MV_KIND_MOUSE_WHEEL    = 22,
+    MV_KIND_KEY_EVENT      = 23,
+    MV_KIND_CLIPBOARD      = 24,
+    MV_KIND_SET_QUALITY    = 26,
+    MV_KIND_SWITCH_MONITOR = 27,
+    MV_KIND_KEY_REQ        = 29,
+    MV_KIND_PING           = 40,
+    MV_KIND_PONG           = 41
+};
+
+static inline uint16_t mv_u16le(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
+static inline uint32_t mv_u32le(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+static inline void mv_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu); }
+static inline void mv_put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static inline void mv_put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu); }
+static inline void mv_put32be(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+static uint64_t mv_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static void mv_rand_bytes(uint8_t *out, size_t len) {
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        size_t off = 0;
+        while (off < len) {
+            ssize_t r = read(fd, out + off, len - off);
+            if (r <= 0) break;
+            off += (size_t)r;
+        }
+        close(fd);
+    }
+}
+
+// ============================================================================
+// 1. PURE C11 SHA-256 / HMAC / HKDF / RFC 7748 X25519 / FIPS-197 AES-256-GCM
+// ============================================================================
+
+static const uint32_t MV_SHA_K[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+
+static inline uint32_t mv_rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void mv_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+    uint32_t h[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    uint64_t bits = (uint64_t)len * 8u;
+    size_t total = ((len + 9u + 63u) / 64u) * 64u;
+    uint8_t sbuf[512];
+    uint8_t *buf = total <= sizeof(sbuf) ? sbuf : (uint8_t *)malloc(total);
+    if (!buf) { memset(out, 0, 32); return; }
+    if (len > 0) memcpy(buf, data, len);
+    buf[len] = 0x80u;
+    memset(buf + len + 1, 0, total - len - 1);
+    for (int i = 0; i < 8; i++) buf[total - 1 - i] = (uint8_t)(bits >> (i * 8));
+    for (size_t off = 0; off < total; off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *p = buf + off + i * 4;
+            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = mv_rotr(w[i-15], 7) ^ mv_rotr(w[i-15], 18) ^ (w[i-15] >> 3);
+            uint32_t s1 = mv_rotr(w[i-2], 17) ^ mv_rotr(w[i-2], 19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], k=h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = mv_rotr(e, 6) ^ mv_rotr(e, 11) ^ mv_rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = k + S1 + ch + MV_SHA_K[i] + w[i];
+            uint32_t S0 = mv_rotr(a, 2) ^ mv_rotr(a, 13) ^ mv_rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            k=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=k;
+    }
+    if (buf != sbuf) free(buf);
+    for (int i = 0; i < 8; i++) {
+        out[i*4+0]=(uint8_t)(h[i]>>24); out[i*4+1]=(uint8_t)(h[i]>>16);
+        out[i*4+2]=(uint8_t)(h[i]>>8);  out[i*4+3]=(uint8_t)(h[i]);
+    }
+}
+
+static void mv_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32]) {
+    uint8_t k0[64];
+    memset(k0, 0, 64);
+    if (klen > 64) mv_sha256(key, klen, k0);
+    else if (klen > 0) memcpy(k0, key, klen);
+    uint8_t *inb = (uint8_t *)malloc(64 + mlen);
+    if (!inb) { memset(out, 0, 32); return; }
+    for (int i = 0; i < 64; i++) inb[i] = k0[i] ^ 0x36u;
+    if (mlen > 0) memcpy(inb + 64, msg, mlen);
+    uint8_t inn[32];
+    mv_sha256(inb, 64 + mlen, inn);
+    free(inb);
+    uint8_t outb[96];
+    for (int i = 0; i < 64; i++) outb[i] = k0[i] ^ 0x5cu;
+    memcpy(outb + 64, inn, 32);
+    mv_sha256(outb, 96, out);
+}
+
+static void mv_hkdf_expand32(const uint8_t prk[32], const char *info, uint8_t out[32]) {
+    size_t ilen = strlen(info);
+    uint8_t buf[96];
+    if (ilen > 90) ilen = 90;
+    memcpy(buf, info, ilen);
+    buf[ilen] = 1u;
+    mv_hmac_sha256(prk, 32, buf, ilen + 1, out);
+}
+
+typedef int64_t mv_fe[16];
+static void mv_car(mv_fe o) {
+    for (int i = 0; i < 16; i++) {
+        o[i] += (1LL << 16);
+        int64_t c = o[i] >> 16;
+        o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
+        o[i] -= c << 16;
+    }
+}
+static void mv_sel(mv_fe p, mv_fe q, int b) {
+    int64_t c = ~(b - 1);
+    for (int i = 0; i < 16; i++) { int64_t t = c & (p[i] ^ q[i]); p[i] ^= t; q[i] ^= t; }
+}
+static void mv_unp(mv_fe o, const uint8_t n[32]) {
+    for (int i = 0; i < 16; i++) o[i] = (int64_t)n[2*i] + ((int64_t)n[2*i+1] << 8);
+    o[15] &= 0x7fff;
+}
+static void mv_pck(uint8_t o[32], const mv_fe n) {
+    mv_fe m, t;
+    for (int i = 0; i < 16; i++) t[i] = n[i];
+    mv_car(t); mv_car(t); mv_car(t);
+    for (int j = 0; j < 2; j++) {
+        m[0] = t[0] - 0xffed;
+        for (int i = 1; i < 15; i++) { m[i] = t[i] - 0xffff - ((m[i-1] >> 16) & 1); m[i-1] &= 0xffff; }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+        int b = (int)((m[15] >> 16) & 1);
+        m[14] &= 0xffff;
+        mv_sel(t, m, 1 - b);
+    }
+    for (int i = 0; i < 16; i++) { o[2*i] = (uint8_t)(t[i] & 0xff); o[2*i+1] = (uint8_t)(t[i] >> 8); }
+}
+static void mv_add(mv_fe o, const mv_fe a, const mv_fe b) { for (int i=0;i<16;i++) o[i]=a[i]+b[i]; }
+static void mv_sub(mv_fe o, const mv_fe a, const mv_fe b) { for (int i=0;i<16;i++) o[i]=a[i]-b[i]; }
+static void mv_mul(mv_fe o, const mv_fe a, const mv_fe b) {
+    int64_t t[31] = {0};
+    for (int i=0;i<16;i++) for (int j=0;j<16;j++) t[i+j] += a[i]*b[j];
+    for (int i=0;i<15;i++) t[i] += 38 * t[i+16];
+    for (int i=0;i<16;i++) o[i] = t[i];
+    mv_car(o); mv_car(o);
+}
+static void mv_sq(mv_fe o, const mv_fe a) { mv_mul(o, a, a); }
+static void mv_inv(mv_fe o, const mv_fe i) {
+    mv_fe c; for (int a=0;a<16;a++) c[a]=i[a];
+    for (int a=253;a>=0;a--) { mv_sq(c,c); if (a!=2 && a!=4) mv_mul(c,c,i); }
+    for (int a=0;a<16;a++) o[a]=c[a];
+}
+static void mv_x25519(uint8_t q[32], const uint8_t n[32], const uint8_t p[32]) {
+    uint8_t z[32]; memcpy(z, n, 32);
+    z[0] &= 248u; z[31] = (z[31] & 127u) | 64u;
+    mv_fe x, a={1}, b={0}, c={0}, d={1}, e, f;
+    static const mv_fe C121665 = {0xdb41,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+    mv_unp(x, p);
+    for (int i=0;i<16;i++) b[i]=x[i];
+    for (int i=254;i>=0;i--) {
+        int r = (z[i >> 3] >> (i & 7)) & 1;
+        mv_sel(a,b,r); mv_sel(c,d,r);
+        mv_add(e,a,c); mv_sub(a,a,c);
+        mv_add(c,b,d); mv_sub(b,b,d);
+        mv_sq(d,e); mv_sq(f,a);
+        mv_mul(a,c,a); mv_mul(c,b,e);
+        mv_add(e,a,c); mv_sub(a,a,c);
+        mv_sq(b,a); mv_sub(c,d,f);
+        mv_mul(a,c,C121665); mv_add(a,a,d);
+        mv_mul(c,c,a); mv_mul(a,d,f);
+        mv_mul(d,b,x); mv_sq(b,e);
+        mv_sel(a,b,r); mv_sel(c,d,r);
+    }
+    mv_inv(c, c); mv_mul(a, a, c); mv_pck(q, a);
+}
+
+// Self-contained FIPS-197 AES-256 + NIST SP 800-38D GCM (zero OpenSSL dependency!)
+static const uint8_t MV_AES_SBOX[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+};
+
+static inline uint8_t mv_xtime(uint8_t x) { return (uint8_t)((x << 1) ^ ((x & 0x80u) ? 0x1bu : 0u)); }
+
+static void mv_aes256_expand(const uint8_t key[32], uint8_t rk[240]) {
+    static const uint8_t rcon[8] = {0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80};
+    memcpy(rk, key, 32);
+    size_t i = 32;
+    int rc = 0;
+    while (i < 240) {
+        uint8_t t[4] = { rk[i-4], rk[i-3], rk[i-2], rk[i-1] };
+        if (i % 32 == 0) {
+            uint8_t tmp = t[0];
+            t[0] = MV_AES_SBOX[t[1]] ^ rcon[rc++];
+            t[1] = MV_AES_SBOX[t[2]];
+            t[2] = MV_AES_SBOX[t[3]];
+            t[3] = MV_AES_SBOX[tmp];
+        } else if (i % 32 == 16) {
+            t[0] = MV_AES_SBOX[t[0]]; t[1] = MV_AES_SBOX[t[1]];
+            t[2] = MV_AES_SBOX[t[2]]; t[3] = MV_AES_SBOX[t[3]];
+        }
+        for (int j = 0; j < 4; j++) { rk[i] = rk[i - 32] ^ t[j]; i++; }
+    }
+}
+
+static void mv_aes256_enc_block(const uint8_t rk[240], const uint8_t in[16], uint8_t out[16]) {
+    uint8_t s[16];
+    for (int i = 0; i < 16; i++) s[i] = in[i] ^ rk[i];
+    for (int r = 1; r <= 14; r++) {
+        uint8_t t[16];
+        for (int i = 0; i < 16; i++) s[i] = MV_AES_SBOX[s[i]];
+        t[0]=s[0];  t[1]=s[5];  t[2]=s[10]; t[3]=s[15];
+        t[4]=s[4];  t[5]=s[9];  t[6]=s[14]; t[7]=s[3];
+        t[8]=s[8];  t[9]=s[13]; t[10]=s[2]; t[11]=s[7];
+        t[12]=s[12];t[13]=s[1]; t[14]=s[6]; t[15]=s[11];
+        if (r < 14) {
+            for (int c = 0; c < 4; c++) {
+                uint8_t *p = t + c * 4;
+                uint8_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
+                uint8_t xo = a0 ^ a1 ^ a2 ^ a3;
+                p[0] ^= xo ^ mv_xtime(a0 ^ a1);
+                p[1] ^= xo ^ mv_xtime(a1 ^ a2);
+                p[2] ^= xo ^ mv_xtime(a2 ^ a3);
+                p[3] ^= xo ^ mv_xtime(a3 ^ a0);
+            }
+        }
+        const uint8_t *k = rk + r * 16;
+        for (int i = 0; i < 16; i++) s[i] = t[i] ^ k[i];
+    }
+    memcpy(out, s, 16);
+}
+
+static void mv_gf_mul(uint8_t x[16], const uint8_t y[16]) {
+    uint8_t z[16] = {0}, v[16];
+    memcpy(v, y, 16);
+    for (int i = 0; i < 128; i++) {
+        if ((x[i >> 3] >> (7 - (i & 7))) & 1u) {
+            for (int j = 0; j < 16; j++) z[j] ^= v[j];
+        }
+        uint8_t lsb = v[15] & 1u;
+        for (int j = 15; j > 0; j--) v[j] = (uint8_t)((v[j] >> 1) | (v[j - 1] << 7));
+        v[0] >>= 1;
+        if (lsb) v[0] ^= 0xe1u;
+    }
+    memcpy(x, z, 16);
+}
+
+static void mv_ghash_update(uint8_t acc[16], const uint8_t h[16], const uint8_t *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        size_t take = len - off; if (take > 16) take = 16;
+        for (size_t i = 0; i < take; i++) acc[i] ^= data[off + i];
+        mv_gf_mul(acc, h);
+        off += take;
+    }
+}
+
+static void mv_gcm_crypt(const uint8_t rk[240], const uint8_t nonce[12],
+                         const uint8_t *aad, size_t aad_len,
+                         const uint8_t *in, uint8_t *out, size_t len,
+                         int is_enc, uint8_t tag_out[16]) {
+    uint8_t zero[16] = {0}, h[16], j0[16], ctr[16], ks[16], s[16] = {0};
+    mv_aes256_enc_block(rk, zero, h);
+    memcpy(j0, nonce, 12);
+    j0[12] = 0; j0[13] = 0; j0[14] = 0; j0[15] = 1;
+    memcpy(ctr, j0, 16);
+
+    mv_ghash_update(s, h, aad, aad_len);
+
+    size_t off = 0;
+    while (off < len) {
+        uint32_t c = ((uint32_t)ctr[12] << 24) | ((uint32_t)ctr[13] << 16) | ((uint32_t)ctr[14] << 8) | ctr[15];
+        c++;
+        mv_put32be(ctr + 12, c);
+        mv_aes256_enc_block(rk, ctr, ks);
+        size_t take = len - off; if (take > 16) take = 16;
+        uint8_t cblk[16] = {0};
+        for (size_t i = 0; i < take; i++) {
+            uint8_t b = in[off + i];
+            uint8_t o = b ^ ks[i];
+            out[off + i] = o;
+            cblk[i] = is_enc ? o : b;
+        }
+        for (int i = 0; i < 16; i++) s[i] ^= cblk[i];
+        mv_gf_mul(s, h);
+        off += take;
+    }
+
+    uint8_t lens[16];
+    uint64_t abits = (uint64_t)aad_len * 8u, cbits = (uint64_t)len * 8u;
+    for (int i = 0; i < 8; i++) {
+        lens[i] = (uint8_t)(abits >> (56 - i * 8));
+        lens[8 + i] = (uint8_t)(cbits >> (56 - i * 8));
+    }
+    for (int i = 0; i < 16; i++) s[i] ^= lens[i];
+    mv_gf_mul(s, h);
+    mv_aes256_enc_block(rk, j0, ks);
+    for (int i = 0; i < 16; i++) tag_out[i] = s[i] ^ ks[i];
+}
+
+typedef struct {
+    uint8_t c2h_rk[240];
+    uint8_t h2c_rk[240];
+    uint64_t tx_seq;
+    uint64_t rx_max_seq;
+    uint64_t rx_bitmap;
+    int active;
+} MvGcm;
+
+static void mv_gcm_init(MvGcm *g, const uint8_t c2h[32], const uint8_t h2c[32]) {
+    memset(g, 0, sizeof(*g));
+    mv_aes256_expand(c2h, g->c2h_rk);
+    mv_aes256_expand(h2c, g->h2c_rk);
+    g->tx_seq = 1;
+    g->active = 1;
+}
+
+static int mv_gcm_seal(MvGcm *g, const uint8_t *pt, size_t len, uint8_t *out, uint64_t *seq_out) {
+    if (!g->active) return -1;
+    uint64_t sq = g->tx_seq++;
+    uint8_t nonce[12] = {'B','D','2', 2};
+    mv_put64(nonce + 4, sq);
+    static const uint8_t aad[4] = {'B','D','K','2'};
+    mv_gcm_crypt(g->c2h_rk, nonce, aad, 4, pt, out, len, 1, out + len);
+    if (seq_out) *seq_out = sq;
+    return (int)(len + 16);
+}
+
+static int mv_gcm_open(MvGcm *g, uint64_t sq, const uint8_t *ct, size_t len, uint8_t *pt_out) {
+    if (!g->active || len < 16 || sq == 0) return -1;
+    if (sq <= g->rx_max_seq) {
+        uint64_t diff = g->rx_max_seq - sq;
+        if (diff >= 64u || ((g->rx_bitmap >> diff) & 1ULL)) return -2;
+    }
+    uint8_t nonce[12] = {'B','D','2', 1};
+    mv_put64(nonce + 4, sq);
+    static const uint8_t aad[4] = {'B','D','K','2'};
+    size_t body = len - 16;
+    uint8_t tag[16];
+    mv_gcm_crypt(g->h2c_rk, nonce, aad, 4, ct, pt_out, body, 0, tag);
+    uint8_t diff = 0;
+    for (int i = 0; i < 16; i++) diff |= (uint8_t)(tag[i] ^ ct[body + i]);
+    if (diff != 0) return -3;
+    if (sq > g->rx_max_seq) {
+        uint64_t sh = sq - g->rx_max_seq;
+        g->rx_bitmap = (sh >= 64u) ? 1ULL : ((g->rx_bitmap << sh) | 1ULL);
+        g->rx_max_seq = sq;
+    } else {
+        g->rx_bitmap |= (1ULL << (g->rx_max_seq - sq));
+    }
+    return (int)body;
+}
+
+// ============================================================================
+// 2. TARGET PARSER + WEBSOCKET CLIENT (ws:// & Security.framework wss://)
+// ============================================================================
+
+typedef struct { char host[192]; uint16_t port; char pin[128]; int tls; } MvTarget;
+
+static int mv_b32(char c) {
+    if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+    if (c == 'O') return 0;
+    if (c == 'I' || c == 'L') return 1;
+    const char *a = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    const char *p = strchr(a, c);
+    return p ? (int)(p - a) : -1;
+}
+
+static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) {
+    memset(out, 0, sizeof(*out));
+    out->port = 21118;
+    if (opt_pin && opt_pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", opt_pin);
+    if (!raw || !raw[0]) return -1;
+    char s[320];
+    snprintf(s, sizeof(s), "%s", raw);
+    char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    size_t len = strlen(p);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\r' || p[len - 1] == '\n')) p[--len] = '\0';
+    if (!len) return -1;
+
+    if (strncasecmp(p, "https://", 8) == 0 || strncasecmp(p, "wss://", 6) == 0 ||
+        strncasecmp(p, "http://", 7) == 0  || strncasecmp(p, "ws://", 5) == 0) {
+        int tls = (strncasecmp(p, "https://", 8) == 0 || strncasecmp(p, "wss://", 6) == 0);
+        char *rest = strstr(p, "://") + 3;
+        out->tls = tls; out->port = tls ? 443 : 21118;
+        char *hash = strchr(rest, '#');
+        if (hash) {
+            *hash++ = '\0';
+            if (strncasecmp(hash, "pin=", 4) == 0) hash += 4;
+            if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash);
+        }
+        char *sl = strchr(rest, '/'); if (sl) *sl = '\0';
+        char *col = strrchr(rest, ':');
+        if (col && col[1]) { *col++ = '\0'; int pv = atoi(col); if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv; }
+        snprintf(out->host, sizeof(out->host), "%s", rest);
+        return out->host[0] ? 0 : -1;
+    }
+    if (strncasecmp(p, "blooddesk://w/", 14) == 0) {
+        char *rest = p + 14;
+        char *q = strchr(rest, '?'); if (q) *q = '\0';
+        char *sl = strchr(rest, '/'); if (!sl) return -1;
+        *sl++ = '\0';
+        if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
+        out->tls = 1; out->port = 443;
+        char *col = strrchr(rest, ':');
+        if (col && col[1]) { *col++ = '\0'; out->port = (uint16_t)atoi(col); }
+        snprintf(out->host, sizeof(out->host), "%s", rest);
+        return out->host[0] ? 0 : -1;
+    }
+    if (strncasecmp(p, "bdk@", 4) == 0) {
+        char *rest = p + 4, *hash = strchr(rest, '#');
+        if (hash) { *hash++ = '\0'; if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash); }
+        out->tls = 1; out->port = 443;
+        if (strchr(rest, '.')) snprintf(out->host, sizeof(out->host), "%s", rest);
+        else snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", rest);
+        return out->host[0] ? 0 : -1;
+    }
+    char clean[140]; int cn = 0;
+    for (size_t i = 0; i < len && cn < 132; i++) {
+        if (p[i] != ' ' && p[i] != '-') clean[cn++] = (p[i] >= 'a' && p[i] <= 'z') ? (char)(p[i] - 32) : p[i];
+    }
+    clean[cn] = '\0';
+    if (cn == 12 && !strchr(p, '.') && !strchr(p, ':')) {
+        uint64_t v60 = 0; int ok = 1;
+        for (int i = 0; i < 12; i++) { int v = mv_b32(clean[i]); if (v < 0) { ok = 0; break; } v60 = (v60 << 5) | (uint64_t)v; }
+        if (ok) {
+            snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u",
+                (unsigned)((v60 >> 52) & 0xFFu), (unsigned)((v60 >> 44) & 0xFFu),
+                (unsigned)((v60 >> 36) & 0xFFu), (unsigned)((v60 >> 28) & 0xFFu));
+            out->port = 21118; out->tls = 0;
+            if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)((v60 >> 8) & 0xFFFFFu));
+            return 0;
+        }
+    }
+    if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
+        uint8_t bits[660]; int nb = 0, ok = 1;
+        for (int i = 1; i < cn && nb + 5 <= 660; i++) {
+            int v = mv_b32(clean[i]); if (v < 0) { ok = 0; break; }
+            for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
+        }
+        if (ok && nb >= 37) {
+            int mode = bits[0], tlen = 0;
+            for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
+            uint32_t pv = 0;
+            for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
+            int pos = 27; char slug[96] = {0};
+            if (mode == 0 && pos + tlen * 5 <= nb && tlen < 80) {
+                for (int i = 0; i < tlen; i++) { int v = 0; for (int b = 0; b < 5; b++) v = (v << 1) | bits[pos++]; slug[i] = (v == 26) ? '-' : (char)('a' + v); }
+                snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", slug);
+                out->port = 443; out->tls = 1;
+                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
+                return 0;
+            } else if (mode == 1 && pos + tlen * 8 <= nb && tlen < 80) {
+                for (int i = 0; i < tlen; i++) { int v = 0; for (int b = 0; b < 8; b++) v = (v << 1) | bits[pos++]; slug[i] = (char)v; }
+                snprintf(out->host, sizeof(out->host), "%s", slug);
+                out->port = 443; out->tls = 1;
+                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
+                return 0;
+            }
+        }
+    }
+    char *col = strrchr(p, ':');
+    if (col && col[1]) { *col++ = '\0'; int pv = atoi(col); if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv; }
+    if (out->port == 443) out->tls = 1;
+    snprintf(out->host, sizeof(out->host), "%s", p);
+    return out->host[0] ? 0 : -1;
+}
+
+// Apple Security.framework SecureTransport (built-in TLS for wss://)
+typedef void *MvSSLContextRef;
+typedef int32_t (*pSSLReadFunc)(const void *conn, void *data, size_t *dataLen);
+typedef int32_t (*pSSLWriteFunc)(const void *conn, const void *data, size_t *dataLen);
+typedef MvSSLContextRef (*pSSLCreateContext)(const void *, int, int);
+typedef int32_t (*pSSLSetIOFuncs)(MvSSLContextRef, pSSLReadFunc, pSSLWriteFunc);
+typedef int32_t (*pSSLSetConnection)(MvSSLContextRef, const void *);
+typedef int32_t (*pSSLSetPeerDomainName)(MvSSLContextRef, const char *, size_t);
+typedef int32_t (*pSSLSetSessionOption)(MvSSLContextRef, int, uint8_t);
+typedef int32_t (*pSSLHandshake)(MvSSLContextRef);
+typedef int32_t (*pSSLRead)(MvSSLContextRef, void *, size_t, size_t *);
+typedef int32_t (*pSSLWrite)(MvSSLContextRef, const void *, size_t, size_t *);
+typedef int32_t (*pSSLClose)(MvSSLContextRef);
+
+typedef struct {
+    int loaded;
+    pSSLCreateContext fCreate;
+    pSSLSetIOFuncs fSetIO;
+    pSSLSetConnection fSetConn;
+    pSSLSetPeerDomainName fSetHost;
+    pSSLSetSessionOption fSetOpt;
+    pSSLHandshake fHandshake;
+    pSSLRead fRead;
+    pSSLWrite fWrite;
+    pSSLClose fClose;
+    void (*fCFRelease)(const void *);
+} MvTlsApi;
+
+static MvTlsApi g_mvtls;
+
+static int mv_load_tls_api(void) {
+    if (g_mvtls.loaded) return g_mvtls.fCreate ? 0 : -1;
+    g_mvtls.loaded = 1;
+    void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+    if (!sec || !cf) return -1;
+    g_mvtls.fCreate = (pSSLCreateContext)dlsym(sec, "SSLCreateContext");
+    g_mvtls.fSetIO = (pSSLSetIOFuncs)dlsym(sec, "SSLSetIOFuncs");
+    g_mvtls.fSetConn = (pSSLSetConnection)dlsym(sec, "SSLSetConnection");
+    g_mvtls.fSetHost = (pSSLSetPeerDomainName)dlsym(sec, "SSLSetPeerDomainName");
+    g_mvtls.fSetOpt = (pSSLSetSessionOption)dlsym(sec, "SSLSetSessionOption");
+    g_mvtls.fHandshake = (pSSLHandshake)dlsym(sec, "SSLHandshake");
+    g_mvtls.fRead = (pSSLRead)dlsym(sec, "SSLRead");
+    g_mvtls.fWrite = (pSSLWrite)dlsym(sec, "SSLWrite");
+    g_mvtls.fClose = (pSSLClose)dlsym(sec, "SSLClose");
+    g_mvtls.fCFRelease = (void (*)(const void *))dlsym(cf, "CFRelease");
+    return (g_mvtls.fCreate && g_mvtls.fSetIO && g_mvtls.fHandshake && g_mvtls.fRead && g_mvtls.fWrite) ? 0 : -1;
+}
+
+static int32_t mv_ssl_io_read(const void *conn, void *data, size_t *dataLen) {
+    int fd = *(const int *)conn;
+    size_t want = *dataLen, got = 0;
+    while (got < want) {
+        ssize_t r = recv(fd, (uint8_t *)data + got, want - got, 0);
+        if (r > 0) { got += (size_t)r; continue; }
+        *dataLen = got;
+        if (r == 0) return -9805; // errSSLClosedGraceful
+        if (errno == EINTR) continue;
+        return -9806; // errSSLClosedAbort
+    }
+    *dataLen = got;
+    return 0;
+}
+
+static int32_t mv_ssl_io_write(const void *conn, const void *data, size_t *dataLen) {
+    int fd = *(const int *)conn;
+    size_t want = *dataLen, sent = 0;
+    while (sent < want) {
+        ssize_t w = send(fd, (const uint8_t *)data + sent, want - sent, 0);
+        if (w > 0) { sent += (size_t)w; continue; }
+        *dataLen = sent;
+        if (w < 0 && errno == EINTR) continue;
+        return -9806;
+    }
+    *dataLen = sent;
+    return 0;
+}
+
+typedef struct {
+    int fd;
+    MvSSLContextRef ssl;
+    pthread_mutex_t tx_mu;
+} MvConn;
+
+static int mv_conn_write_all(MvConn *c, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        if (c->ssl) {
+            size_t proc = 0;
+            int32_t st = g_mvtls.fWrite(c->ssl, buf + off, len - off, &proc);
+            if (proc > 0) off += proc;
+            if (st != 0 && st != -9803) return -1;
+        } else {
+            ssize_t n = send(c->fd, buf + off, len - off, 0);
+            if (n <= 0) { if (n < 0 && errno == EINTR) continue; return -1; }
+            off += (size_t)n;
+        }
+    }
+    return 0;
+}
+
+static int mv_conn_read_exact(MvConn *c, uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        if (c->ssl) {
+            size_t proc = 0;
+            int32_t st = g_mvtls.fRead(c->ssl, buf + off, len - off, &proc);
+            if (proc > 0) off += proc;
+            if (st != 0 && st != -9803) return -1;
+        } else {
+            ssize_t n = recv(c->fd, buf + off, len - off, 0);
+            if (n <= 0) { if (n < 0 && errno == EINTR) continue; return -1; }
+            off += (size_t)n;
+        }
+    }
+    return 0;
+}
+
+static int mv_ws_send_frame(MvConn *c, uint8_t opcode, const uint8_t *pl, size_t len) {
+    uint8_t hdr[14];
+    hdr[0] = (uint8_t)(0x80u | (opcode & 0x0Fu));
+    size_t hlen = 2;
+    if (len < 126) hdr[1] = (uint8_t)(0x80u | len);
+    else if (len <= 65535) { hdr[1] = 0x80u | 126u; hdr[2] = (uint8_t)(len >> 8); hdr[3] = (uint8_t)len; hlen = 4; }
+    else {
+        hdr[1] = 0x80u | 127u;
+        memset(hdr + 2, 0, 4);
+        mv_put32be(hdr + 6, (uint32_t)len);
+        hlen = 10;
+    }
+    uint8_t mask[4];
+    mv_rand_bytes(mask, 4);
+    memcpy(hdr + hlen, mask, 4);
+    hlen += 4;
+    uint8_t *frame = (uint8_t *)malloc(hlen + len);
+    if (!frame) return -1;
+    memcpy(frame, hdr, hlen);
+    for (size_t i = 0; i < len; i++) frame[hlen + i] = pl[i] ^ mask[i & 3];
+    pthread_mutex_lock(&c->tx_mu);
+    int rc = mv_conn_write_all(c, frame, hlen + len);
+    pthread_mutex_unlock(&c->tx_mu);
+    free(frame);
+    return rc;
+}
+
+static int mv_ws_connect(MvConn *c, const MvTarget *t) {
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    pthread_mutex_init(&c->tx_mu, NULL);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)t->port);
+    if (getaddrinfo(t->host, port_s, &hints, &res) != 0 || !res) return -1;
+    int fd = -1;
+    for (struct addrinfo *it = res; it; it = it->ai_next) {
+        fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (fd < 0) continue;
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        if (connect(fd, it->ai_addr, it->ai_addrlen) == 0) break;
+        close(fd); fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) return -2;
+    c->fd = fd;
+
+    if (t->tls) {
+        if (mv_load_tls_api() != 0) { close(fd); c->fd = -1; return -3; }
+        MvSSLContextRef ssl = g_mvtls.fCreate(NULL, 1 /* kSSLClientSide */, 0 /* kSSLStreamType */);
+        if (!ssl) { close(fd); c->fd = -1; return -4; }
+        g_mvtls.fSetIO(ssl, mv_ssl_io_read, mv_ssl_io_write);
+        g_mvtls.fSetConn(ssl, &c->fd);
+        if (g_mvtls.fSetHost) g_mvtls.fSetHost(ssl, t->host, strlen(t->host));
+        // Allow self-signed LAN certs too (E2EE v2 + PIN/password still authenticate the session).
+        if (g_mvtls.fSetOpt) g_mvtls.fSetOpt(ssl, 0 /* kSSLSessionOptionBreakOnServerAuth */, 1);
+        int32_t st = -9803;
+        for (int tries = 0; tries < 8; tries++) {
+            st = g_mvtls.fHandshake(ssl);
+            if (st == 0) break;
+            if (st == -9841 /* errSSLPeerAuthCompleted */ || st == -9803) continue;
+            break;
+        }
+        if (st != 0) {
+            if (g_mvtls.fClose) g_mvtls.fClose(ssl);
+            if (g_mvtls.fCFRelease) g_mvtls.fCFRelease(ssl);
+            close(fd); c->fd = -1;
+            return -5;
+        }
+        c->ssl = ssl;
+    }
+
+    char req[512];
+    int rlen = snprintf(req, sizeof(req),
+        "GET /ws HTTP/1.1\r\nHost: %s:%u\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        t->host, (unsigned)t->port);
+    if (mv_conn_write_all(c, (const uint8_t *)req, (size_t)rlen) != 0) return -6;
+
+    char resp[1024];
+    size_t got = 0;
+    while (got + 1 < sizeof(resp)) {
+        uint8_t ch = 0;
+        if (mv_conn_read_exact(c, &ch, 1) != 0) return -7;
+        resp[got++] = (char)ch;
+        resp[got] = '\0';
+        if (got >= 4 && memcmp(resp + got - 4, "\r\n\r\n", 4) == 0) break;
+    }
+    if (!strstr(resp, "101")) return -8;
+    return 0;
+}
+
+static void mv_conn_close(MvConn *c) {
+    if (c->ssl) {
+        if (g_mvtls.fClose) g_mvtls.fClose(c->ssl);
+        if (g_mvtls.fCFRelease) g_mvtls.fCFRelease(c->ssl);
+        c->ssl = NULL;
+    }
+    if (c->fd >= 0) { shutdown(c->fd, SHUT_RDWR); close(c->fd); c->fd = -1; }
+}
+
+// ============================================================================
+// 3. APPLE SILICON VIDEOTOOLBOX HARDWARE H.264 DECODER (BGRA OUTPUT)
+// ============================================================================
+
+typedef const void *MvCFTypeRef;
+typedef const void *MvCFAllocatorRef;
+typedef void *MvCFMutableDictionaryRef;
+typedef const void *MvCFDictionaryRef;
+typedef const void *MvCFNumberRef;
+typedef void *MvVTDecompressionSessionRef;
+typedef void *MvCMVideoFormatDescriptionRef;
+typedef void *MvCMBlockBufferRef;
+typedef void *MvCMSampleBufferRef;
+typedef void *MvCVImageBufferRef;
+typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } MvCMTime;
+typedef struct { MvCMTime duration; MvCMTime pts; MvCMTime dts; } MvCMSampleTimingInfo;
+typedef void (*MvVTOutputCallback)(void *, void *, int32_t, uint32_t, MvCVImageBufferRef, MvCMTime, MvCMTime);
+typedef struct { MvVTOutputCallback cb; void *refcon; } MvVTOutputCallbackRecord;
+
+typedef int32_t (*pCMVideoFmtH264)(MvCFAllocatorRef, size_t, const uint8_t * const *, const size_t *, int, MvCMVideoFormatDescriptionRef *);
+typedef int32_t (*pVTDecompCreate)(MvCFAllocatorRef, MvCMVideoFormatDescriptionRef, MvCFDictionaryRef, MvCFDictionaryRef, const MvVTOutputCallbackRecord *, MvVTDecompressionSessionRef *);
+typedef int32_t (*pVTDecompDecode)(MvVTDecompressionSessionRef, MvCMSampleBufferRef, uint32_t, void *, uint32_t *);
+typedef void (*pVTDecompInval)(MvVTDecompressionSessionRef);
+typedef int32_t (*pCMBlockCreate)(MvCFAllocatorRef, void *, size_t, MvCFAllocatorRef, const void *, size_t, size_t, uint32_t, MvCMBlockBufferRef *);
+typedef int32_t (*pCMSampleCreate)(MvCFAllocatorRef, MvCMBlockBufferRef, MvCMVideoFormatDescriptionRef, long, long, const MvCMSampleTimingInfo *, long, const size_t *, MvCMSampleBufferRef *);
+typedef int32_t (*pCVLock)(MvCVImageBufferRef, uint64_t);
+typedef int32_t (*pCVUnlock)(MvCVImageBufferRef, uint64_t);
+typedef void *(*pCVBase)(MvCVImageBufferRef);
+typedef size_t (*pCVDim)(MvCVImageBufferRef);
+typedef MvCFMutableDictionaryRef (*pCFDictCreate)(MvCFAllocatorRef, long, const void *, const void *);
+typedef void (*pCFDictSet)(MvCFMutableDictionaryRef, const void *, const void *);
+typedef MvCFNumberRef (*pCFNumCreate)(MvCFAllocatorRef, long, const void *);
+typedef void (*pCFRel)(MvCFTypeRef);
+
+typedef struct {
+    int loaded;
+    pCMVideoFmtH264 fFmtH264;
+    pVTDecompCreate fVTCreate;
+    pVTDecompDecode fVTDecode;
+    pVTDecompInval fVTInval;
+    pCMBlockCreate fBlockCreate;
+    pCMSampleCreate fSampleCreate;
+    pCVLock fCVLock;
+    pCVUnlock fCVUnlock;
+    pCVBase fCVBase;
+    pCVDim fCVWidth, fCVHeight, fCVStride;
+    pCFDictCreate fDictCreate;
+    pCFDictSet fDictSet;
+    pCFNumCreate fNumCreate;
+    pCFRel fCFRelease;
+    const void *kPixelFmtKey;
+    const void *kCFKeyCB;
+    const void *kCFValCB;
+    MvCFAllocatorRef kCFAllocNull;
+} MvVtApi;
+
+static MvVtApi g_vt;
+
+static int mv_load_vt_api(void) {
+    if (g_vt.loaded) return g_vt.fVTCreate ? 0 : -1;
+    g_vt.loaded = 1;
+    void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY);
+    void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY);
+    void *cv = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY);
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+    if (!vt || !cm || !cv || !cf) return -1;
+    g_vt.fFmtH264 = (pCMVideoFmtH264)dlsym(cm, "CMVideoFormatDescriptionCreateFromH264ParameterSets");
+    g_vt.fVTCreate = (pVTDecompCreate)dlsym(vt, "VTDecompressionSessionCreate");
+    g_vt.fVTDecode = (pVTDecompDecode)dlsym(vt, "VTDecompressionSessionDecodeFrame");
+    g_vt.fVTInval = (pVTDecompInval)dlsym(vt, "VTDecompressionSessionInvalidate");
+    g_vt.fBlockCreate = (pCMBlockCreate)dlsym(cm, "CMBlockBufferCreateWithMemoryBlock");
+    g_vt.fSampleCreate = (pCMSampleCreate)dlsym(cm, "CMSampleBufferCreateReady");
+    g_vt.fCVLock = (pCVLock)dlsym(cv, "CVPixelBufferLockBaseAddress");
+    g_vt.fCVUnlock = (pCVUnlock)dlsym(cv, "CVPixelBufferUnlockBaseAddress");
+    g_vt.fCVBase = (pCVBase)dlsym(cv, "CVPixelBufferGetBaseAddress");
+    g_vt.fCVWidth = (pCVDim)dlsym(cv, "CVPixelBufferGetWidth");
+    g_vt.fCVHeight = (pCVDim)dlsym(cv, "CVPixelBufferGetHeight");
+    g_vt.fCVStride = (pCVDim)dlsym(cv, "CVPixelBufferGetBytesPerRow");
+    g_vt.fDictCreate = (pCFDictCreate)dlsym(cf, "CFDictionaryCreateMutable");
+    g_vt.fDictSet = (pCFDictSet)dlsym(cf, "CFDictionarySetValue");
+    g_vt.fNumCreate = (pCFNumCreate)dlsym(cf, "CFNumberCreate");
+    g_vt.fCFRelease = (pCFRel)dlsym(cf, "CFRelease");
+    const void **pk = (const void **)dlsym(cv, "kCVPixelBufferPixelFormatTypeKey");
+    g_vt.kPixelFmtKey = pk ? *pk : NULL;
+    g_vt.kCFKeyCB = dlsym(cf, "kCFTypeDictionaryKeyCallBacks");
+    g_vt.kCFValCB = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
+    const void **an = (const void **)dlsym(cf, "kCFAllocatorNull");
+    g_vt.kCFAllocNull = an ? *an : NULL;
+    return (g_vt.fFmtH264 && g_vt.fVTCreate && g_vt.fVTDecode && g_vt.fBlockCreate && g_vt.fSampleCreate && g_vt.fCVLock) ? 0 : -1;
+}
+
+typedef struct {
+    MvVTDecompressionSessionRef sess;
+    MvCMVideoFormatDescriptionRef fmt;
+    uint8_t sps[256], pps[256];
+    size_t sps_len, pps_len;
+    pthread_mutex_t frame_mu;
+    uint8_t *bgra;
+    uint32_t w, h;
+    uint64_t frame_seq;
+} MvVtDec;
+
+static void mv_vt_on_frame(void *refcon, void *src_ref, int32_t status, uint32_t flags,
+                           MvCVImageBufferRef pb, MvCMTime pts, MvCMTime dur) {
+    (void)src_ref; (void)flags; (void)pts; (void)dur;
+    if (status != 0 || !pb || !refcon) return;
+    MvVtDec *d = (MvVtDec *)refcon;
+    if (g_vt.fCVLock(pb, 1 /* kCVPixelBufferLock_ReadOnly */) != 0) return;
+    size_t w = g_vt.fCVWidth(pb), h = g_vt.fCVHeight(pb), stride = g_vt.fCVStride(pb);
+    const uint8_t *src = (const uint8_t *)g_vt.fCVBase(pb);
+    if (src && w > 0 && h > 0 && w <= 8192 && h <= 4320) {
+        pthread_mutex_lock(&d->frame_mu);
+        if (d->w != (uint32_t)w || d->h != (uint32_t)h || !d->bgra) {
+            free(d->bgra);
+            d->bgra = (uint8_t *)malloc(w * h * 4u);
+            d->w = (uint32_t)w;
+            d->h = (uint32_t)h;
+        }
+        if (d->bgra) {
+            for (size_t y = 0; y < h; y++) {
+                memcpy(d->bgra + y * w * 4u, src + y * stride, w * 4u);
+            }
+            d->frame_seq++;
+        }
+        pthread_mutex_unlock(&d->frame_mu);
+    }
+    g_vt.fCVUnlock(pb, 1);
+}
+
+static void mv_vt_close(MvVtDec *d) {
+    if (d->sess) { g_vt.fVTInval(d->sess); g_vt.fCFRelease(d->sess); d->sess = NULL; }
+    if (d->fmt) { g_vt.fCFRelease(d->fmt); d->fmt = NULL; }
+}
+
+static int mv_vt_rebuild(MvVtDec *d) {
+    if (!d->sps_len || !d->pps_len || mv_load_vt_api() != 0) return -1;
+    mv_vt_close(d);
+    const uint8_t *ps[2] = { d->sps, d->pps };
+    size_t ps_len[2] = { d->sps_len, d->pps_len };
+    if (g_vt.fFmtH264(NULL, 2, ps, ps_len, 4, &d->fmt) != 0 || !d->fmt) return -2;
+
+    MvCFMutableDictionaryRef attrs = g_vt.fDictCreate(NULL, 2, g_vt.kCFKeyCB, g_vt.kCFValCB);
+    int32_t bgra_fmt = 0x42475241; // kCVPixelFormatType_32BGRA
+    MvCFNumberRef num = g_vt.fNumCreate(NULL, 3 /* kCFNumberSInt32Type */, &bgra_fmt);
+    if (attrs && num && g_vt.kPixelFmtKey) g_vt.fDictSet(attrs, g_vt.kPixelFmtKey, num);
+
+    MvVTOutputCallbackRecord cb = { mv_vt_on_frame, d };
+    int32_t st = g_vt.fVTCreate(NULL, d->fmt, NULL, attrs, &cb, &d->sess);
+    if (num) g_vt.fCFRelease(num);
+    if (attrs) g_vt.fCFRelease(attrs);
+    return (st == 0 && d->sess) ? 0 : -3;
+}
+
+static int mv_vt_decode_annexb(MvVtDec *d, const uint8_t *data, size_t len) {
+    if (!data || len < 5) return -1;
+    uint8_t *avcc = (uint8_t *)malloc(len + 64u);
+    if (!avcc) return -1;
+    size_t avcc_len = 0;
+    int ps_changed = 0;
+
+    size_t i = 0;
+    while (i + 3 < len) {
+        size_t sc = 0;
+        if (data[i] == 0 && data[i+1] == 0 && data[i+2] == 1) sc = 3;
+        else if (i + 4 < len && data[i] == 0 && data[i+1] == 0 && data[i+2] == 0 && data[i+3] == 1) sc = 4;
+        if (!sc) { i++; continue; }
+        size_t nstart = i + sc;
+        size_t nend = nstart;
+        while (nend + 3 < len) {
+            if (data[nend] == 0 && data[nend+1] == 0 && (data[nend+2] == 1 || (nend + 3 < len && data[nend+2] == 0 && data[nend+3] == 1))) break;
+            nend++;
+        }
+        if (nend + 3 >= len) nend = len;
+        size_t nlen = nend - nstart;
+        if (nlen > 0) {
+            uint8_t ntype = data[nstart] & 0x1Fu;
+            if (ntype == 7 && nlen <= sizeof(d->sps)) {
+                if (nlen != d->sps_len || memcmp(d->sps, data + nstart, nlen) != 0) {
+                    memcpy(d->sps, data + nstart, nlen); d->sps_len = nlen; ps_changed = 1;
+                }
+            } else if (ntype == 8 && nlen <= sizeof(d->pps)) {
+                if (nlen != d->pps_len || memcmp(d->pps, data + nstart, nlen) != 0) {
+                    memcpy(d->pps, data + nstart, nlen); d->pps_len = nlen; ps_changed = 1;
+                }
+            } else if (ntype == 1 || ntype == 5) {
+                mv_put32be(avcc + avcc_len, (uint32_t)nlen);
+                memcpy(avcc + avcc_len + 4, data + nstart, nlen);
+                avcc_len += 4 + nlen;
+            }
+        }
+        i = nend;
+    }
+
+    if (ps_changed || !d->sess) {
+        if (mv_vt_rebuild(d) != 0) { free(avcc); return -2; }
+    }
+    if (avcc_len == 0 || !d->sess) { free(avcc); return 0; }
+
+    MvCMBlockBufferRef bb = NULL;
+    MvCMSampleBufferRef sb = NULL;
+    int rc = -3;
+    if (g_vt.fBlockCreate(NULL, avcc, avcc_len, g_vt.kCFAllocNull, NULL, 0, avcc_len, 0, &bb) == 0 && bb) {
+        size_t ssz = avcc_len;
+        if (g_vt.fSampleCreate(NULL, bb, d->fmt, 1, 0, NULL, 1, &ssz, &sb) == 0 && sb) {
+            uint32_t oflags = 0;
+            if (g_vt.fVTDecode(d->sess, sb, 0 /* synchronous low-latency */, NULL, &oflags) == 0) rc = 0;
+            g_vt.fCFRelease(sb);
+        }
+        g_vt.fCFRelease(bb);
+    }
+    free(avcc);
+    return rc;
+}
+
+// ============================================================================
+// 4. SHARED VIEWER STATE, NETWORK THREAD & MACOS CLIPBOARD / KEYBOARD HELPERS
+// ============================================================================
+
+typedef struct {
+    MvTarget tgt;
+    MvConn conn;
+    MvGcm gcm;
+    MvVtDec vt;
+    volatile int running;
+    volatile int authed;
+    uint32_t tx_seq;
+    uint32_t remote_w, remote_h;
+    char status_msg[128];
+} MvApp;
+
+static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl, size_t len) {
+    uint8_t *raw = (uint8_t *)malloc(16 + len);
+    if (!raw) return -1;
+    memcpy(raw, "BDK1", 4);
+    raw[4] = kind; raw[5] = flags; raw[6] = 0; raw[7] = 0;
+    mv_put32(raw + 8, ++a->tx_seq);
+    mv_put32(raw + 12, (uint32_t)len);
+    if (len > 0) memcpy(raw + 16, pl, len);
+
+    int rc;
+    if (a->gcm.active) {
+        uint8_t *enc = (uint8_t *)malloc(16 + 16 + len + 16);
+        if (!enc) { free(raw); return -1; }
+        uint64_t sq = 0;
+        int elen = mv_gcm_seal(&a->gcm, raw, 16 + len, enc + 16, &sq);
+        free(raw);
+        if (elen < 0) { free(enc); return -1; }
+        memcpy(enc, "BDK1", 4);
+        enc[4] = MV_KIND_ENCRYPTED; enc[5] = 1; enc[6] = 0; enc[7] = 0;
+        mv_put32(enc + 8, (uint32_t)sq);
+        mv_put32(enc + 12, (uint32_t)elen);
+        rc = mv_ws_send_frame(&a->conn, 0x2, enc, 16 + (size_t)elen);
+        free(enc);
+    } else {
+        rc = mv_ws_send_frame(&a->conn, 0x2, raw, 16 + len);
+        free(raw);
+    }
+    return rc;
+}
+
+static void mv_pbcopy(const uint8_t *data, size_t len) {
+    if (!data || len == 0 || len > 65536) return;
+    FILE *p = popen("/usr/bin/pbcopy", "w");
+    if (!p) return;
+    fwrite(data, 1, len, p);
+    pclose(p);
+}
+
+static void mv_sync_pbpaste_to_host(MvApp *a) {
+    FILE *p = popen("/usr/bin/pbpaste", "r");
+    if (!p) return;
+    uint8_t buf[65536];
+    size_t n = fread(buf, 1, sizeof(buf), p);
+    pclose(p);
+    if (n > 0) mv_send_bdk(a, MV_KIND_CLIPBOARD, 0, buf, n);
+}
+
+static void mv_auth_proof(const uint8_t nonce[32], const uint8_t *sec, size_t slen, uint8_t out[32]) {
+    size_t tot = 12 + 32 + 1 + slen;
+    uint8_t *b = (uint8_t *)malloc(tot);
+    if (!b) { memset(out, 0, 32); return; }
+    memcpy(b, "BDK-AUTH-V2:", 12);
+    memcpy(b + 12, nonce, 32);
+    b[44] = ':';
+    if (slen > 0) memcpy(b + 45, sec, slen);
+    mv_sha256(b, tot, out);
+    free(b);
+}
+
+static void *mv_net_thread(void *arg) {
+    MvApp *a = (MvApp *)arg;
+    uint8_t cli_sk[32], cli_pk[32], base9[32] = {9};
+    mv_rand_bytes(cli_sk, 32);
+    mv_x25519(cli_pk, cli_sk, base9);
+
+    uint8_t pending_c2h[32] = {0}, pending_h2c[32] = {0};
+    uint8_t pending_c2h_pw[32] = {0}, pending_h2c_pw[32] = {0};
+    int have_keys = 0, have_pw_keys = 0, tried_pw_fallback = 0;
+
+    while (a->running) {
+        uint8_t hdr2[2];
+        if (mv_conn_read_exact(&a->conn, hdr2, 2) != 0) break;
+        uint8_t op = hdr2[0] & 0x0Fu;
+        int masked = (hdr2[1] & 0x80u) != 0;
+        uint64_t plen = hdr2[1] & 0x7Fu;
+        if (plen == 126) {
+            uint8_t ext[2]; if (mv_conn_read_exact(&a->conn, ext, 2) != 0) break;
+            plen = ((uint64_t)ext[0] << 8) | ext[1];
+        } else if (plen == 127) {
+            uint8_t ext[8]; if (mv_conn_read_exact(&a->conn, ext, 8) != 0) break;
+            plen = 0; for (int i = 0; i < 8; i++) plen = (plen << 8) | ext[i];
+        }
+        uint8_t mkey[4] = {0};
+        if (masked && mv_conn_read_exact(&a->conn, mkey, 4) != 0) break;
+        if (plen > 8u * 1024u * 1024u) break;
+        uint8_t *buf = (uint8_t *)malloc(plen > 0 ? (size_t)plen : 1u);
+        if (!buf) break;
+        if (plen > 0 && mv_conn_read_exact(&a->conn, buf, (size_t)plen) != 0) { free(buf); break; }
+        if (masked) for (size_t i = 0; i < plen; i++) buf[i] ^= mkey[i & 3];
+
+        if (op == 0x8) { free(buf); break; }
+        if (op == 0x9) { mv_ws_send_frame(&a->conn, 0xA, buf, (size_t)plen); free(buf); continue; }
+        if (op != 0x2 || plen < 16 || memcmp(buf, "BDK1", 4) != 0) { free(buf); continue; }
+
+        uint8_t *pkt = buf;
+        size_t pkt_len = (size_t)plen;
+        uint8_t *dec_buf = NULL;
+        if (pkt[4] == MV_KIND_ENCRYPTED && a->gcm.active) {
+            uint32_t seq = mv_u32le(pkt + 8);
+            uint32_t clen = mv_u32le(pkt + 12);
+            if (16u + clen <= pkt_len && clen >= 16u) {
+                dec_buf = (uint8_t *)malloc(clen);
+                if (dec_buf) {
+                    int dl = mv_gcm_open(&a->gcm, seq, pkt + 16, clen, dec_buf);
+                    if (dl < 0 && have_pw_keys && !tried_pw_fallback) {
+                        tried_pw_fallback = 1;
+                        mv_gcm_init(&a->gcm, pending_c2h_pw, pending_h2c_pw);
+                        dl = mv_gcm_open(&a->gcm, seq, pkt + 16, clen, dec_buf);
+                    }
+                    if (dl >= 16 && memcmp(dec_buf, "BDK1", 4) == 0) {
+                        pkt = dec_buf; pkt_len = (size_t)dl;
+                    } else { free(dec_buf); free(buf); continue; }
+                }
+            }
+        }
+
+        uint8_t kind = pkt[4];
+        uint8_t flags = pkt[5];
+        uint32_t seq = mv_u32le(pkt + 8);
+        uint32_t blen = mv_u32le(pkt + 12);
+        if (16u + blen > pkt_len) { free(dec_buf); free(buf); continue; }
+        const uint8_t *body = pkt + 16;
+
+        if (kind == MV_KIND_AUTH_CHALLENGE && blen >= 65) {
+            const uint8_t *hnonce = body;
+            const uint8_t *hpk = body + 32;
+            uint8_t slen = body[64];
+            uint8_t pin_p[32], pass_p[32];
+            memset(pass_p, 0, 32);
+            mv_auth_proof(hnonce, (const uint8_t *)a->tgt.pin, strlen(a->tgt.pin), pin_p);
+            if (slen > 0 && 65u + slen <= blen) {
+                size_t pslen = 12 + slen + 1 + strlen(a->tgt.pin);
+                uint8_t *psb = (uint8_t *)malloc(pslen);
+                if (psb) {
+                    memcpy(psb, "BDK-PASS-V1:", 12);
+                    memcpy(psb + 12, body + 65, slen);
+                    psb[12 + slen] = ':';
+                    memcpy(psb + 13 + slen, a->tgt.pin, strlen(a->tgt.pin));
+                    uint8_t pwh[32]; mv_sha256(psb, pslen, pwh); free(psb);
+                    char hex[65]; static const char H[] = "0123456789abcdef";
+                    for (int k = 0; k < 32; k++) { hex[k*2] = H[pwh[k] >> 4]; hex[k*2+1] = H[pwh[k] & 15]; }
+                    hex[64] = '\0';
+                    mv_auth_proof(hnonce, (const uint8_t *)hex, 64, pass_p);
+                }
+            }
+            uint8_t shared[32], salt64[64], prk[32];
+            mv_x25519(shared, cli_sk, hpk);
+            memcpy(salt64, hnonce, 32);
+            memcpy(salt64 + 32, pin_p, 32);
+            mv_hmac_sha256(salt64, 64, shared, 32, prk);
+            mv_hkdf_expand32(prk, "bdk2-c2h", pending_c2h);
+            mv_hkdf_expand32(prk, "bdk2-h2c", pending_h2c);
+            have_keys = 1;
+            if (slen > 0) {
+                memcpy(salt64 + 32, pass_p, 32);
+                mv_hmac_sha256(salt64, 64, shared, 32, prk);
+                mv_hkdf_expand32(prk, "bdk2-c2h", pending_c2h_pw);
+                mv_hkdf_expand32(prk, "bdk2-h2c", pending_h2c_pw);
+                have_pw_keys = 1;
+            }
+
+            // Use challenge-response over wss:// or full E2EE v2 over LAN ws://
+            uint8_t proof96[96];
+            memcpy(proof96, cli_pk, 32);
+            memcpy(proof96 + 32, pin_p, 32);
+            memcpy(proof96 + 64, pass_p, 32);
+            mv_send_bdk(a, MV_KIND_AUTH_PROOF, 2, proof96, 96);
+        } else if (kind == MV_KIND_AUTH_OK) {
+            if (flags == 1 && have_keys) mv_gcm_init(&a->gcm, pending_c2h, pending_h2c);
+            a->authed = 1;
+            uint8_t q = 1; // Sharp full-res H.264
+            mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &q, 1);
+            mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
+        } else if (kind == MV_KIND_AUTH_REJECT) {
+            size_t cl = blen < sizeof(a->status_msg) - 1 ? blen : sizeof(a->status_msg) - 1;
+            memcpy(a->status_msg, body, cl);
+            a->status_msg[cl] = '\0';
+            fprintf(stderr, "[blooddesk] Connection rejected: %s\n", a->status_msg[0] ? a->status_msg : "auth failed");
+            a->running = 0;
+            free(dec_buf); free(buf);
+            break;
+        } else if (kind == MV_KIND_H264_FRAME && blen >= 10) {
+            uint16_t fw = mv_u16le(body);
+            uint16_t fh = mv_u16le(body + 2);
+            uint32_t nlen = mv_u32le(body + 6);
+            if (fw >= 64 && fh >= 64) { a->remote_w = fw; a->remote_h = fh; }
+            if (10u + nlen <= blen) {
+                mv_vt_decode_annexb(&a->vt, body + 10, nlen);
+                uint8_t ack[4]; mv_put32(ack, seq);
+                mv_send_bdk(a, MV_KIND_FRAME_ACK, 0, ack, 4);
+            }
+        } else if (kind == MV_KIND_CLIPBOARD && blen > 0) {
+            mv_pbcopy(body, blen);
+        }
+        free(dec_buf);
+        free(buf);
+    }
+    a->running = 0;
+    return NULL;
+}
+
+// macOS hardware kVK_* -> Windows Virtual-Key (VK_*) map
+static uint16_t mv_mac_keycode_to_vk(uint16_t kc) {
+    switch (kc) {
+        case 0: return 'A'; case 11: return 'B'; case 8: return 'C'; case 2: return 'D';
+        case 14: return 'E'; case 3: return 'F'; case 5: return 'G'; case 4: return 'H';
+        case 34: return 'I'; case 38: return 'J'; case 40: return 'K'; case 37: return 'L';
+        case 46: return 'M'; case 45: return 'N'; case 31: return 'O'; case 35: return 'P';
+        case 12: return 'Q'; case 15: return 'R'; case 1: return 'S'; case 17: return 'T';
+        case 32: return 'U'; case 9: return 'V'; case 13: return 'W'; case 7: return 'X';
+        case 16: return 'Y'; case 6: return 'Z';
+        case 29: return '0'; case 18: return '1'; case 19: return '2'; case 20: return '3';
+        case 21: return '4'; case 23: return '5'; case 22: return '6'; case 26: return '7';
+        case 28: return '8'; case 25: return '9';
+        case 36: return 0x0D; // Return
+        case 48: return 0x09; // Tab
+        case 49: return 0x20; // Space
+        case 51: return 0x08; // Backspace
+        case 53: return 0x1B; // Escape
+        case 117: return 0x2E; // Forward Delete
+        case 115: return 0x24; // Home
+        case 119: return 0x23; // End
+        case 116: return 0x21; // PageUp
+        case 121: return 0x22; // PageDown
+        case 123: return 0x25; // Left
+        case 124: return 0x27; // Right
+        case 125: return 0x28; // Down
+        case 126: return 0x26; // Up
+        case 122: return 0x70; case 120: return 0x71; case 99: return 0x72; case 118: return 0x73;
+        case 96: return 0x74; case 97: return 0x75; case 98: return 0x76; case 100: return 0x77;
+        case 101: return 0x78; case 109: return 0x79; case 103: return 0x7A; case 111: return 0x7B;
+        case 27: return 0xBD; case 24: return 0xBB; case 33: return 0xDB; case 30: return 0xDD;
+        case 42: return 0xDC; case 41: return 0xBA; case 39: return 0xDE; case 43: return 0xBC;
+        case 47: return 0xBE; case 44: return 0xBF; case 50: return 0xC0;
+        case 56: case 60: return 0x10; // Shift
+        case 59: case 62: return 0x11; // Control
+        case 58: case 61: return 0x12; // Option -> Alt
+        case 55: case 54: return 0x5B; // Command -> Win
+        default: return 0;
+    }
+}
+
+static void mv_send_key(MvApp *a, uint16_t vk, int down) {
+    if (!vk) return;
+    uint8_t b[6] = {0};
+    mv_put16(b, vk);
+    b[4] = (uint8_t)(down ? 1 : 0);
+    mv_send_bdk(a, MV_KIND_KEY_EVENT, 0, b, 6);
+}
+
+// ============================================================================
+// 5. NATIVE COCOA NSWINDOW + COREANIMATION CALAYER DISPLAY (PURE C11 OBJC)
+// ============================================================================
+
+typedef void *MvId;
+typedef void *MvSel;
+typedef struct { double x, y; } MvPoint;
+typedef struct { double w, h; } MvSize;
+typedef struct { MvPoint origin; MvSize size; } MvRect;
+
+typedef MvId (*pObjcGetClass)(const char *);
+typedef MvSel (*pSelRegister)(const char *);
+typedef void *(*pPoolPush)(void);
+typedef void (*pPoolPop)(void *);
+
+typedef MvId (*fn_msg0)(MvId, MvSel);
+typedef MvId (*fn_msg1)(MvId, MvSel, MvId);
+typedef MvId (*fn_msg_cstr)(MvId, MvSel, const char *);
+typedef void (*fn_msg_v0)(MvId, MvSel);
+typedef void (*fn_msg_v1)(MvId, MvSel, MvId);
+typedef void (*fn_msg_vi64)(MvId, MvSel, int64_t);
+typedef void (*fn_msg_vbool)(MvId, MvSel, uint8_t);
+typedef uint8_t (*fn_msg_bool)(MvId, MvSel);
+typedef uint16_t (*fn_msg_u16)(MvId, MvSel);
+typedef uint64_t (*fn_msg_u64)(MvId, MvSel);
+typedef int64_t (*fn_msg_i64)(MvId, MvSel);
+typedef double (*fn_msg_f64)(MvId, MvSel);
+typedef MvPoint (*fn_msg_pt)(MvId, MvSel);
+typedef MvRect (*fn_msg_rect)(MvId, MvSel);
+typedef MvId (*fn_msg_win_init)(MvId, MvSel, MvRect, uint64_t, uint64_t, uint8_t);
+typedef MvId (*fn_msg_next_ev)(MvId, MvSel, uint64_t, MvId, MvId, uint8_t);
+typedef MvId (*fn_msg_date)(MvId, MvSel, double);
+
+typedef void *(*pCGDataProviderCreateWithData)(void *, const void *, size_t, void *);
+typedef void *(*pCGColorSpaceCreateDeviceRGB)(void);
+typedef void *(*pCGImageCreate)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t, void *, const double *, uint8_t, int);
+typedef void (*pCGRelease)(void *);
+
+static void mv_map_and_send_move(MvApp *a, MvPoint pt, MvRect bounds) {
+    uint32_t rw = a->remote_w ? a->remote_w : 1920u;
+    uint32_t rh = a->remote_h ? a->remote_h : 1080u;
+    double vw = bounds.size.w, vh = bounds.size.h;
+    if (vw <= 1.0 || vh <= 1.0) return;
+    // Aspect-fitted sub-rect matching kCAGravityResizeAspect
+    double scale = fmin(vw / (double)rw, vh / (double)rh);
+    double dw = (double)rw * scale, dh = (double)rh * scale;
+    double ox = (vw - dw) * 0.5, oy = (vh - dh) * 0.5;
+    double rx = (pt.x - ox) / dw;
+    // Cocoa Y origin is bottom-left; PC screen Y origin is top-left!
+    double ry = 1.0 - ((pt.y - oy) / dh);
+    if (rx < 0.0) rx = 0.0; else if (rx > 1.0) rx = 1.0;
+    if (ry < 0.0) ry = 0.0; else if (ry > 1.0) ry = 1.0;
+    uint16_t px = (uint16_t)(rx * (double)(rw - 1));
+    uint16_t py = (uint16_t)(ry * (double)(rh - 1));
+    uint8_t b[8];
+    mv_put16(b, px); mv_put16(b + 2, py); mv_put16(b + 4, (uint16_t)rw); mv_put16(b + 6, (uint16_t)rh);
+    mv_send_bdk(a, MV_KIND_MOUSE_MOVE, 0, b, 8);
+}
+
+static int mv_run_selftest(void) {
+    // 1. Official NIST SP 800-38D AES-256-GCM test vector (key=0, iv=0, pt=0x00*16, aad=empty)
+    uint8_t key[32] = {0}, iv[12] = {0}, pt[16] = {0}, ct[16] = {0}, dec[16] = {0}, tag[16] = {0}, tag2[16] = {0};
+    uint8_t rk[240];
+    mv_aes256_expand(key, rk);
+    mv_gcm_crypt(rk, iv, NULL, 0, pt, ct, 16, 1, tag);
+    static const uint8_t exp_ct[16] = {0xce,0xa7,0x40,0x3d,0x4d,0x60,0x6b,0x6e,0x07,0x4e,0xc5,0xd3,0xba,0xf3,0x9d,0x18};
+    static const uint8_t exp_tag[16] = {0xd0,0xd1,0xc8,0xa7,0x99,0x99,0x6b,0xf0,0x26,0x5b,0x98,0xb5,0xd4,0x8a,0xb9,0x19};
+    if (memcmp(ct, exp_ct, 16) != 0 || memcmp(tag, exp_tag, 16) != 0) {
+        fprintf(stderr, "[blooddesk] macOS viewer AES-256-GCM NIST vector FAILED\n");
+        return -1;
+    }
+    mv_gcm_crypt(rk, iv, NULL, 0, ct, dec, 16, 0, tag2);
+    if (memcmp(dec, pt, 16) != 0 || memcmp(tag2, exp_tag, 16) != 0) return -2;
+
+    // 2. Target parser check
+    MvTarget t;
+    if (mv_parse_target("https://demo.trycloudflare.com#pin=482917", NULL, &t) != 0) return -3;
+    if (!t.tls || t.port != 443 || strcmp(t.pin, "482917") != 0) return -4;
+
+    // 3. Verify Apple frameworks load on this Mac (VideoToolbox + Security + AppKit + libobjc)
+    if (mv_load_vt_api() != 0) { fprintf(stderr, "[blooddesk] VideoToolbox load failed\n"); return -5; }
+    if (mv_load_tls_api() != 0) { fprintf(stderr, "[blooddesk] Security.framework load failed\n"); return -6; }
+    if (!dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY)) return -7;
+    printf("PASS: macOS native viewer self-test (NIST AES-256-GCM + TargetParser + VideoToolbox + Security.framework)\n");
+    return 0;
+}
+
+int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *pin, size_t pin_len) {
+    char tbuf[320] = {0}, pbuf[128] = {0};
+    if (target && target_len > 0) {
+        size_t n = target_len < sizeof(tbuf) - 1 ? target_len : sizeof(tbuf) - 1;
+        memcpy(tbuf, target, n);
+    }
+    if (pin && pin_len > 0) {
+        size_t n = pin_len < sizeof(pbuf) - 1 ? pin_len : sizeof(pbuf) - 1;
+        memcpy(pbuf, pin, n);
+    }
+    if (strcmp(tbuf, "__selftest__") == 0) return mv_run_selftest();
+
+    MvApp app;
+    memset(&app, 0, sizeof(app));
+    pthread_mutex_init(&app.vt.frame_mu, NULL);
+    if (mv_parse_target(tbuf, pbuf, &app.tgt) != 0) {
+        fprintf(stderr, "[blooddesk] invalid viewer target: %s\n", tbuf);
+        return -1;
+    }
+    if (mv_load_vt_api() != 0) {
+        fprintf(stderr, "[blooddesk] VideoToolbox unavailable on this macOS host\n");
+        return -2;
+    }
+    if (mv_ws_connect(&app.conn, &app.tgt) != 0) {
+        fprintf(stderr, "[blooddesk] failed to connect to %s:%u\n", app.tgt.host, (unsigned)app.tgt.port);
+        return -3;
+    }
+
+    void *libobjc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    void *appkit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
+    void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+    void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_LAZY);
+    if (!libobjc || !appkit || !cg) {
+        mv_conn_close(&app.conn);
+        fprintf(stderr, "[blooddesk] failed to load macOS AppKit/CoreGraphics\n");
+        return -4;
+    }
+    pObjcGetClass fCls = (pObjcGetClass)dlsym(libobjc, "objc_getClass");
+    pSelRegister fSel = (pSelRegister)dlsym(libobjc, "sel_registerName");
+    void *fSend = dlsym(libobjc, "objc_msgSend");
+#if defined(__x86_64__)
+    void *fSendStret = dlsym(libobjc, "objc_msgSend_stret");
+#endif
+    pPoolPush fPoolPush = (pPoolPush)dlsym(libobjc, "objc_autoreleasePoolPush");
+    pPoolPop fPoolPop = (pPoolPop)dlsym(libobjc, "objc_autoreleasePoolPop");
+    pCGDataProviderCreateWithData fCGProv = (pCGDataProviderCreateWithData)dlsym(cg, "CGDataProviderCreateWithData");
+    pCGColorSpaceCreateDeviceRGB fCGCS = (pCGColorSpaceCreateDeviceRGB)dlsym(cg, "CGColorSpaceCreateDeviceRGB");
+    pCGImageCreate fCGImg = (pCGImageCreate)dlsym(cg, "CGImageCreate");
+    pCGRelease fCGImgRel = (pCGRelease)dlsym(cg, "CGImageRelease");
+    pCGRelease fCGProvRel = (pCGRelease)dlsym(cg, "CGDataProviderRelease");
+    pCGRelease fCGCSRel = (pCGRelease)dlsym(cg, "CGColorSpaceRelease");
+    const void **kRunLoopDef = (const void **)dlsym(appkit, "NSDefaultRunLoopMode");
+    const void **kGravAspect = qc ? (const void **)dlsym(qc, "kCAGravityResizeAspect") : NULL;
+    if (!fCls || !fSel || !fSend || !fCGProv || !fCGCS || !fCGImg) {
+        mv_conn_close(&app.conn);
+        return -5;
+    }
+
+    void *init_pool = fPoolPush ? fPoolPush() : NULL;
+    MvId nsApp = ((fn_msg0)fSend)(fCls("NSApplication"), fSel("sharedApplication"));
+    ((fn_msg_vi64)fSend)(nsApp, fSel("setActivationPolicy:"), 0 /* Regular */);
+
+    MvRect frame = { { 120.0, 120.0 }, { 1280.0, 720.0 } };
+    MvId win = ((fn_msg0)fSend)(fCls("NSWindow"), fSel("alloc"));
+    win = ((fn_msg_win_init)fSend)(win, fSel("initWithContentRect:styleMask:backing:defer:"),
+                                   frame, 15ULL, 2ULL, 0u);
+    char title[256];
+    snprintf(title, sizeof(title), "BloodDesk · %s:%u (macOS VideoToolbox)", app.tgt.host, (unsigned)app.tgt.port);
+    MvId nsTitle = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), title);
+    ((fn_msg_v1)fSend)(win, fSel("setTitle:"), nsTitle);
+    ((fn_msg_vbool)fSend)(win, fSel("setAcceptsMouseMovedEvents:"), 1u);
+
+    MvId contentView = ((fn_msg0)fSend)(win, fSel("contentView"));
+    ((fn_msg_vbool)fSend)(contentView, fSel("setWantsLayer:"), 1u);
+    MvId layer = ((fn_msg0)fSend)(contentView, fSel("layer"));
+    if (layer && kGravAspect && *kGravAspect) {
+        ((fn_msg_v1)fSend)(layer, fSel("setContentsGravity:"), (MvId)*kGravAspect);
+    }
+    ((fn_msg_v1)fSend)(win, fSel("makeKeyAndOrderFront:"), NULL);
+    ((fn_msg_vbool)fSend)(nsApp, fSel("activateIgnoringOtherApps:"), 1u);
+    ((fn_msg_v0)fSend)(nsApp, fSel("finishLaunching"));
+    if (init_pool && fPoolPop) fPoolPop(init_pool);
+
+    app.running = 1;
+    pthread_t net_tid;
+    pthread_create(&net_tid, NULL, mv_net_thread, &app);
+
+    void *cs = fCGCS();
+    uint64_t last_seq = 0;
+    uint64_t last_mods = 0;
+    double wheel_acc = 0.0;
+    uint64_t last_ping_us = mv_now_us();
+    int held_btns[3] = {0, 0, 0};
+    MvId runLoopMode = (kRunLoopDef && *kRunLoopDef) ? (MvId)*kRunLoopDef
+        : ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), "kCFRunLoopDefaultMode");
+
+    while (app.running) {
+        void *pool = fPoolPush ? fPoolPush() : NULL;
+        if (!((fn_msg_bool)fSend)(win, fSel("isVisible"))) {
+            app.running = 0;
+            if (pool && fPoolPop) fPoolPop(pool);
+            break;
+        }
+
+        // Drain all pending Cocoa events without blocking VideoToolbox presentation
+        MvId untilDate = ((fn_msg_date)fSend)(fCls("NSDate"), fSel("dateWithTimeIntervalSinceNow:"), 0.004);
+        for (;;) {
+            MvId ev = ((fn_msg_next_ev)fSend)(nsApp, fSel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                                              ~0ULL, untilDate, runLoopMode, 1u);
+            if (!ev) break;
+            untilDate = NULL; // Subsequent drains are immediate
+
+            uint64_t etype = ((fn_msg_u64)fSend)(ev, fSel("type"));
+            MvRect bnds;
+#if defined(__x86_64__)
+            if (fSendStret) ((void (*)(MvRect *, MvId, MvSel))fSendStret)(&bnds, contentView, fSel("bounds"));
+            else bnds = (MvRect){ {0,0}, {1280,720} };
+#else
+            bnds = ((fn_msg_rect)fSend)(contentView, fSel("bounds"));
+#endif
+            int forward_to_app = 1;
+            if (app.authed) {
+                if (etype == 5 || etype == 6 || etype == 7 || etype == 27) { // MouseMoved / Dragged
+                    MvPoint pt = ((fn_msg_pt)fSend)(ev, fSel("locationInWindow"));
+                    mv_map_and_send_move(&app, pt, bnds);
+                } else if (etype == 1 || etype == 2 || etype == 3 || etype == 4 || etype == 25 || etype == 26) {
+                    int btn = (etype == 1 || etype == 2) ? 0 : ((etype == 3 || etype == 4) ? 1 : 2);
+                    int down = (etype == 1 || etype == 3 || etype == 25) ? 1 : 0;
+                    if (etype == 25 || etype == 26) {
+                        int64_t bn = ((fn_msg_i64)fSend)(ev, fSel("buttonNumber"));
+                        if (bn != 2) btn = -1; // Ignore Back/Forward buttons (>2)
+                    }
+                    if (btn >= 0) {
+                        MvPoint pt = ((fn_msg_pt)fSend)(ev, fSel("locationInWindow"));
+                        mv_map_and_send_move(&app, pt, bnds);
+                        held_btns[btn] = down;
+                        uint8_t mb[2] = { (uint8_t)btn, (uint8_t)down };
+                        mv_send_bdk(&app, MV_KIND_MOUSE_BUTTON, 0, mb, 2);
+                    }
+                } else if (etype == 22) { // ScrollWheel
+                    double dy = ((fn_msg_f64)fSend)(ev, fSel("scrollingDeltaY"));
+                    int precise = ((fn_msg_bool)fSend)(ev, fSel("hasPreciseScrollingDeltas")) != 0;
+                    if (dy != 0.0) {
+                        double scaled = precise ? dy : (dy * 34.0);
+                        if ((scaled > 0.0 && wheel_acc < 0.0) || (scaled < 0.0 && wheel_acc > 0.0)) wheel_acc = 0.0;
+                        wheel_acc += scaled;
+                        int steps = (int)(wheel_acc / 100.0);
+                        if (steps != 0) {
+                            wheel_acc -= (double)steps * 100.0;
+                            int32_t out_y = steps * 120;
+                            if (out_y > 32760) out_y = 32760;
+                            if (out_y < -32760) out_y = -32760;
+                            uint8_t wb[4] = {0};
+                            mv_put16(wb + 2, (uint16_t)(int16_t)out_y);
+                            mv_send_bdk(&app, MV_KIND_MOUSE_WHEEL, 0, wb, 4);
+                        }
+                    }
+                } else if (etype == 10 || etype == 11) { // KeyDown / KeyUp
+                    uint16_t kc = ((fn_msg_u16)fSend)(ev, fSel("keyCode"));
+                    uint64_t mf = ((fn_msg_u64)fSend)(ev, fSel("modifierFlags"));
+                    int is_down = (etype == 10);
+                    int has_cmd = (mf & (1ULL << 20)) != 0;
+                    int has_ctrl = (mf & (1ULL << 18)) != 0;
+                    // F11 (103) or Ctrl+Cmd+F (3) toggles native macOS fullscreen
+                    if (is_down && (kc == 103 || (kc == 3 && has_cmd && has_ctrl))) {
+                        ((fn_msg_v1)fSend)(win, fSel("toggleFullScreen:"), NULL);
+                        forward_to_app = 0;
+                    } else if (is_down && kc == 9 /* V */ && (has_cmd || has_ctrl)) {
+                        // Sync macOS clipboard to PC immediately before injecting Ctrl+V!
+                        mv_sync_pbpaste_to_host(&app);
+                        if (has_cmd) mv_send_key(&app, 0x5B, 0); // Release Win if Cmd was down
+                        if (!has_ctrl) mv_send_key(&app, 0x11, 1);
+                        mv_send_key(&app, 'V', 1); mv_send_key(&app, 'V', 0);
+                        if (!has_ctrl) mv_send_key(&app, 0x11, 0);
+                        forward_to_app = 0;
+                    } else {
+                        uint16_t vk = mv_mac_keycode_to_vk(kc);
+                        if (vk) { mv_send_key(&app, vk, is_down); forward_to_app = 0; }
+                    }
+                } else if (etype == 12) { // FlagsChanged (Shift/Ctrl/Option/Command)
+                    uint64_t mf = ((fn_msg_u64)fSend)(ev, fSel("modifierFlags"));
+                    static const uint64_t masks[4] = { 1ULL<<17, 1ULL<<18, 1ULL<<19, 1ULL<<20 };
+                    static const uint16_t vks[4] = { 0x10, 0x11, 0x12, 0x5B };
+                    for (int m = 0; m < 4; m++) {
+                        int was = (last_mods & masks[m]) != 0;
+                        int now = (mf & masks[m]) != 0;
+                        if (was != now) mv_send_key(&app, vks[m], now);
+                    }
+                    last_mods = mf;
+                }
+            }
+            if (forward_to_app) ((fn_msg_v1)fSend)(nsApp, fSel("sendEvent:"), ev);
+        }
+
+        // Release held modifiers/buttons if macOS app lost focus (Cmd+Tab / Mission Control)
+        if (!((fn_msg_bool)fSend)(win, fSel("isKeyWindow"))) {
+            if (last_mods) {
+                static const uint64_t masks[4] = { 1ULL<<17, 1ULL<<18, 1ULL<<19, 1ULL<<20 };
+                static const uint16_t vks[4] = { 0x10, 0x11, 0x12, 0x5B };
+                for (int m = 0; m < 4; m++) if (last_mods & masks[m]) mv_send_key(&app, vks[m], 0);
+                last_mods = 0;
+            }
+            for (int b = 0; b < 3; b++) {
+                if (held_btns[b]) {
+                    held_btns[b] = 0;
+                    uint8_t mb[2] = { (uint8_t)b, 0 };
+                    mv_send_bdk(&app, MV_KIND_MOUSE_BUTTON, 0, mb, 2);
+                }
+            }
+        }
+
+        // Present latest VideoToolbox decoded BGRA frame via CoreAnimation CALayer
+        pthread_mutex_lock(&app.vt.frame_mu);
+        if (app.vt.bgra && app.vt.frame_seq != last_seq && app.vt.w > 0 && app.vt.h > 0 && layer) {
+            size_t sz = (size_t)app.vt.w * (size_t)app.vt.h * 4u;
+            void *prov = fCGProv(NULL, app.vt.bgra, sz, NULL);
+            if (prov) {
+                void *img = fCGImg(app.vt.w, app.vt.h, 8, 32, (size_t)app.vt.w * 4u, cs,
+                                   0x2006u /* kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst */,
+                                   prov, NULL, 0u, 0);
+                if (img) {
+                    ((fn_msg_v1)fSend)(layer, fSel("setContents:"), img);
+                    fCGImgRel(img);
+                }
+                fCGProvRel(prov);
+            }
+            last_seq = app.vt.frame_seq;
+        }
+        pthread_mutex_unlock(&app.vt.frame_mu);
+
+        uint64_t now_us = mv_now_us();
+        if (app.authed && now_us - last_ping_us >= 2000000ULL) {
+            last_ping_us = now_us;
+            uint8_t p8[8]; mv_put64(p8, now_us);
+            mv_send_bdk(&app, MV_KIND_PING, 0, p8, 8);
+        }
+
+        if (pool && fPoolPop) fPoolPop(pool);
+    }
+
+    mv_conn_close(&app.conn);
+    pthread_join(net_tid, NULL);
+    mv_vt_close(&app.vt);
+    free(app.vt.bgra);
+    if (cs && fCGCSRel) fCGCSRel(cs);
+    return 0;
+}
+#endif

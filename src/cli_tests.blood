@@ -46,7 +46,7 @@ test "personalized terminal banner emits ANSI only on interactive TTY" {
 }
 
 test "validate_cli_flags rejects missing or empty values for value-taking flags (#10)" {
-    let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--gui-ipc", "--hdr", "--view-only"]
+    let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--gui-ipc", "--hdr", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover"]
     let vals = ["--port", "--fps", "--pin", "--password", "--public", "--relay"]
 
     // Missing value at end of command line
@@ -56,8 +56,8 @@ test "validate_cli_flags rejects missing or empty values for value-taking flags 
     assert validate_cli_flags(["host", "--password", "--fps", "30"], known, vals) is .Some(_)
     // Empty string value
     assert validate_cli_flags(["host", "--password", ""], known, vals) is .Some(_)
-    // Valid values (including a secret starting with '-' that is NOT a known flag, plus --view-only)
-    assert validate_cli_flags(["host", "--password", "--secret", "--fps", "60", "--view-only"], known, vals) is .None
+    // Valid values (including a secret starting with '-' that is NOT a known flag, plus host access limits)
+    assert validate_cli_flags(["host", "--password", "--secret", "--fps", "60", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover"], known, vals) is .None
     assert validate_cli_flags(["host", "--relay", "localhost:21116", "--hdr"], known, vals) is .None
 }
 

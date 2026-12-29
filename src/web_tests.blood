@@ -50,6 +50,8 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("window.addEventListener('paste'")
     assert html.contains("document.execCommand('copy')")
     assert html.contains("/api/files?token=")
+    assert html.contains("webkitdirectory")
+    assert html.contains("taken_over")
     assert html.contains("BDK-TEST-CODE")
     assert viewer_manifest().contains("\"name\":\"BloodDesk\"")
 }

@@ -73,6 +73,33 @@ jobs:
           ./blooddesk.exe info
           ./blooddesk.exe bench
 
+  build-macos:
+    name: Build & Test (macOS Apple Silicon)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check, Lint, Test & Build macOS Native Viewer + CLI
+        run: |
+          blood pkg update
+          blood check --all-errors
+          blood lint
+          blood test
+          blood build --release --opt z --lto full -o blooddesk-macos-arm64
+          bash scripts/build-cli.sh blooddesk-cli-macos-arm64
+          ./blooddesk-macos-arm64 view __selftest__
+          ./blooddesk-macos-arm64 info
+          ./blooddesk-macos-arm64 status --json
+          ./blooddesk-cli-macos-arm64
+          ./blooddesk-cli-macos-arm64 status --json
+
   android-test-and-build:
     name: Android Self-Tests & APK Build
     runs-on: ubuntu-latest

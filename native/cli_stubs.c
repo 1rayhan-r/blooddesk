@@ -7,7 +7,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     (void)auto_wan;
     return -1;
 }
-#else
+#elif !defined(__APPLE__)
 int32_t bd_gui_run(int32_t auto_wan) {
     (void)auto_wan;
     return -1;
