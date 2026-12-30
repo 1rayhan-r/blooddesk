@@ -57,6 +57,8 @@ jobs:
           blood test
           export C_INCLUDE_PATH="/usr/include/pipewire-0.3:/usr/include/spa-0.2${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
           blood build --release --opt z --lto full -o blooddesk-linux-x86_64
+          strings blooddesk-linux-x86_64 | grep -q 'org.freedesktop.portal.ScreenCast' || { echo "ERROR: portal_wayland compiled as stub"; exit 1; }
+          if ldd blooddesk-linux-x86_64 | grep -qE 'pipewire|systemd'; then echo "ERROR: unexpected DT_NEEDED"; ldd blooddesk-linux-x86_64; exit 1; fi
           bash scripts/build-cli.sh blooddesk-cli-linux-x86_64
           chmod +x blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64
           ldd blooddesk-linux-x86_64 || true
