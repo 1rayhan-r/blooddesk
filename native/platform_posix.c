@@ -91,32 +91,143 @@ int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
     return res;
 }
 
-static int sanitize_posix_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
-    if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
-    char clean[128];
-    size_t clen = 0;
-    for (size_t i = 0; i < name_len && clen < 110; i++) {
+static int posix_is_reserved_name(const char *s, size_t len) {
+    size_t stem = len;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '.') { stem = i; break; }
+    }
+    while (stem > 0 && s[stem - 1] == ' ') stem--;
+    if (stem == 3) {
+        char a = (char)(s[0] | 32), b = (char)(s[1] | 32), c = (char)(s[2] | 32);
+        return (a == 'c' && b == 'o' && c == 'n') || (a == 'p' && b == 'r' && c == 'n') ||
+               (a == 'a' && b == 'u' && c == 'x') || (a == 'n' && b == 'u' && c == 'l');
+    }
+    if (stem == 4 && s[3] >= '1' && s[3] <= '9') {
+        char a = (char)(s[0] | 32), b = (char)(s[1] | 32), c = (char)(s[2] | 32);
+        return (a == 'c' && b == 'o' && c == 'm') || (a == 'l' && b == 'p' && c == 't');
+    }
+    return 0;
+}
+
+static size_t posix_clean_utf8_filename(const uint8_t *name, size_t name_len, char *out, size_t out_cap, size_t max_bytes) {
+    char tmp[512];
+    size_t tlen = 0;
+    if (max_bytes > sizeof(tmp) - 2) max_bytes = sizeof(tmp) - 2;
+    if (max_bytes > out_cap - 2) max_bytes = out_cap - 2;
+    for (size_t i = 0; i < name_len && tlen + 1 < sizeof(tmp); i++) {
         uint8_t c = name[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
-            clean[clen++] = (char)c;
-        } else if (c == ' ') {
-            clean[clen++] = '_';
-        }
+        if (c < 0x20 || c == 0x7F || c == '\\' || c == '/' || c == ':' ||
+            c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') continue;
+        tmp[tlen++] = (char)c;
     }
     size_t start = 0;
-    while (start < clen && clean[start] == '.') start++;
-    if (start >= clen) { memcpy(clean, "file.bin", 9); }
-    else if (start > 0) { memmove(clean, clean + start, clen - start); clean[clen - start] = '\0'; }
-    else { clean[clen] = '\0'; }
+    while (start < tlen && (tmp[start] == '.' || tmp[start] == ' ')) start++;
+    while (tlen > start && (tmp[tlen - 1] == '.' || tmp[tlen - 1] == ' ')) tlen--;
+    if (start >= tlen) { memcpy(out, "file.bin", 9); return 8; }
+    size_t len = tlen - start;
+    memmove(tmp, tmp + start, len);
+    tmp[len] = '\0';
 
+    size_t dot = 0;
+    for (size_t i = len; i > 0; i--) {
+        if (tmp[i - 1] == '.') { dot = i - 1; break; }
+    }
+    size_t ext_len = (dot > 0 && (len - dot) <= 20) ? (len - dot) : 0;
+    if (posix_is_reserved_name(tmp, len) && len + 1 < sizeof(tmp)) {
+        memmove(tmp + 1, tmp, len + 1);
+        tmp[0] = '_';
+        len++;
+        if (ext_len > 0) dot++;
+    }
+    if (len > max_bytes) {
+        if (ext_len > 0 && ext_len < max_bytes) {
+            size_t stem_lim = max_bytes - ext_len;
+            while (stem_lim > 0 && ((uint8_t)tmp[stem_lim] & 0xC0u) == 0x80u) stem_lim--;
+            while (stem_lim > 0 && tmp[stem_lim - 1] == ' ') stem_lim--;
+            if (stem_lim == 0) { memcpy(out, "file", 4); memcpy(out + 4, tmp + dot, ext_len); out[4 + ext_len] = '\0'; return 4 + ext_len; }
+            memcpy(out, tmp, stem_lim);
+            memcpy(out + stem_lim, tmp + dot, ext_len);
+            out[stem_lim + ext_len] = '\0';
+            return stem_lim + ext_len;
+        }
+        size_t lim = max_bytes;
+        while (lim > 0 && ((uint8_t)tmp[lim] & 0xC0u) == 0x80u) lim--;
+        while (lim > 0 && (tmp[lim - 1] == '.' || tmp[lim - 1] == ' ')) lim--;
+        if (lim == 0) { memcpy(out, "file.bin", 9); return 8; }
+        memcpy(out, tmp, lim);
+        out[lim] = '\0';
+        return lim;
+    }
+    memcpy(out, tmp, len + 1);
+    return len;
+}
+
+static int sanitize_posix_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
+    if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
+    char clean[256];
+    posix_clean_utf8_filename(name, name_len, clean, sizeof(clean), 180);
     const char *home = getenv("HOME");
     char dl[384], dir[448];
     snprintf(dl, sizeof(dl), "%s/Downloads", (home && home[0]) ? home : ".");
     mkdir(dl, 0755);
     snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
     mkdir(dir, 0755);
-    snprintf(full, full_cap, "%s/%s", dir, clean);
-    return 1;
+    int nw = snprintf(full, full_cap, "%s/%s", dir, clean);
+    return (nw > 0 && (size_t)nw < full_cap);
+}
+
+static int resolve_existing_posix_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
+    if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
+    if (name[0] == '.') return 0;
+    for (size_t i = 0; i < name_len; i++) {
+        uint8_t c = name[i];
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '|') return 0;
+    }
+    if (name_len >= 5 && memcmp(name + name_len - 5, ".part", 5) == 0) return 0;
+    const char *home = getenv("HOME");
+    char dir[448];
+    snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", (home && home[0]) ? home : ".");
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *nm = de->d_name;
+        if (!nm || nm[0] == '.') continue;
+        size_t nlen = strlen(nm);
+        if (nlen == name_len && memcmp(nm, name, name_len) == 0) {
+            int nw = snprintf(full, full_cap, "%s/%s", dir, nm);
+            if (nw > 0 && (size_t)nw < full_cap) {
+                struct stat st;
+                if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) found = 1;
+            }
+            break;
+        }
+    }
+    closedir(dp);
+    return found;
+}
+
+static void posix_pick_unique_path(const char *base, char *out, size_t out_cap) {
+    struct stat st;
+    if (lstat(base, &st) != 0) {
+        strncpy(out, base, out_cap - 1);
+        out[out_cap - 1] = '\0';
+        return;
+    }
+    const char *slash = strrchr(base, '/');
+    const char *fname = slash ? (slash + 1) : base;
+    const char *dot = strrchr(fname, '.');
+    size_t ext_len = (dot && dot > fname && strlen(dot) <= 20) ? strlen(dot) : 0;
+    size_t stem_len = ext_len > 0 ? (size_t)(dot - base) : strlen(base);
+    for (int idx = 2; idx < 1000; idx++) {
+        int nw = ext_len > 0
+            ? snprintf(out, out_cap, "%.*s (%d)%s", (int)stem_len, base, idx, dot)
+            : snprintf(out, out_cap, "%s (%d)", base, idx);
+        if (nw > 0 && (size_t)nw < out_cap && lstat(out, &st) != 0) return;
+    }
+    strncpy(out, base, out_cap - 1);
+    out[out_cap - 1] = '\0';
 }
 
 static FILE    *g_wr_f = NULL;
@@ -170,8 +281,10 @@ int32_t bd_win_file_write_chunk(
             g_wr_pos = 0;
             return (posix_is_disk_full(fl_err) || posix_is_disk_full(cl_err)) ? -57 : -5;
         }
+        char final_path[640];
+        posix_pick_unique_path(g_wr_path, final_path, sizeof(final_path));
         errno = 0;
-        int rn = rename(g_wr_tmp, g_wr_path);
+        int rn = rename(g_wr_tmp, final_path);
         int rn_err = errno;
         if (rn != 0) unlink(g_wr_tmp);
         g_wr_tmp[0] = '\0';
@@ -218,7 +331,7 @@ int32_t bd_win_file_write_chunk(
 int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
     if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = '\0'; g_wr_pos = 0; }
     char full[600];
-    if (!sanitize_posix_download(name, name_len, full, sizeof(full))) return -1;
+    if (!resolve_existing_posix_download(name, name_len, full, sizeof(full))) return -1;
     struct stat st;
     if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
     return (int64_t)st.st_size;
@@ -266,7 +379,7 @@ int32_t bd_win_file_read_chunk(
     }
     if (!out_buf || out_cap == 0) return -1;
     char full[600];
-    if (!sanitize_posix_download(name, name_len, full, sizeof(full))) return -1;
+    if (!resolve_existing_posix_download(name, name_len, full, sizeof(full))) return -1;
     if (!g_rd_f || strcmp(full, g_rd_path) != 0) {
         if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; }
         g_rd_f = fopen(full, "rb");
@@ -562,6 +675,7 @@ static uint16_t vk_to_linux_key(uint16_t vk) {
         case 0x10: case 0xA0: return KEY_LEFTSHIFT; case 0xA1: return KEY_RIGHTSHIFT;
         case 0x11: case 0xA2: return KEY_LEFTCTRL; case 0xA3: return KEY_RIGHTCTRL;
         case 0x12: case 0xA4: return KEY_LEFTALT; case 0xA5: return KEY_RIGHTALT;
+        case 0x14: return KEY_CAPSLOCK;
         case 0x1B: return KEY_ESC; case 0x20: return KEY_SPACE;
         case 0x21: return KEY_PAGEUP; case 0x22: return KEY_PAGEDOWN;
         case 0x23: return KEY_END; case 0x24: return KEY_HOME;
@@ -569,6 +683,12 @@ static uint16_t vk_to_linux_key(uint16_t vk) {
         case 0x2D: return KEY_INSERT; case 0x2E: return KEY_DELETE;
         case 0x5B: return KEY_LEFTMETA; case 0x5C: return KEY_RIGHTMETA;
         case 0x7A: return KEY_F11; case 0x7B: return KEY_F12;
+        case 0xBA: return KEY_SEMICOLON; case 0xBB: return KEY_EQUAL;
+        case 0xBC: return KEY_COMMA; case 0xBD: return KEY_MINUS;
+        case 0xBE: return KEY_DOT; case 0xBF: return KEY_SLASH;
+        case 0xC0: return KEY_GRAVE; case 0xDB: return KEY_LEFTBRACE;
+        case 0xDC: return KEY_BACKSLASH; case 0xDD: return KEY_RIGHTBRACE;
+        case 0xDE: return KEY_APOSTROPHE;
         default: return 0;
     }
 }
@@ -663,7 +783,15 @@ int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
         return 0;
     }
     if (!ensure_x11() || !g_warp || !g_flush) return -1;
-    g_warp(g_dpy, 0, g_root, 0, 0, 0, 0, (int)x, (int)y);
+    int tx = (int)x, ty = (int)y;
+    int sw = g_dw(g_dpy, g_scr), sh = g_dh(g_dpy, g_scr);
+    if (w > 0 && h > 0 && sw > 0 && sh > 0) {
+        tx = (int)(((uint64_t)x * (uint64_t)sw) / (uint64_t)w);
+        ty = (int)(((uint64_t)y * (uint64_t)sh) / (uint64_t)h);
+        if (tx >= sw) tx = sw - 1;
+        if (ty >= sh) ty = sh - 1;
+    }
+    g_warp(g_dpy, 0, g_root, 0, 0, 0, 0, tx, ty);
     g_flush(g_dpy);
     return 0;
 }

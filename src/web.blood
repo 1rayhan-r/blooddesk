@@ -1349,17 +1349,65 @@ pub fn viewer_html(
     heldBtns.delete(btn);
     sendPacket(21, new Uint8Array([btn, 0]));
   });
+  const CODE_VK = { Minus: 189, Semicolon: 186, Equal: 187, Comma: 188, Period: 190, Slash: 191, Backquote: 192, BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222 };
+  function eventToVk(e) {
+    if (e.code && CODE_VK[e.code]) return CODE_VK[e.code];
+    const k = e.keyCode || 0;
+    if (k === 173) return 189;
+    if (k === 59) return 186;
+    if (k === 61) return 187;
+    return k;
+  }
+  function sendUnicodeText(txt) {
+    for (let i = 0; i < txt.length; i++) {
+      const code = txt.charCodeAt(i);
+      if (code >= 97 && code <= 122) { const vk = code - 32; sendKey(vk, true); sendKey(vk, false); continue; }
+      if (code >= 65 && code <= 90) { sendKey(16, true); sendKey(code, true); sendKey(code, false); sendKey(16, false); continue; }
+      if ((code >= 48 && code <= 57) || code === 32) { sendKey(code, true); sendKey(code, false); continue; }
+      const d = new Uint8Array(6), u = new Uint8Array(6);
+      const dd = new DataView(d.buffer), du = new DataView(u.buffer);
+      dd.setUint16(0, code, true); dd.setUint16(2, 0xffff, true); d[4] = 1;
+      du.setUint16(0, code, true); du.setUint16(2, 0xffff, true); u[4] = 0;
+      sendPacket(23, d); sendPacket(23, u);
+    }
+  }
+  let kbComposing = false, lastTouchMs = -1e9;
+  function handleSurfaceKeyDown(e) {
+    if (!allowControl) return;
+    if (e.isComposing || kbComposing || e.keyCode === 229 || e.key === 'Dead' || e.key === 'Process') return;
+    const vk = eventToVk(e);
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'v' || e.key === 'V' || vk === 86)) {
+      // Let the browser fire its native `paste` event (works on plain http:// too!) to sync local text before Ctrl+V.
+      pasteHandled = false;
+      clearTimeout(pasteTimer);
+      pasteTimer = setTimeout(async () => {
+        if (pasteHandled) return;
+        if (navigator.clipboard && navigator.clipboard.readText) {
+          try {
+            const txt = await navigator.clipboard.readText();
+            if (txt) sendPacket(24, new TextEncoder().encode(txt));
+          } catch {}
+        }
+        sendCtrlV();
+      }, 50);
+      return;
+    }
+    e.preventDefault();
+    if (!vk) return;
+    heldKeys.add(vk);
+    sendKey(vk, true);
+  }
   window.addEventListener('keyup', (e) => {
-    const vk = e.keyCode || 0;
+    const vk = eventToVk(e);
     if (!vk || !heldKeys.has(vk)) return;
-    if (e.target === canvas || e.target === rtcVideo) e.preventDefault();
+    if (e.target === canvas || e.target === rtcVideo || e.target === kbTrap) e.preventDefault();
     heldKeys.delete(vk);
     sendKey(vk, false);
   });
   window.addEventListener('paste', (e) => {
     if (!allowControl || !ws || ws.readyState !== 1) return;
     const ae = document.activeElement;
-    if (ae === pinInput || ae === clipText || ae === kbTrap) return;
+    if (ae === pinInput || ae === clipText) return;
     pasteHandled = true;
     clearTimeout(pasteTimer);
     const txt = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
@@ -1412,7 +1460,11 @@ pub fn viewer_html(
       const btn = mapBtn(e.button);
       if (btn < 0) return;
       e.preventDefault();
-      surf.focus();
+      if (performance.now() - lastTouchMs > 1000 && kbTrap && kbTrap.focus) {
+        try { kbTrap.focus({ preventScroll: true }); } catch { kbTrap.focus(); }
+      } else {
+        surf.focus();
+      }
       sendMovePt(e.clientX, e.clientY);
       heldBtns.add(btn);
       sendPacket(21, new Uint8Array([btn, 1]));
@@ -1432,32 +1484,14 @@ pub fn viewer_html(
         const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, outY, true); sendPacket(22, b);
       }
     }, { passive: false });
-    surf.addEventListener('keydown', (e) => {
-      if (!allowControl) return;
-      const vk = e.keyCode || 0;
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'v' || e.key === 'V' || vk === 86)) {
-        // Let the browser fire its native `paste` event (works on plain http:// too!) to sync local text before Ctrl+V.
-        pasteHandled = false;
-        clearTimeout(pasteTimer);
-        pasteTimer = setTimeout(async () => {
-          if (pasteHandled) return;
-          if (navigator.clipboard && navigator.clipboard.readText) {
-            try {
-              const txt = await navigator.clipboard.readText();
-              if (txt) sendPacket(24, new TextEncoder().encode(txt));
-            } catch {}
-          }
-          sendCtrlV();
-        }, 50);
-        return;
-      }
-      e.preventDefault();
-      if (!vk) return;
-      heldKeys.add(vk);
-      sendKey(vk, true);
+    surf.addEventListener('keydown', handleSurfaceKeyDown);
+    surf.addEventListener('compositionstart', () => { kbComposing = true; });
+    surf.addEventListener('compositionend', (e) => {
+      kbComposing = false;
+      if (allowControl && e.data) sendUnicodeText(e.data);
     });
     surf.addEventListener('touchstart', (e) => {
-      if (!allowControl) return; e.preventDefault(); clearTimeout(lpTimer);
+      if (!allowControl) return; e.preventDefault(); lastTouchMs = performance.now(); clearTimeout(lpTimer);
       if (e.touches.length === 1) {
         const t = e.touches[0]; tStart = performance.now(); tMoved = false; tX = t.clientX; tY = t.clientY;
         sendMovePt(t.clientX, t.clientY);
@@ -1493,24 +1527,20 @@ pub fn viewer_html(
       if (allowControl && !tMoved && performance.now() - tStart < 450) { sendPacket(21, new Uint8Array([0, 1])); sendPacket(21, new Uint8Array([0, 0])); }
     });
   }
-  kbTrap.addEventListener('keydown', (e) => {
-    if (!allowControl) return;
-    if (e.key === 'Backspace' || e.key === 'Enter') { const vk = e.key === 'Backspace' ? 8 : 13; sendKey(vk, true); sendKey(vk, false); }
-  });
-  kbTrap.addEventListener('input', () => {
+  kbTrap.addEventListener('keydown', handleSurfaceKeyDown);
+  kbTrap.addEventListener('compositionstart', () => { kbComposing = true; });
+  kbTrap.addEventListener('compositionend', (e) => {
+    kbComposing = false;
     if (!allowControl) { kbTrap.value = ''; return; }
+    const txt = e.data || kbTrap.value;
+    if (txt) sendUnicodeText(txt);
+    kbTrap.value = '';
+  });
+  kbTrap.addEventListener('input', (e) => {
+    if (!allowControl) { kbTrap.value = ''; return; }
+    if (e.isComposing || kbComposing || (e.inputType && e.inputType === 'insertCompositionText')) return;
     const val = kbTrap.value;
-    for (let i = 0; i < val.length; i++) {
-      const code = val.charCodeAt(i);
-      if (code >= 97 && code <= 122) { const vk = code - 32; sendKey(vk, true); sendKey(vk, false); continue; }
-      if (code >= 65 && code <= 90) { sendKey(16, true); sendKey(code, true); sendKey(code, false); sendKey(16, false); continue; }
-      if ((code >= 48 && code <= 57) || code === 32) { sendKey(code, true); sendKey(code, false); continue; }
-      const d = new Uint8Array(6), u = new Uint8Array(6);
-      const dd = new DataView(d.buffer), du = new DataView(u.buffer);
-      dd.setUint16(0, code, true); dd.setUint16(2, 0xffff, true); d[4] = 1;
-      du.setUint16(0, code, true); du.setUint16(2, 0xffff, true); u[4] = 0;
-      sendPacket(23, d); sendPacket(23, u);
-    }
+    if (val) sendUnicodeText(val);
     kbTrap.value = '';
   });
 })();

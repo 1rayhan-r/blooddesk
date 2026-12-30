@@ -1037,33 +1037,158 @@ int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
     return res;
 }
 
-static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t *full_out, size_t full_cap) {
-    if (!name || name_len == 0 || !full_out || full_cap < 64u) return 0;
-    char clean[128];
-    size_t clen = 0;
-    for (size_t i = 0; i < name_len && clen < 110; i++) {
+static int win_is_reserved_name(const char *s, size_t len) {
+    size_t stem = len;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '.') { stem = i; break; }
+    }
+    while (stem > 0 && s[stem - 1] == ' ') stem--;
+    if (stem == 3) {
+        char a = (char)(s[0] | 32), b = (char)(s[1] | 32), c = (char)(s[2] | 32);
+        return (a == 'c' && b == 'o' && c == 'n') || (a == 'p' && b == 'r' && c == 'n') ||
+               (a == 'a' && b == 'u' && c == 'x') || (a == 'n' && b == 'u' && c == 'l');
+    }
+    if (stem == 4 && s[3] >= '1' && s[3] <= '9') {
+        char a = (char)(s[0] | 32), b = (char)(s[1] | 32), c = (char)(s[2] | 32);
+        return (a == 'c' && b == 'o' && c == 'm') || (a == 'l' && b == 'p' && c == 't');
+    }
+    return 0;
+}
+
+static int win_downloads_dir(wchar_t *dir_out, size_t dir_cap) {
+    wchar_t prof[MAX_PATH] = {0}, dl[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH)) wcscpy(prof, L".");
+    int n1 = _snwprintf(dl, MAX_PATH, L"%ls\\Downloads", prof);
+    if (n1 <= 0 || (size_t)n1 >= MAX_PATH) return 0;
+    CreateDirectoryW(dl, NULL);
+    int n2 = _snwprintf(dir_out, dir_cap, L"%ls\\BloodDesk", dl);
+    if (n2 <= 0 || (size_t)n2 >= dir_cap) return 0;
+    CreateDirectoryW(dir_out, NULL);
+    return 1;
+}
+
+static size_t clean_utf8_filename(const uint8_t *name, size_t name_len, char *out, size_t out_cap, size_t max_bytes) {
+    char tmp[512];
+    size_t tlen = 0;
+    if (max_bytes > sizeof(tmp) - 2) max_bytes = sizeof(tmp) - 2;
+    if (max_bytes > out_cap - 2) max_bytes = out_cap - 2;
+    for (size_t i = 0; i < name_len && tlen + 1 < sizeof(tmp); i++) {
         uint8_t c = name[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
-            clean[clen++] = (char)c;
-        } else if (c == ' ') {
-            clean[clen++] = '_';
-        }
+        if (c < 0x20 || c == 0x7F || c == '\\' || c == '/' || c == ':' ||
+            c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') continue;
+        tmp[tlen++] = (char)c;
     }
     size_t start = 0;
-    while (start < clen && clean[start] == '.') start++;
-    if (start >= clen) { memcpy(clean, "file.bin", 9); }
-    else if (start > 0) { memmove(clean, clean + start, clen - start); clean[clen - start] = '\0'; }
-    else { clean[clen] = '\0'; }
+    while (start < tlen && (tmp[start] == '.' || tmp[start] == ' ')) start++;
+    while (tlen > start && (tmp[tlen - 1] == '.' || tmp[tlen - 1] == ' ')) tlen--;
+    if (start >= tlen) { memcpy(out, "file.bin", 9); return 8; }
+    size_t len = tlen - start;
+    memmove(tmp, tmp + start, len);
+    tmp[len] = '\0';
 
-    wchar_t prof[MAX_PATH] = {0}, dl[MAX_PATH], dir[MAX_PATH], wname[128];
-    if (!GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH)) wcscpy(prof, L".");
-    _snwprintf(dl, MAX_PATH, L"%ls\\Downloads", prof);
-    CreateDirectoryW(dl, NULL);
-    _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", dl);
-    CreateDirectoryW(dir, NULL);
-    MultiByteToWideChar(CP_UTF8, 0, clean, -1, wname, 128);
-    _snwprintf(full_out, full_cap, L"%ls\\%ls", dir, wname);
-    return 1;
+    // Preserve extension (<= 20 bytes) when truncating long names.
+    size_t dot = 0;
+    for (size_t i = len; i > 0; i--) {
+        if (tmp[i - 1] == '.') { dot = i - 1; break; }
+    }
+    size_t ext_len = (dot > 0 && (len - dot) <= 20) ? (len - dot) : 0;
+    if (win_is_reserved_name(tmp, len) && len + 1 < sizeof(tmp)) {
+        memmove(tmp + 1, tmp, len + 1);
+        tmp[0] = '_';
+        len++;
+        if (ext_len > 0) dot++;
+    }
+    if (len > max_bytes) {
+        if (ext_len > 0 && ext_len < max_bytes) {
+            size_t stem_lim = max_bytes - ext_len;
+            while (stem_lim > 0 && ((uint8_t)tmp[stem_lim] & 0xC0u) == 0x80u) stem_lim--;
+            while (stem_lim > 0 && tmp[stem_lim - 1] == ' ') stem_lim--;
+            if (stem_lim == 0) { memcpy(out, "file", 4); memcpy(out + 4, tmp + dot, ext_len); out[4 + ext_len] = '\0'; return 4 + ext_len; }
+            memcpy(out, tmp, stem_lim);
+            memcpy(out + stem_lim, tmp + dot, ext_len);
+            out[stem_lim + ext_len] = '\0';
+            return stem_lim + ext_len;
+        }
+        size_t lim = max_bytes;
+        while (lim > 0 && ((uint8_t)tmp[lim] & 0xC0u) == 0x80u) lim--;
+        while (lim > 0 && (tmp[lim - 1] == '.' || tmp[lim - 1] == ' ')) lim--;
+        if (lim == 0) { memcpy(out, "file.bin", 9); return 8; }
+        memcpy(out, tmp, lim);
+        out[lim] = '\0';
+        return lim;
+    }
+    memcpy(out, tmp, len + 1);
+    return len;
+}
+
+static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t *full_out, size_t full_cap) {
+    if (!name || name_len == 0 || !full_out || full_cap < 64u) return 0;
+    wchar_t dir[MAX_PATH];
+    if (!win_downloads_dir(dir, MAX_PATH)) return 0;
+    size_t dlen = wcslen(dir);
+    if (dlen + 24 >= full_cap) return 0;
+    size_t avail = full_cap - dlen - 18; // leave room for '\', ' (999)', and '.part'
+    size_t max_b = avail < 180 ? avail : 180;
+    char clean[256];
+    clean_utf8_filename(name, name_len, clean, sizeof(clean), max_b);
+    wchar_t wname[256];
+    if (MultiByteToWideChar(CP_UTF8, 0, clean, -1, wname, 256) <= 0) return 0;
+    int nw = _snwprintf(full_out, full_cap, L"%ls\\%ls", dir, wname);
+    return (nw > 0 && (size_t)nw < full_cap);
+}
+
+static int resolve_existing_download_win(const uint8_t *name, size_t name_len, wchar_t *full_out, size_t full_cap) {
+    if (!name || name_len == 0 || !full_out || full_cap < 64u) return 0;
+    if (name[0] == '.') return 0;
+    for (size_t i = 0; i < name_len; i++) {
+        uint8_t c = name[i];
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '|') return 0;
+    }
+    if (name_len >= 5 && memcmp(name + name_len - 5, ".part", 5) == 0) return 0;
+    wchar_t dir[MAX_PATH], pat[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 48) return 0;
+    _snwprintf(pat, MAX_PATH, L"%ls\\Downloads\\BloodDesk\\*", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int found = 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        if (fd.cFileName[0] == L'.') continue;
+        char utf8[780];
+        int ulen = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+        if (ulen <= 1) continue;
+        size_t flen = (size_t)(ulen - 1);
+        if (flen == name_len && memcmp(utf8, name, name_len) == 0) {
+            int nw = _snwprintf(full_out, full_cap, L"%ls\\Downloads\\BloodDesk\\%ls", dir, fd.cFileName);
+            found = (nw > 0 && (size_t)nw < full_cap);
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
+
+static void win_pick_unique_path(const wchar_t *base, wchar_t *out, size_t out_cap) {
+    if (GetFileAttributesW(base) == INVALID_FILE_ATTRIBUTES) {
+        wcsncpy(out, base, out_cap - 1);
+        out[out_cap - 1] = L'\0';
+        return;
+    }
+    const wchar_t *slash = wcsrchr(base, L'\\');
+    const wchar_t *fname = slash ? (slash + 1) : base;
+    const wchar_t *dot = wcsrchr(fname, L'.');
+    size_t ext_len = (dot && dot > fname && wcslen(dot) <= 20) ? wcslen(dot) : 0;
+    size_t stem_len = ext_len > 0 ? (size_t)(dot - base) : wcslen(base);
+    for (int idx = 2; idx < 1000; idx++) {
+        int nw = ext_len > 0
+            ? _snwprintf(out, out_cap, L"%.*ls (%d)%ls", (int)stem_len, base, idx, dot)
+            : _snwprintf(out, out_cap, L"%ls (%d)", base, idx);
+        if (nw > 0 && (size_t)nw < out_cap && GetFileAttributesW(out) == INVALID_FILE_ATTRIBUTES) return;
+    }
+    wcsncpy(out, base, out_cap - 1);
+    out[out_cap - 1] = L'\0';
 }
 
 static FILE    *g_wr_f = NULL;
@@ -1120,7 +1245,9 @@ int32_t bd_win_file_write_chunk(
             g_wr_pos = 0;
             return (win_is_disk_full(fl_err, fl_werr) || win_is_disk_full(cl_err, cl_werr)) ? -57 : -5;
         }
-        BOOL mv = MoveFileExW(g_wr_tmp, g_wr_path, MOVEFILE_REPLACE_EXISTING);
+        wchar_t final_path[MAX_PATH + 16];
+        win_pick_unique_path(g_wr_path, final_path, MAX_PATH + 16);
+        BOOL mv = MoveFileExW(g_wr_tmp, final_path, 0);
         DWORD mv_werr = mv ? 0 : GetLastError();
         if (!mv) DeleteFileW(g_wr_tmp);
         g_wr_tmp[0] = L'\0';
@@ -1170,7 +1297,7 @@ int32_t bd_win_file_write_chunk(
 int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
     if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = L'\0'; g_wr_pos = 0; }
     wchar_t full[MAX_PATH];
-    if (!sanitize_download_path(name, name_len, full, MAX_PATH)) return -1;
+    if (!resolve_existing_download_win(name, name_len, full, MAX_PATH)) return -1;
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(full, GetFileExInfoStandard, &fad)) return -1;
     if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return -1;
@@ -1191,7 +1318,7 @@ int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
         if (fd.cFileName[0] == L'.') continue;
-        char utf8[260];
+        char utf8[780];
         int ulen = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, utf8, (int)sizeof(utf8), NULL, NULL);
         if (ulen <= 1) continue;
         size_t nlen = (size_t)(ulen - 1);
@@ -1222,7 +1349,7 @@ int32_t bd_win_file_read_chunk(
     }
     if (!out_buf || out_cap == 0) return -1;
     wchar_t full[MAX_PATH];
-    if (!sanitize_download_path(name, name_len, full, MAX_PATH)) return -1;
+    if (!resolve_existing_download_win(name, name_len, full, MAX_PATH)) return -1;
     if (!g_rd_f || wcscmp(full, g_rd_path) != 0) {
         if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; }
         g_rd_f = _wfopen(full, L"rb");
