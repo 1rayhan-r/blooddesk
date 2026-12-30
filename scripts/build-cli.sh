@@ -19,7 +19,7 @@ cp -R "$REPO/native" "$STAGE/native"
 
 sed -E \
   -e 's|"native/gui_linux\.c",[[:space:]]*"native/viewer_linux\.c"|"native/cli_stubs.c"|g' \
-  -e 's|"native/viewer_macos\.c"|"native/cli_stubs.c"|g' \
+  -e 's|"native/gui_macos\.c",[[:space:]]*"native/viewer_macos\.c"|"native/cli_stubs.c"|g' \
   "$REPO/package.blood" > "$STAGE/package.blood"
 
 (cd "$STAGE" && blood build --release --opt z --lto full -o "$OUT_ABS")

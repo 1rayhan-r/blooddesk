@@ -252,34 +252,133 @@ jobs:
           done
           gh release create "$REL_TAG" blooddesk-android.apk --title "BloodDesk $REL_TAG" --generate-notes
 
-  build-macos:
-    name: Build & Upload blooddesk-view-macos-universal
-    runs-on: macos-15-intel
+  emit-macos-ir:
+    name: Emit macOS Universal LLVM IR (arm64 + x86_64)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Universal (arm64 + x86_64) Native macOS Viewer & Self-Test
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Emit Self-Contained IR Shards for arm64 & x86_64
+        run: |
+          set -euo pipefail
+          blood pkg update
+          mkdir -p macos-ir
+          blood build --release --emit ir --target aarch64-apple-darwin -o macos-ir/arm64
+          blood build --release --emit ir --target x86_64-apple-darwin -o macos-ir/x86_64
+          ls -lh macos-ir/arm64/MANIFEST.txt macos-ir/x86_64/MANIFEST.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-ir
+          path: macos-ir
+          retention-days: 1
+
+  build-macos:
+    name: Build & Upload BloodDesk-macos-universal.dmg + Viewer
+    runs-on: macos-15-intel
+    needs: emit-macos-ir
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-ir
+          path: macos-ir
+
+      - name: Build Universal Standalone Viewer & Strict-Check Cocoa GUI
         run: |
           set -euo pipefail
           clang -std=c11 -O2 -Wall -Wextra -Werror -arch arm64  -DBD_MAC_VIEWER_STANDALONE native/viewer_macos.c -lpthread -lm -o blooddesk-view-arm64
           clang -std=c11 -O2 -Wall -Wextra -Werror -arch x86_64 -DBD_MAC_VIEWER_STANDALONE native/viewer_macos.c -lpthread -lm -o blooddesk-view-x86_64
           lipo -create blooddesk-view-arm64 blooddesk-view-x86_64 -output blooddesk-view-macos-universal
           codesign -s - --force blooddesk-view-macos-universal
-          file blooddesk-view-macos-universal
-          ls -lh blooddesk-view-macos-universal
+          clang -std=c11 -O2 -Wall -Wextra -Werror -arch arm64  -c native/gui_macos.c -o /tmp/gui_macos_arm64.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -arch x86_64 -c native/gui_macos.c -o /tmp/gui_macos_x86_64.o
           ./blooddesk-view-macos-universal --help
           ./blooddesk-view-macos-universal __selftest__
 
-      - name: Attach macOS Universal Viewer to Release
+      - name: Link Universal BloodDesk.app, Package DMG & Smoke-Test
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          for arch in arm64 x86_64; do
+            sed -i '' 's/-apple-macosx[0-9.]*/-apple-macosx12.0/g' "macos-ir/$arch/MANIFEST.txt"
+            (cd "macos-ir/$arch" && CC=clang sh bootstrap.sh)
+          done
+          lipo -create macos-ir/arm64/blood0 macos-ir/x86_64/blood0 -output blooddesk-macos-universal
+          strip -x blooddesk-macos-universal
+          mkdir -p BloodDesk.iconset
+          for sz in 16 32 128 256 512; do
+            sips -s format png -z "$sz" "$sz" assets/logo.png --out "BloodDesk.iconset/icon_${sz}x${sz}.png" >/dev/null
+            d=$((sz * 2))
+            sips -s format png -z "$d" "$d" assets/logo.png --out "BloodDesk.iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns BloodDesk.iconset -o BloodDesk.icns
+          VER="${REL_TAG#v}"
+          mkdir -p BloodDesk.app/Contents/MacOS BloodDesk.app/Contents/Resources
+          cp blooddesk-macos-universal BloodDesk.app/Contents/MacOS/BloodDesk
+          chmod +x BloodDesk.app/Contents/MacOS/BloodDesk
+          cp BloodDesk.icns BloodDesk.app/Contents/Resources/BloodDesk.icns
+          cat > BloodDesk.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>BloodDesk</string>
+            <key>CFBundleDisplayName</key><string>BloodDesk</string>
+            <key>CFBundleExecutable</key><string>BloodDesk</string>
+            <key>CFBundleIconFile</key><string>BloodDesk</string>
+            <key>CFBundleIdentifier</key><string>com.blooddesk.app</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSScreenCaptureUsageDescription</key><string>BloodDesk captures your screen when you share this Mac with another device.</string>
+            <key>NSAccessibilityUsageDescription</key><string>BloodDesk uses Accessibility to inject mouse and keyboard events when you share this Mac.</string>
+            <key>CFBundleURLTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleURLName</key><string>com.blooddesk.app</string>
+                <key>CFBundleURLSchemes</key><array><string>blooddesk</string></array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+          codesign -s - --deep --force BloodDesk.app
+          codesign --verify --deep --strict BloodDesk.app
+          mkdir -p dmg_stage
+          cp -R BloodDesk.app dmg_stage/BloodDesk.app
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "BloodDesk" -srcfolder dmg_stage -ov -format UDZO BloodDesk-macos-universal.dmg
+          file BloodDesk.app/Contents/MacOS/BloodDesk
+          ls -lh BloodDesk-macos-universal.dmg BloodDesk.app/Contents/MacOS/BloodDesk blooddesk-view-macos-universal
+          ./BloodDesk.app/Contents/MacOS/BloodDesk --help
+          ./BloodDesk.app/Contents/MacOS/BloodDesk info
+          ./BloodDesk.app/Contents/MacOS/BloodDesk status --json
+          ./BloodDesk.app/Contents/MacOS/BloodDesk view __selftest__
+          env BLOODDESK_GUI_AUTOTEST=1 ./BloodDesk.app/Contents/MacOS/BloodDesk ui
+
+      - name: Attach macOS Universal App DMG & Viewer to Release
         env:
           GH_TOKEN: ${{ github.token }}
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           for i in 1 2 3 4 5; do
             if gh release view "$REL_TAG" >/dev/null 2>&1; then
-              gh release upload "$REL_TAG" blooddesk-view-macos-universal --clobber
+              gh release upload "$REL_TAG" BloodDesk-macos-universal.dmg blooddesk-view-macos-universal --clobber
               exit 0
             fi
             sleep 5
           done
-          gh release create "$REL_TAG" blooddesk-view-macos-universal --title "BloodDesk $REL_TAG" --generate-notes
+          gh release create "$REL_TAG" BloodDesk-macos-universal.dmg blooddesk-view-macos-universal --title "BloodDesk $REL_TAG" --generate-notes

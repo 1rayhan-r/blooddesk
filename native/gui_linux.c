@@ -22,7 +22,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BD_LINUX_CUR_VER "3.4.0"
+#define BD_LINUX_CUR_VER "3.4.1"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 
 typedef unsigned long XID;

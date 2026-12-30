@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "3.4.0"
+    version: "3.4.1"
     entry: "blooddesk.main"
     src: "src"
     deps: [
@@ -74,7 +74,7 @@ Package {
             libs: ["dl", "m", "pthread"]
         }
         macos: Link {
-            c_sources: ["native/platform_macos.c", "native/viewer_macos.c", "native/bd_jpeg.c"]
+            c_sources: ["native/platform_macos.c", "native/gui_macos.c", "native/viewer_macos.c", "native/bd_jpeg.c"]
             c_flags: ["-std=c11", "-Oz", "-ffunction-sections", "-fdata-sections", "-Wall", "-Wextra"]
             libs: ["dl", "m", "pthread"]
         }
