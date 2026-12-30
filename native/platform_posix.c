@@ -436,6 +436,14 @@ void bd_audio_stop(void) {}
 #include <poll.h>
 #include <time.h>
 extern int32_t bd_linux_gui_run(int32_t auto_wan);
+extern int32_t bd_portal_start(void);
+extern int32_t bd_portal_is_active(void);
+extern int32_t bd_portal_screen_size(uint32_t *out_w, uint32_t *out_h);
+extern int32_t bd_portal_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h);
+extern int32_t bd_portal_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
+extern int32_t bd_portal_mouse_button(uint8_t button, uint8_t down);
+extern int32_t bd_portal_mouse_wheel_xy(int16_t delta_x, int16_t delta_y);
+extern int32_t bd_portal_key_event(uint16_t evdev_code, uint8_t down);
 
 typedef void Display;
 typedef void Visual;
@@ -751,14 +759,24 @@ static int ensure_x11(void) {
     return 1;
 }
 
-// ---- Linux Wayland (grim wlroots screencopy) + uinput virtual input device ----
+// ---- Linux Wayland (grim wlroots screencopy, XDG Portal + PipeWire fallback) + uinput virtual input device ----
 static int g_uinput_fd = -1;
 static int g_uinput_tried = 0;
+static int g_grim_failed = 0;
+static int g_portal_tried = 0;
 
 static int is_wayland_session(void) {
     const char *wd = getenv("WAYLAND_DISPLAY");
     const char *st = getenv("XDG_SESSION_TYPE");
     return (wd && wd[0]) || (st && strcmp(st, "wayland") == 0);
+}
+
+static int try_start_wayland_portal(void) {
+    if (bd_portal_is_active()) return 1;
+    if (g_portal_tried) return 0;
+    g_portal_tried = 1;
+    fprintf(stderr, "[blooddesk] grim unsupported on this Wayland compositor; starting XDG ScreenCast/RemoteDesktop Portal + PipeWire...\n");
+    return bd_portal_start() == 0;
 }
 
 static int ensure_uinput(void) {
@@ -885,6 +903,20 @@ static int capture_wayland_grim_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out
 }
 
 int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
+    if (is_wayland_session()) {
+        if (bd_portal_is_active() && bd_portal_screen_size(out_w, out_h) == 0) return 0;
+        if (!g_grim_failed) {
+            FILE *p = popen("grim -t ppm - 2>/dev/null", "r");
+            if (p) {
+                char hdr[32] = {0}; int w = 0, h = 0, mv = 0;
+                int ok = (fscanf(p, "%31s %d %d %d", hdr, &w, &h, &mv) == 4 && strcmp(hdr, "P6") == 0 && w > 0 && h > 0);
+                int rc = pclose(p);
+                if (ok && rc == 0) { if (out_w) *out_w = (uint32_t)w; if (out_h) *out_h = (uint32_t)h; return 0; }
+            }
+            g_grim_failed = 1;
+        }
+        if (try_start_wayland_portal() && bd_portal_screen_size(out_w, out_h) == 0) return 0;
+    }
     if (ensure_x11()) {
         int w = 0, h = 0;
         if (x11_root_size(&w, &h)) {
@@ -893,23 +925,25 @@ int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
             return 0;
         }
     }
-    if (is_wayland_session()) {
-        FILE *p = popen("grim -t ppm - 2>/dev/null", "r");
-        if (p) {
-            char hdr[32] = {0}; int w = 0, h = 0, mv = 0;
-            int ok = (fscanf(p, "%31s %d %d %d", hdr, &w, &h, &mv) == 4 && w > 0 && h > 0);
-            pclose(p);
-            if (ok) { if (out_w) *out_w = (uint32_t)w; if (out_h) *out_h = (uint32_t)h; return 0; }
-        }
-    }
     if (out_w) *out_w = 0;
     if (out_h) *out_h = 0;
     return -1;
 }
 
 int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
-    if (is_wayland_session() && !ensure_x11()) {
-        return capture_wayland_grim_rgba(dst, dst_cap, out_w, out_h);
+    if (is_wayland_session()) {
+        if (bd_portal_is_active()) {
+            return bd_portal_capture_rgba(dst, dst_cap, out_w, out_h);
+        }
+        if (!g_grim_failed) {
+            int rc = capture_wayland_grim_rgba(dst, dst_cap, out_w, out_h);
+            if (rc >= 0 || rc == -2) return rc;
+            g_grim_failed = 1;
+        }
+        if (try_start_wayland_portal()) {
+            return bd_portal_capture_rgba(dst, dst_cap, out_w, out_h);
+        }
+        if (!ensure_x11()) return -1;
     }
     if (!ensure_x11()) return -1;
     int w = 0, h = 0;
@@ -950,6 +984,9 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
 }
 
 int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+    if (is_wayland_session() && bd_portal_is_active() && bd_portal_mouse_move(x, y, w, h) == 0) {
+        return 0;
+    }
     if (is_wayland_session() && ensure_uinput() && w > 0 && h > 0) {
         int32_t ax = (int32_t)(((uint64_t)x * 65535u) / (uint64_t)(w > 1 ? w - 1 : 1));
         int32_t ay = (int32_t)(((uint64_t)y * 65535u) / (uint64_t)(h > 1 ? h - 1 : 1));
@@ -973,6 +1010,9 @@ int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
 }
 
 int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
+    if (is_wayland_session() && bd_portal_is_active() && bd_portal_mouse_button(button, down) == 0) {
+        return 0;
+    }
     if (is_wayland_session() && ensure_uinput()) {
         uint16_t code = (button == 0) ? BTN_LEFT : (button == 1 ? BTN_RIGHT : BTN_MIDDLE);
         uinput_emit(EV_KEY, code, down ? 1 : 0);
@@ -997,6 +1037,9 @@ static int32_t wheel_take_steps(int32_t *acc, int16_t delta) {
 }
 
 int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) {
+    if (is_wayland_session() && bd_portal_is_active() && bd_portal_mouse_wheel_xy(delta_x, delta_y) == 0) {
+        return 0;
+    }
     int32_t sy = wheel_take_steps(&g_wheel_acc_y, delta_y);
     int32_t sx = wheel_take_steps(&g_wheel_acc_x, delta_x);
     if (sy == 0 && sx == 0) return 0;
@@ -1097,6 +1140,10 @@ static unsigned long vk_to_keysym(uint16_t vk) {
 }
 
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
+    if (is_wayland_session() && bd_portal_is_active()) {
+        uint16_t lk = vk_to_linux_key(vk);
+        if (lk != 0 && bd_portal_key_event(lk, down) == 0) return 0;
+    }
     if (is_wayland_session() && ensure_uinput()) {
         uint16_t lk = vk_to_linux_key(vk);
         if (lk != 0) { uinput_emit(EV_KEY, lk, down ? 1 : 0); return 0; }

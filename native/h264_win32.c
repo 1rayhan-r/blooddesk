@@ -15,6 +15,7 @@
 #include <codecapi.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
@@ -73,6 +74,40 @@ static uint32_t                g_last_src_h    = 0;
 // Cached Annex-B SPS + PPS NAL units so every IDR keyframe is 100% self-contained for Android MediaCodec & WebCodecs.
 static uint8_t                 g_sps_pps[512];
 static size_t                  g_sps_pps_len   = 0;
+
+// Process-local exclude list for async MFTs that time out on this machine/driver.
+static WCHAR                   g_active_mft_name[256];
+static WCHAR                   g_stalled_mfts[8][256];
+static int                     g_stalled_mft_count = 0;
+static int                     g_last_enc_timed_out = 0;
+static int                     g_force_next_key = 0;
+
+static int mft_is_stalled(const WCHAR *name) {
+    if (!name || !name[0]) return 0;
+    for (int i = 0; i < g_stalled_mft_count; i++) {
+        if (wcscmp(g_stalled_mfts[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void mft_record_stalled(const WCHAR *name) {
+    if (!name || !name[0] || mft_is_stalled(name)) return;
+    if (g_stalled_mft_count < 8) {
+        wcsncpy(g_stalled_mfts[g_stalled_mft_count], name, 255);
+        g_stalled_mfts[g_stalled_mft_count][255] = 0;
+        g_stalled_mft_count++;
+    }
+}
+
+static HRESULT mft_get_event_timeout(IMFMediaEventGenerator *evg, DWORD timeout_ms, IMFMediaEvent **out_ev) {
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
+    for (;;) {
+        HRESULT hr = IMFMediaEventGenerator_GetEvent(evg, MF_EVENT_FLAG_NO_WAIT, out_ev);
+        if (hr != MF_E_NO_EVENTS_AVAILABLE) return hr;
+        if (GetTickCount64() >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        Sleep(1);
+    }
+}
 
 // Zero-Copy VRAM GPU Pipeline (DXGI -> ID3D11VideoProcessor BGRA->NV12/P010 -> NVENC/QSV/AMF!)
 static int                            g_gpu_enc_active = 0;
@@ -139,6 +174,9 @@ static void release_mft_only(void) {
     g_last_win_gen = 0;
     g_last_rgba_ptr = NULL;
     g_sps_pps_len = 0;
+    g_active_mft_name[0] = 0;
+    g_last_enc_timed_out = 0;
+    g_force_next_key = 0;
 }
 
 void bd_h264_close(void) {
@@ -450,6 +488,77 @@ static int encoder_priority(IMFActivate *act) {
     return 20; // Built-in Microsoft SW H264 Encoder MFT fallback
 }
 
+static int32_t encode_nv12_buffer_ex(
+    IMFMediaBuffer *buf,
+    int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags,
+    DWORD pre_timeout_ms, DWORD post_timeout_ms
+);
+
+// Probes a newly activated async HW MFT with 2 frames under tight timeouts so stalling drivers (e.g. Intel QSV) fall back at init.
+static int probe_async_mft(void) {
+    size_t nv12_sz = (size_t)g_enc_w * (size_t)g_enc_h * 3u / 2u;
+    size_t buf_sz = g_is_hdr10 ? (nv12_sz * 2u) : nv12_sz;
+    size_t out_cap = g_out_buf_min > 1048576u ? (size_t)g_out_buf_min : 1048576u;
+    uint8_t *out_buf = (uint8_t *)malloc(out_cap);
+    if (!out_buf) return 1; // Do not reject candidate on OOM.
+
+    int ok = 1;
+    int use_gpu = (g_gpu_enc_active && g_gpu_dev) ? 1 : 0;
+    for (int f = 0; f < 2; f++) {
+        IMFMediaBuffer *mb = NULL;
+        if (use_gpu) {
+            D3D11_TEXTURE2D_DESC td;
+            memset(&td, 0, sizeof(td));
+            td.Width = g_enc_w;
+            td.Height = g_enc_h;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = g_is_hdr10 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            ID3D11Texture2D *tex = NULL;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_gpu_dev, &td, NULL, &tex)) && tex) {
+                if (SUCCEEDED(MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)tex, 0, FALSE, &mb)) && mb) {
+                    IMFMediaBuffer_SetCurrentLength(mb, (DWORD)buf_sz);
+                }
+                ID3D11Texture2D_Release(tex);
+            }
+            if (!mb) use_gpu = 0;
+        }
+        if (!mb) {
+            if (FAILED(MFCreateMemoryBuffer((DWORD)buf_sz, &mb)) || !mb) break;
+            BYTE *dst = NULL;
+            if (SUCCEEDED(IMFMediaBuffer_Lock(mb, &dst, NULL, NULL)) && dst) {
+                if (g_is_hdr10) {
+                    memset(dst, 0, buf_sz);
+                } else {
+                    size_t y_sz = (size_t)g_enc_w * (size_t)g_enc_h;
+                    memset(dst, 16, y_sz);
+                    memset(dst + y_sz, 128, nv12_sz - y_sz);
+                }
+                IMFMediaBuffer_Unlock(mb);
+            }
+            IMFMediaBuffer_SetCurrentLength(mb, (DWORD)buf_sz);
+        }
+
+        uint32_t flags = 0;
+        int32_t rc = encode_nv12_buffer_ex(mb, f == 0 ? 1 : 0, g_enc_bitrate, out_buf, out_cap, &flags, 350u, 350u);
+        if (g_last_enc_timed_out) {
+            ok = 0;
+            break;
+        }
+        if (rc < 0) break; // Non-timeout error (e.g. driver rejects GPU surface input); don't ban candidate.
+    }
+
+    free(out_buf);
+    if (ok) {
+        g_has_prev = 0;
+        g_force_next_key = 1;
+    }
+    return ok;
+}
+
 static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
     w &= ~1u;
     h &= ~1u;
@@ -458,7 +567,8 @@ static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h,
     if (fps > 120u) fps = 120u;
     if (bitrate_bps < 400000u) bitrate_bps = 400000u;
 
-    if (g_mft && g_is_hevc == is_hevc && g_is_hdr10 == is_hdr10 && g_enc_w == w && g_enc_h == h && g_enc_fps == fps) {
+    if (g_mft && g_is_hevc == is_hevc && g_is_hdr10 == is_hdr10 && g_enc_w == w && g_enc_h == h && g_enc_fps == fps
+        && !mft_is_stalled(g_active_mft_name)) {
         if (g_capi && g_enc_bitrate != bitrate_bps) {
             VARIANT v; v.vt = VT_UI4; v.ulVal = (ULONG)bitrate_bps;
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
@@ -505,7 +615,19 @@ static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h,
 
     int ok = 0;
     for (UINT32 i = 0; i < n; i++) {
+        WCHAR cname[256] = {0};
+        UINT32 nlen = 0;
+        IMFActivate_GetString(acts[order[i]], &MFT_FRIENDLY_NAME_Attribute, cname, 256, &nlen);
+        if (mft_is_stalled(cname)) continue;
         if (try_activate_mft(acts[order[i]], prio[i] >= 60, is_hevc, is_hdr10, w, h, fps, bitrate_bps)) {
+            wcsncpy(g_active_mft_name, cname, 255);
+            g_active_mft_name[255] = 0;
+            if (g_is_async && prio[i] >= 60 && !probe_async_mft()) {
+                mft_record_stalled(cname);
+                fprintf(stderr, "[blooddesk-mf] Skipping stalled async MFT '%ls' (timed out during warm-up probe)\n", cname);
+                release_mft_only();
+                continue;
+            }
             ok = 1;
             break;
         }
@@ -691,24 +813,33 @@ int32_t bd_h264_encode_rgba(
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMaxBitRate, &vb);
             g_enc_bitrate = bitrate_bps;
         }
-        if (force_key) {
+        if (force_key || g_force_next_key) {
             VARIANT vk; vk.vt = VT_UI4; vk.ulVal = 1;
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncVideoForceKeyFrame, &vk);
+            g_force_next_key = 0;
         }
     }
 
+    g_last_enc_timed_out = 0;
     int32_t produced = 0;
 
     if (g_is_async && g_evg) {
         // Wait for METransformNeedInput, draining any stray output first.
+        int got_need = 0;
         for (int tries = 0; tries < 16; tries++) {
             IMFMediaEvent *ev = NULL;
-            HRESULT hr = IMFMediaEventGenerator_GetEvent(g_evg, 0, &ev);
-            if (FAILED(hr) || !ev) return -2;
+            HRESULT hr = mft_get_event_timeout(g_evg, 1000u, &ev);
+            if (FAILED(hr) || !ev) {
+                if (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) {
+                    g_last_enc_timed_out = 1;
+                    mft_record_stalled(g_active_mft_name);
+                }
+                return -2;
+            }
             MediaEventType met = 0;
             IMFMediaEvent_GetType(ev, &met);
             IMFMediaEvent_Release(ev);
-            if (met == METransformNeedInput) break;
+            if (met == METransformNeedInput) { got_need = 1; break; }
             if (met == METransformHaveOutput) {
                 MFT_OUTPUT_DATA_BUFFER ob = {0};
                 DWORD st = 0;
@@ -717,6 +848,11 @@ int32_t bd_h264_encode_rgba(
                 }
                 if (ob.pEvents) IMFCollection_Release(ob.pEvents);
             }
+        }
+        if (!got_need) {
+            g_last_enc_timed_out = 1;
+            mft_record_stalled(g_active_mft_name);
+            return -2;
         }
     }
 
@@ -746,8 +882,15 @@ int32_t bd_h264_encode_rgba(
     if (g_is_async && g_evg) {
         for (int tries = 0; tries < 8; tries++) {
             IMFMediaEvent *ev = NULL;
-            hr = IMFMediaEventGenerator_GetEvent(g_evg, 0, &ev);
-            if (FAILED(hr) || !ev) break;
+            hr = mft_get_event_timeout(g_evg, 500u, &ev);
+            if (FAILED(hr) || !ev) {
+                if (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) {
+                    g_last_enc_timed_out = 1;
+                    mft_record_stalled(g_active_mft_name);
+                    return -2;
+                }
+                break;
+            }
             MediaEventType met = 0;
             IMFMediaEvent_GetType(ev, &met);
             IMFMediaEvent_Release(ev);
@@ -1358,9 +1501,10 @@ static int32_t on_dxgi_bgra(
 }
 
 // Encodes an already-populated NV12 IMFMediaBuffer directly through MF MFT (takes ownership of `buf`).
-static int32_t encode_nv12_buffer(
+static int32_t encode_nv12_buffer_ex(
     IMFMediaBuffer *buf,
-    int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
+    int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags,
+    DWORD pre_timeout_ms, DWORD post_timeout_ms
 ) {
     if (g_capi) {
         if (bitrate_bps >= 400000u && bitrate_bps != g_enc_bitrate) {
@@ -1370,27 +1514,43 @@ static int32_t encode_nv12_buffer(
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMaxBitRate, &vb);
             g_enc_bitrate = bitrate_bps;
         }
-        if (force_key) {
+        if (force_key || g_force_next_key) {
             VARIANT vk; vk.vt = VT_UI4; vk.ulVal = 1;
             ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncVideoForceKeyFrame, &vk);
+            g_force_next_key = 0;
         }
     }
 
+    g_last_enc_timed_out = 0;
     int32_t produced = 0;
     if (g_is_async && g_evg) {
+        int got_need = 0;
         for (int tries = 0; tries < 16; tries++) {
             IMFMediaEvent *ev = NULL;
-            HRESULT hr = IMFMediaEventGenerator_GetEvent(g_evg, 0, &ev);
-            if (FAILED(hr) || !ev) { IMFMediaBuffer_Release(buf); return -2; }
+            HRESULT hr = mft_get_event_timeout(g_evg, pre_timeout_ms, &ev);
+            if (FAILED(hr) || !ev) {
+                if (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) {
+                    g_last_enc_timed_out = 1;
+                    mft_record_stalled(g_active_mft_name);
+                }
+                IMFMediaBuffer_Release(buf);
+                return -2;
+            }
             MediaEventType met = 0;
             IMFMediaEvent_GetType(ev, &met);
             IMFMediaEvent_Release(ev);
-            if (met == METransformNeedInput) break;
+            if (met == METransformNeedInput) { got_need = 1; break; }
             if (met == METransformHaveOutput) {
                 MFT_OUTPUT_DATA_BUFFER ob = {0}; DWORD st = 0;
                 if (SUCCEEDED(IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st)) && ob.pSample) IMFSample_Release(ob.pSample);
                 if (ob.pEvents) IMFCollection_Release(ob.pEvents);
             }
+        }
+        if (!got_need) {
+            g_last_enc_timed_out = 1;
+            mft_record_stalled(g_active_mft_name);
+            IMFMediaBuffer_Release(buf);
+            return -2;
         }
     }
 
@@ -1413,8 +1573,15 @@ static int32_t encode_nv12_buffer(
     if (g_is_async && g_evg) {
         for (int tries = 0; tries < 8; tries++) {
             IMFMediaEvent *ev = NULL;
-            hr = IMFMediaEventGenerator_GetEvent(g_evg, 0, &ev);
-            if (FAILED(hr) || !ev) break;
+            hr = mft_get_event_timeout(g_evg, post_timeout_ms, &ev);
+            if (FAILED(hr) || !ev) {
+                if (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) {
+                    g_last_enc_timed_out = 1;
+                    mft_record_stalled(g_active_mft_name);
+                    return -2;
+                }
+                break;
+            }
             MediaEventType met = 0;
             IMFMediaEvent_GetType(ev, &met);
             IMFMediaEvent_Release(ev);
@@ -1450,6 +1617,13 @@ static int32_t encode_nv12_buffer(
         if (ob.pEvents) IMFCollection_Release(ob.pEvents);
     }
     return produced;
+}
+
+static int32_t encode_nv12_buffer(
+    IMFMediaBuffer *buf,
+    int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
+) {
+    return encode_nv12_buffer_ex(buf, force_key, bitrate_bps, out_buf, out_cap, out_flags, 1000u, 500u);
 }
 
 // Ensures GPU VideoProcessor + 4-slot VRAM NV12/P010 ring + BGRA cursor sprite exist for zero-copy encode.
@@ -1648,6 +1822,7 @@ int32_t bd_h264_capture_and_encode(
                     if (out_flags) *out_flags |= 0x80u; // bit 7 = zero-copy VRAM GPU pipeline active
                     return enc;
                 }
+                if (g_last_enc_timed_out) return -2; // Don't stall a second time on CPU fallback with the same MFT.
             }
             // Gracefully disable zero-copy GPU path if driver rejected surface input, falling back cleanly to 4-thread SSE2.
             g_gpu_enc_active = 0;

@@ -26,7 +26,8 @@ jobs:
           set -euo pipefail
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            curl ca-certificates gnupg gcc g++ libatomic1 xz-utils zstd dpkg-dev python3 git
+            curl ca-certificates gnupg gcc g++ libatomic1 xz-utils zstd dpkg-dev python3 git \
+            libpipewire-0.3-dev libsystemd-dev
           curl -fsSL --retry 5 --retry-delay 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
             | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" \
@@ -54,6 +55,7 @@ jobs:
           blood check --all-errors
           blood lint
           blood test
+          export C_INCLUDE_PATH="/usr/include/pipewire-0.3:/usr/include/spa-0.2${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
           blood build --release --opt z --lto full -o blooddesk-linux-x86_64
           bash scripts/build-cli.sh blooddesk-cli-linux-x86_64
           chmod +x blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64
@@ -71,7 +73,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Depends: libc6 (>= 2.35), libx11-6
-          Recommends: ffmpeg, libxext6, libxtst6, xclip, wl-clipboard
+          Recommends: ffmpeg, libxext6, libxtst6, xclip, wl-clipboard, xdg-desktop-portal
           Maintainer: Dafenxz0 <https://github.com/Dafenxz0/blooddesk>
           Description: Ultra-lightweight 120 FPS WebRTC (H.265/H.264 + 2D FlexFEC-03) remote desktop written in Blood
           EOF
