@@ -17,6 +17,9 @@ extern int32_t bd_win_file_write_chunk(const uint8_t *name, size_t name_len, uin
 extern int64_t bd_win_file_size(const uint8_t *name, size_t name_len);
 extern int32_t bd_win_file_list(uint8_t *dst, size_t cap);
 extern int32_t bd_win_file_read_chunk(const uint8_t *name, size_t name_len, uint64_t offset, uint8_t *out_buf, size_t out_cap);
+#if defined(__linux__)
+int32_t bd_linux_gui_run(int32_t auto_wan) { (void)auto_wan; return -1; }
+#endif
 
 static void write_file(const char *path, const char *txt) {
     FILE *f = fopen(path, "wb");
