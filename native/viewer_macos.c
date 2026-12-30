@@ -588,9 +588,12 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
         }
     }
     if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
+        static const char B32[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
         uint8_t bits[660]; int nb = 0, ok = 1;
         for (int i = 1; i < cn && nb + 5 <= 660; i++) {
-            int v = mv_b32(clean[i]); if (v < 0) { ok = 0; break; }
+            const char *bp = strchr(B32, clean[i]);
+            if (!bp) { ok = 0; break; }
+            int v = (int)(bp - B32);
             for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
         }
         if (ok && nb >= 37) {
@@ -599,18 +602,32 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
             uint32_t pv = 0;
             for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
             int pos = 27; char slug[96] = {0};
-            if (mode == 0 && pos + tlen * 5 <= nb && tlen < 80) {
-                for (int i = 0; i < tlen; i++) { int v = 0; for (int b = 0; b < 5; b++) v = (v << 1) | bits[pos++]; slug[i] = (v == 26) ? '-' : (char)('a' + v); }
-                snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", slug);
-                out->port = 443; out->tls = 1;
-                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
-                return 0;
-            } else if (mode == 1 && pos + tlen * 8 <= nb && tlen < 80) {
-                for (int i = 0; i < tlen; i++) { int v = 0; for (int b = 0; b < 8; b++) v = (v << 1) | bits[pos++]; slug[i] = (char)v; }
-                snprintf(out->host, sizeof(out->host), "%s", slug);
-                out->port = 443; out->tls = 1;
-                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
-                return 0;
+            if (pv <= 999999u && mode == 0 && tlen >= 4 && tlen < 80 && pos + tlen * 5 <= nb && nb - (pos + tlen * 5) < 5) {
+                int sok = 1;
+                for (int i = 0; i < tlen; i++) {
+                    int v = 0; for (int b = 0; b < 5; b++) v = (v << 1) | bits[pos++];
+                    if (v > 26) { sok = 0; break; }
+                    slug[i] = (v == 26) ? '-' : (char)('a' + v);
+                }
+                if (sok) {
+                    snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", slug);
+                    out->port = 443; out->tls = 1;
+                    if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
+                    return 0;
+                }
+            } else if (pv <= 999999u && mode == 1 && tlen >= 4 && tlen < 80 && pos + tlen * 8 <= nb && nb - (pos + tlen * 8) < 5) {
+                int sok = 1;
+                for (int i = 0; i < tlen; i++) {
+                    int v = 0; for (int b = 0; b < 8; b++) v = (v << 1) | bits[pos++];
+                    if (v < 0x2D || v > 0x7A) { sok = 0; break; }
+                    slug[i] = (char)v;
+                }
+                if (sok && strchr(slug, '.')) {
+                    snprintf(out->host, sizeof(out->host), "%s", slug);
+                    out->port = 443; out->tls = 1;
+                    if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
+                    return 0;
+                }
             }
         }
     }
@@ -1673,7 +1690,10 @@ static int mv_run_selftest(void) {
     if (t.tls || t.port != 21118 || strcmp(t.host, "192.168.1.50") != 0 || strcmp(t.pin, "123456") != 0) return -4;
     if (mv_parse_target("[fe80::1]", "123456", &t) != 0 || strcmp(t.host, "fe80::1") != 0 || t.port != 21118) return -4;
     if (mv_parse_target("[fe80::1]:21234", "123456", &t) != 0 || strcmp(t.host, "fe80::1") != 0 || t.port != 21234) return -4;
-    if (mv_parse_target("workstation1", "123456", &t) != 0 || strcmp(t.host, "workstation1") != 0) return -4;
+    if (mv_parse_target("workstation1", "123456", &t) != 0 || strcmp(t.host, "workstation1") != 0) {
+        fprintf(stderr, "selftest: workstation1 parsed as host=%s port=%u\n", t.host, (unsigned)t.port);
+        return -4;
+    }
     // 20-char custom-port code for 192.168.1.50:22222 PIN 482917
     {
         uint8_t raw12[12] = { 192, 168, 1, 50, (22222 >> 8) & 0xFF, 22222 & 0xFF, 0, (482917 >> 16) & 0xFF, (482917 >> 8) & 0xFF, 482917 & 0xFF, 0, 0 };
