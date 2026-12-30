@@ -57,7 +57,7 @@
 #define WM_UPD_READY    (WM_USER + 3)
 #define WM_UPD_DONE     (WM_USER + 4)
 
-#define BD_CUR_VERSION  "3.4.10"
+#define BD_CUR_VERSION  "3.4.11"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 // ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
@@ -1529,6 +1529,14 @@ static void poll_pipes(void) {
         }
     }
 
+    if (g_app.host_pi.hProcess && WaitForSingleObject(g_app.host_pi.hProcess, 0) == WAIT_OBJECT_0) {
+        stop_child(&g_app.host_pi, &g_app.host_stdout_r);
+        g_app.host_running = 0;
+        g_app.viewer_connected = 0;
+        if (g_app.qr_size == 0) show_toast(L()->st_conn);
+        InvalidateRect(g_app.hwnd, NULL, FALSE);
+    }
+
     if (g_app.cf_pi.hProcess && WaitForSingleObject(g_app.cf_pi.hProcess, 0) == WAIT_OBJECT_0) {
         // Tunnel process exited unexpectedly (sleep/network drop) -> auto-relaunch cleanly!
         stop_child(&g_app.cf_pi, &g_app.cf_stderr_r);
@@ -1537,8 +1545,10 @@ static void poll_pipes(void) {
         if (g_app.wan_retries < 5) {
             g_app.wan_retries++;
             launch_cloudflared_now();
-            InvalidateRect(g_app.hwnd, NULL, FALSE);
+        } else {
+            g_app.wan_connecting = 0;
         }
+        InvalidateRect(g_app.hwnd, NULL, FALSE);
     }
 
     if (g_app.toast_msg[0] && GetTickCount() > g_app.toast_until) {
@@ -1554,6 +1564,39 @@ static int b32_val(char c) {
     const char *a = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     const char *p = strchr(a, c);
     return p ? (int)(p - a) : -1;
+}
+
+static uint16_t bdk_crc16_ccitt(const uint8_t *data, size_t len) {
+    uint16_t crc = 0xFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (int b = 0; b < 8; b++) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+static int decode_lan20_code(const char *compact, char *out_host, size_t host_cap, uint16_t *out_port, uint32_t *out_pin) {
+    uint8_t raw[12] = {0};
+    int acc = 0, bits = 0, out_i = 0;
+    for (int i = 0; i < 20; i++) {
+        int v = b32_val(compact[i]);
+        if (v < 0) return 0;
+        acc = (acc << 5) | v;
+        bits += 5;
+        if (bits >= 8 && out_i < 12) {
+            bits -= 8;
+            raw[out_i++] = (uint8_t)((acc >> bits) & 0xFF);
+        }
+    }
+    uint16_t want = (uint16_t)(((uint16_t)raw[10] << 8) | raw[11]);
+    if (bdk_crc16_ccitt(raw, 10) != want) return 0;
+    uint16_t port = (uint16_t)(((uint16_t)raw[4] << 8) | raw[5]);
+    uint32_t pin = ((uint32_t)raw[6] << 24) | ((uint32_t)raw[7] << 16) | ((uint32_t)raw[8] << 8) | raw[9];
+    if (port == 0 || pin > 999999u) return 0;
+    snprintf(out_host, host_cap, "%u.%u.%u.%u", raw[0], raw[1], raw[2], raw[3]);
+    *out_port = port;
+    *out_pin = pin;
+    return 1;
 }
 
 static void open_remote_target(const char *raw_in) {
@@ -1585,7 +1628,7 @@ static void open_remote_target(const char *raw_in) {
             if (p[i] != ' ' && p[i] != '-') clean[cn++] = (p[i] >= 'a' && p[i] <= 'z') ? (char)(p[i] - 32) : p[i];
         }
         clean[cn] = '\0';
-        if (cn == 12) {
+        if (cn == 12 && !strchr(p, '.') && !strchr(p, ':')) {
             uint64_t v60 = 0;
             int ok = 1;
             for (int i = 0; i < 12; i++) {
@@ -1599,7 +1642,13 @@ static void open_remote_target(const char *raw_in) {
                     (uint32_t)((v60 >> 36) & 0xFFu), (uint32_t)((v60 >> 28) & 0xFFu),
                     (uint32_t)((v60 >> 8) & 0xFFFFFu));
             }
-        } else if (cn > 8 && clean[0] == 'W') {
+        } else if ((cn == 20 || (cn == 23 && strncmp(clean, "BDK", 3) == 0)) && !strchr(p, '.') && !strchr(p, ':')) {
+            const char *c20 = (cn == 23) ? (clean + 3) : clean;
+            char h20[64]; uint16_t p20 = 0; uint32_t pin20 = 0;
+            if (decode_lan20_code(c20, h20, sizeof(h20), &p20, &pin20)) {
+                snprintf(url, sizeof(url), "http://%s:%u/#pin=%06u", h20, (unsigned)p20, pin20);
+            }
+        } else if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
             uint8_t bits[640];
             int nb = 0, ok = 1;
             for (int i = 1; i < cn && nb + 5 <= 640; i++) {
