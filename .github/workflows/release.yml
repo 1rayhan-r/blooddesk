@@ -142,13 +142,13 @@ jobs:
         run: |
           chmod +x blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64
           for i in 1 2 3 4 5; do
-            if gh release view "$REL_TAG" >/dev/null 2>&1; then
-              gh release upload "$REL_TAG" blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --clobber
+            if gh release view "$REL_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$REL_TAG" -R "$GITHUB_REPOSITORY" blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --clobber
               exit 0
             fi
             sleep 5
           done
-          gh release create "$REL_TAG" blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --title "BloodDesk $REL_TAG" --generate-notes
+          gh release create "$REL_TAG" -R "$GITHUB_REPOSITORY" blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --title "BloodDesk $REL_TAG" --generate-notes
 
   build-windows:
     name: Build & Upload blooddesk-windows-x86_64.exe
