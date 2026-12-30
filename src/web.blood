@@ -694,7 +694,7 @@ pub fn viewer_html(
 
   let ws = null, pc = null, rtcActive = false, rtcPrevBytes = 0, pingTimer = 0, lastPingSent = 0, toastTimer = 0;
   let rtcStarting = false, rtcFailed = false, rtcStartTimer = 0;
-  let lastRxMs = 0, wasAuthed = false, userDisconnect = false, reconnectTimer = 0, reconnectDelay = 1000, staleNotified = false;
+  let lastRxMs = 0, wasAuthed = false, userDisconnect = false, reconnectTimer = 0, reconnectDelay = 1000, initRetryLeft = 0, staleNotified = false;
   let connState = 'idle', authRejected = false;
   let allowControl = true, actualScale = false, audioOn = false, matchActive = false, httpToken = '';
   let monCount = 1, activeMon = 0, nextXferId = 1;
@@ -1431,6 +1431,7 @@ pub fn viewer_html(
     sock.onopen = () => {
       if (ws !== sock) return;
       connState = 'auth';
+      initRetryLeft = 0;
       lastRxMs = performance.now();
       staleNotified = false;
     };
@@ -1479,6 +1480,7 @@ pub fn viewer_html(
       } else if (kind === 6) {
         authRejected = true;
         wasAuthed = false;
+        initRetryLeft = 0;
         clearTimeout(reconnectTimer); reconnectTimer = 0;
         connectBtn.disabled = false;
         connectBtn.textContent = T().connect;
@@ -1547,6 +1549,18 @@ pub fn viewer_html(
           reconnectTimer = 0;
           if (!userDisconnect && !authRejected) connect();
         }, delay);
+      } else if (!authRejected && prevState !== 'manual_close' && prevState !== 'live' && !userDisconnect && initRetryLeft > 0) {
+        initRetryLeft--;
+        const delay = initRetryLeft === 1 ? 1200 : 2400;
+        connState = 'connecting';
+        connectBtn.disabled = true;
+        connectBtn.textContent = T().connecting;
+        errEl.textContent = T().connecting;
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = 0;
+          if (!userDisconnect && !authRejected) connect();
+        }, delay);
       } else if (!authRejected && prevState !== 'manual_close') {
         errEl.textContent = prevState === 'live' ? T().disconnected : T().connFailed;
         dot.classList.add('err');
@@ -1557,15 +1571,18 @@ pub fn viewer_html(
   function manualConnect() {
     userDisconnect = false;
     reconnectDelay = 1000;
+    initRetryLeft = (location.protocol === 'https:') ? 2 : 0;
     clearTimeout(reconnectTimer); reconnectTimer = 0;
     connect();
   }
   document.getElementById('connectBtn').onclick = manualConnect;
   pinInput.onkeydown = (e) => { if (e.key === 'Enter') manualConnect(); };
-  const hashPin = new URLSearchParams(location.hash.replace(/^#/, '')).get('pin');
+  const rawHash = location.hash.replace(/^#/, '');
+  const hashPin = new URLSearchParams(rawHash).get('pin') || (/^[0-9]{4,9}$/.test(rawHash) ? rawHash : '');
   const urlPin = hashPin || new URLSearchParams(location.search).get('pin');
   if (urlPin) {
     pinInput.value = urlPin;
+    initRetryLeft = (location.protocol === 'https:') ? 2 : 1;
     if (history.replaceState) history.replaceState(null, '', location.pathname);
     connect();
   }

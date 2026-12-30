@@ -749,11 +749,17 @@ static int lv_ws_connect(LvConn *c, const LvTarget *t) {
         if (g_ossl.fSslConn(c->ssl) != 1) return -6;
     }
 
+    char host_hdr[224];
+    if ((t->tls && t->port == 443) || (!t->tls && t->port == 80)) {
+        snprintf(host_hdr, sizeof(host_hdr), "%s", t->host);
+    } else {
+        snprintf(host_hdr, sizeof(host_hdr), "%s:%u", t->host, (unsigned)t->port);
+    }
     char req[512];
     int rn = snprintf(req, sizeof(req),
-        "GET /ws HTTP/1.1\r\nHost: %s:%u\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "GET /ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        t->host, (unsigned)t->port);
+        host_hdr);
     if (lv_conn_write_all(c, (const uint8_t *)req, (size_t)rn) != 0) return -7;
     char hdr[1024]; size_t hp = 0;
     while (hp + 1 < sizeof(hdr)) {
@@ -1244,8 +1250,14 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     if (!dpy) return -5;
 
     lv_h264_open(&app.dec);
-    if (lv_ws_connect(&app.conn, &app.tgt) != 0) {
-        fprintf(stderr, "[blooddesk] Could not connect to %s:%u\n", app.tgt.host, (unsigned)app.tgt.port);
+    int conn_rc = lv_ws_connect(&app.conn, &app.tgt);
+    if (conn_rc != 0) {
+        const char *why = (conn_rc == -1) ? "DNS lookup failed"
+            : (conn_rc == -2) ? "TCP connect failed"
+            : (conn_rc == -6) ? "TLS handshake failed"
+            : (conn_rc == -9) ? "HTTP upgrade rejected"
+            : "handshake failed";
+        fprintf(stderr, "[blooddesk] Could not connect to %s:%u (%s)\n", app.tgt.host, (unsigned)app.tgt.port, why);
         lv_conn_close(&app.conn);
         lv_h264_close(&app.dec);
         fClose(dpy);

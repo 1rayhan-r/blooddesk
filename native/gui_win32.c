@@ -1566,7 +1566,9 @@ static void open_remote_target(const char *raw_in) {
     if (len == 0) { show_toast(L()->t_paste_code); return; }
 
     char url[320] = {0};
-    if (_strnicmp(p, "http://", 7) == 0 || _strnicmp(p, "https://", 8) == 0) {
+    if (_strnicmp(p, "http://", 7) == 0 || _strnicmp(p, "https://", 8) == 0 ||
+        _strnicmp(p, "ws://", 5) == 0 || _strnicmp(p, "wss://", 6) == 0 ||
+        _strnicmp(p, "blooddesk://", 12) == 0) {
         snprintf(url, sizeof(url), "%s", p);
     } else if (_strnicmp(p, "bdk@", 4) == 0) {
         char *hash = strchr(p + 4, '#');

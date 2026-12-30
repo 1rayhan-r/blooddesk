@@ -1123,7 +1123,7 @@ pub fn run_host(cfg: HostConfig) needs {
     blooddesk.platform.DeskPlatform.trim_memory()
 
     let relay_rx = std.bytes.Bytes.with_capacity(64)
-    let http_accept_ttl_ns: u64 = 3_000_000_000
+    let http_accept_ttl_ns: u64 = 10_000_000_000
     while true {
         let now_ns = std.perf.now_ns()
         let progressed = false
@@ -2093,6 +2093,15 @@ priv fn file_chunk_in_bounds(off: u64, chunk_len: u64, total: u64) -> bool {
     off <= total && chunk_len <= total - off
 }
 
+priv fn strip_default_port(h: str, is_tls: bool) -> view str {
+    let suffix = if is_tls { ":443" } else { ":80" }
+    if h.len() > suffix.len() && h[(h.len() - suffix.len())..] == suffix {
+        h[0..(h.len() - suffix.len())]
+    } else {
+        h[0..]
+    }
+}
+
 priv fn ws_origin_allowed(req_text: str) -> bool {
     let orig_opt = blooddesk.web.find_http_header(req_text, "origin")
     let origin = match orig_opt {
@@ -2103,10 +2112,15 @@ priv fn ws_origin_allowed(req_text: str) -> bool {
         .Some(v) => v
         .None => return false
     }
+    let ot = origin.trim()
+    let origin_is_tls = (ot.len() >= 8 && ascii_eq_ignore_case(ot[0..8], "https://"))
+        || (ot.len() >= 6 && ascii_eq_ignore_case(ot[0..6], "wss://"))
     let clean_o = blooddesk.qr.clean_public_host(origin)
     let clean_h = host.trim()
     if clean_o.is_empty() || clean_h.is_empty() { return false }
-    if ascii_eq_ignore_case(clean_o, clean_h) { return true }
+    if ascii_eq_ignore_case(strip_default_port(clean_o, origin_is_tls), strip_default_port(clean_h, origin_is_tls)) {
+        return true
+    }
     // Allow exact loopback hosts (with optional valid port) for local dev testing.
     is_loopback_host(clean_o)
 }

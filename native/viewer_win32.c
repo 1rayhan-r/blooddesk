@@ -640,6 +640,14 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
         return out->host[0] ? 0 : -1;
     }
 
+    // 2b. blooddesk://p/<code>?id=...
+    if (_strnicmp(p, "blooddesk://p/", 14) == 0) {
+        p += 14;
+        char *q = strchr(p, '?');
+        if (q) *q = '\0';
+        len = strlen(p);
+    }
+
     // 3. BDK@<slug-or-host>#<pin>
     if (_strnicmp(p, "bdk@", 4) == 0) {
         char *rest = p + 4;
@@ -1977,31 +1985,67 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
     if (dec_buf) free(dec_buf);
 }
 
+static int is_private_or_loopback_ipv4(const char *host) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char tail = 0;
+    if (!host || sscanf(host, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4) return 0;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
+    return (a == 127)
+        || (a == 10)
+        || (a == 192 && b == 168)
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 100 && b >= 64 && b <= 127); // Tailscale CGNAT
+}
+
 static DWORD WINAPI vw_ws_thread(LPVOID param) {
     (void)param;
     wchar_t whost[192] = {0};
     MultiByteToWideChar(CP_UTF8, 0, g_vw.tgt.host, -1, whost, 192);
 
+    DWORD last_err = 0;
+    DWORD last_http = 0;
+    int is_lan_tls = g_vw.tgt.tls && is_private_or_loopback_ipv4(g_vw.tgt.host);
+
     g_vw.hSession = WinHttpOpen(L"BloodDesk-Native/3.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
-    if (!g_vw.hSession) goto fail;
+    if (!g_vw.hSession) { last_err = GetLastError(); goto fail; }
     WinHttpSetTimeouts(g_vw.hSession, 6000, 8000, 10000, 10000);
     g_vw.hConnect = WinHttpConnect(g_vw.hSession, whost, g_vw.tgt.port, 0);
-    if (!g_vw.hConnect) goto fail;
+    if (!g_vw.hConnect) { last_err = GetLastError(); goto fail; }
 
     // On WAN TLS tunnels, transparently retry transient DNS/502/530 edge-warmup errors (up to 3 attempts).
     HINTERNET hWs = NULL;
-    int max_tries = g_vw.tgt.tls ? 3 : 1;
+    int max_tries = (g_vw.tgt.tls && !is_lan_tls) ? 3 : 1;
     for (int att = 1; att <= max_tries && g_vw.running; att++) {
         HINTERNET hReq = WinHttpOpenRequest(g_vw.hConnect, L"GET", L"/ws", NULL,
             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, g_vw.tgt.tls ? WINHTTP_FLAG_SECURE : 0);
-        if (!hReq) break;
+        if (!hReq) { last_err = GetLastError(); break; }
+        // Accept BloodDesk's self-signed ephemeral LAN TLS 1.3 cert on private/Tailscale/loopback IPs only.
+        // Public domains (*.trycloudflare.com etc.) remain strictly CA-verified.
+        if (is_lan_tls) {
+            DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA
+                | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+            WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+        }
         WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
+        last_http = 0;
         if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
             WinHttpReceiveResponse(hReq, NULL)) {
-            hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+            DWORD sc = 0, sc_sz = sizeof(sc);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sc_sz, WINHTTP_NO_HEADER_INDEX)) {
+                last_http = sc;
+            }
+            if (sc == 101 || sc == 0) {
+                hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+                if (!hWs) last_err = GetLastError();
+            }
+        } else {
+            last_err = GetLastError();
         }
         WinHttpCloseHandle(hReq);
         if (hWs) break;
+        if (last_http == 403 || last_http == 409) break;
         if (att < max_tries && g_vw.running) Sleep((DWORD)(1200 * att));
     }
     if (!hWs) goto fail;
@@ -2046,7 +2090,17 @@ static DWORD WINAPI vw_ws_thread(LPVOID param) {
     return 0;
 
 fail:
-    snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Could not connect to %s:%u", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+    if (last_http == 409) {
+        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Another viewer is connected (%s:%u)", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+    } else if (last_http == 403) {
+        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Connection rejected (HTTP 403) by %s:%u", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+    } else if (last_http > 0) {
+        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Could not connect to %s:%u (HTTP %lu)", g_vw.tgt.host, (unsigned)g_vw.tgt.port, (unsigned long)last_http);
+    } else if (last_err > 0) {
+        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Could not connect to %s:%u (err %lu)", g_vw.tgt.host, (unsigned)g_vw.tgt.port, (unsigned long)last_err);
+    } else {
+        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Could not connect to %s:%u", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+    }
     if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
     return 0;
 }

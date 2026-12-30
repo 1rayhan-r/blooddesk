@@ -119,6 +119,12 @@ test "ws_origin_allowed rejects spoofed loopback prefixes and missing Host" {
     // Exact Host match and case-insensitive host match are allowed.
     assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://192.168.1.10:21118\r\n\r\n")
     assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://DEMO.trycloudflare.com\r\n\r\n")
+    // Default scheme port (:443 for https/wss, :80 for http/ws) matches host with or without explicit default port.
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com:443\r\nOrigin: https://demo.trycloudflare.com\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://demo.trycloudflare.com:443\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:80\r\nOrigin: http://192.168.1.10\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: http://demo.trycloudflare.com:443\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://demo.trycloudflare.com:8443\r\n\r\n")
 
     // Valid loopback origins (bare or with valid numeric port) are allowed.
     assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost\r\n\r\n")

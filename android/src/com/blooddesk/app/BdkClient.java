@@ -638,15 +638,20 @@ public final class BdkClient {
         return null;
     }
 
-    private Socket openConnectedSocket(String host, int port, boolean tls) throws Exception {
+    private Socket openConnectedSocket(String host, int port, boolean tls, boolean forceDoh) throws Exception {
         InetAddress addr;
-        try {
-            addr = InetAddress.getByName(host);
-        } catch (UnknownHostException dnsErr) {
-            if (!tls || isIpv4Literal(host)) throw dnsErr;
+        if (forceDoh && tls && !isIpv4Literal(host)) {
             String dohIp = resolveViaDoh(host);
-            if (dohIp == null) throw dnsErr;
-            addr = InetAddress.getByName(dohIp);
+            addr = (dohIp != null) ? InetAddress.getByName(dohIp) : InetAddress.getByName(host);
+        } else {
+            try {
+                addr = InetAddress.getByName(host);
+            } catch (UnknownHostException dnsErr) {
+                if (!tls || isIpv4Literal(host)) throw dnsErr;
+                String dohIp = resolveViaDoh(host);
+                if (dohIp == null) throw dnsErr;
+                addr = InetAddress.getByName(dohIp);
+            }
         }
         Socket raw = new Socket();
         raw.setTcpNoDelay(true);
@@ -683,7 +688,7 @@ public final class BdkClient {
             Exception lastErr = null;
             for (int attempt = 1; attempt <= maxTries && running; attempt++) {
                 try {
-                    s = openConnectedSocket(host, port, tls);
+                    s = openConnectedSocket(host, port, tls, attempt >= 2);
                     socket = s;
                     os = s.getOutputStream();
                     out = os;
