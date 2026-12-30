@@ -926,11 +926,12 @@ static int mv_nw_connect(MvConn *c, const MvTarget *t) {
     const char *sni = mv_is_ip_literal(t->host) ? NULL : t->host;
     char sni_copy[192] = {0};
     if (sni) snprintf(sni_copy, sizeof(sni_copy), "%s", sni);
+    const char *sni_ptr = sni_copy[0] ? sni_copy : NULL;
     dispatch_queue_t vq = ns->q;
     void *params = g_mvnw.fParamsTls(^(void *tls_opts) {
         void *sec = g_mvnw.fCopySec(tls_opts);
         if (!sec) return;
-        if (sni_copy[0] && g_mvnw.fSetSni) g_mvnw.fSetSni(sec, sni_copy);
+        if (sni_ptr && g_mvnw.fSetSni) g_mvnw.fSetSni(sec, sni_ptr);
         // Allow self-signed LAN TLS 1.3 certs (E2EE v2 + PIN/password authenticate the session).
         g_mvnw.fSetVerify(sec, ^(void *meta, void *trust, mv_nw_verify_done complete) {
             (void)meta; (void)trust;
