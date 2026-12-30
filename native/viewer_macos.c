@@ -9,6 +9,7 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #include <arpa/inet.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -445,6 +447,45 @@ static int mv_b32(char c) {
     return p ? (int)(p - a) : -1;
 }
 
+static uint16_t mv_crc16_ccitt(const uint8_t *data, size_t len) {
+    uint16_t crc = 0xFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc = (uint16_t)(crc ^ ((uint16_t)data[i] << 8));
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+static void mv_split_host_port(const char *in, char *host_out, size_t host_cap, uint16_t *port_io) {
+    if (in[0] == '[') {
+        const char *rb = strchr(in + 1, ']');
+        if (rb) {
+            size_t hl = (size_t)(rb - (in + 1));
+            if (hl >= host_cap) hl = host_cap - 1;
+            memcpy(host_out, in + 1, hl);
+            host_out[hl] = '\0';
+            if (rb[1] == ':' && rb[2]) {
+                int pv = atoi(rb + 2);
+                if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
+            }
+            return;
+        }
+    }
+    const char *col = strrchr(in, ':');
+    if (col && col == strchr(in, ':') && col[1]) {
+        size_t hl = (size_t)(col - in);
+        if (hl >= host_cap) hl = host_cap - 1;
+        memcpy(host_out, in, hl);
+        host_out[hl] = '\0';
+        int pv = atoi(col + 1);
+        if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
+        return;
+    }
+    snprintf(host_out, host_cap, "%s", in);
+}
+
 static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) {
     memset(out, 0, sizeof(*out));
     out->port = 21118;
@@ -470,9 +511,7 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
             if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash);
         }
         char *sl = strchr(rest, '/'); if (sl) *sl = '\0';
-        char *col = strrchr(rest, ':');
-        if (col && col[1]) { *col++ = '\0'; int pv = atoi(col); if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv; }
-        snprintf(out->host, sizeof(out->host), "%s", rest);
+        mv_split_host_port(rest, out->host, sizeof(out->host), &out->port);
         return out->host[0] ? 0 : -1;
     }
     if (strncasecmp(p, "blooddesk://w/", 14) == 0) {
@@ -482,9 +521,7 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
         *sl++ = '\0';
         if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
         out->tls = 1; out->port = 443;
-        char *col = strrchr(rest, ':');
-        if (col && col[1]) { *col++ = '\0'; out->port = (uint16_t)atoi(col); }
-        snprintf(out->host, sizeof(out->host), "%s", rest);
+        mv_split_host_port(rest, out->host, sizeof(out->host), &out->port);
         return out->host[0] ? 0 : -1;
     }
     if (strncasecmp(p, "bdk@", 4) == 0) {
@@ -495,21 +532,59 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
         else snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", rest);
         return out->host[0] ? 0 : -1;
     }
+    const char *bstart = p;
+    if (strncasecmp(bstart, "BDK-", 4) == 0) bstart += 4;
     char clean[140]; int cn = 0;
-    for (size_t i = 0; i < len && cn < 132; i++) {
-        if (p[i] != ' ' && p[i] != '-') clean[cn++] = (p[i] >= 'a' && p[i] <= 'z') ? (char)(p[i] - 32) : p[i];
+    for (size_t i = 0; bstart[i] && cn < 132; i++) {
+        char ch = bstart[i];
+        if (ch != ' ' && ch != '-') clean[cn++] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 32) : ch;
     }
     clean[cn] = '\0';
     if (cn == 12 && !strchr(p, '.') && !strchr(p, ':')) {
         uint64_t v60 = 0; int ok = 1;
         for (int i = 0; i < 12; i++) { int v = mv_b32(clean[i]); if (v < 0) { ok = 0; break; } v60 = (v60 << 5) | (uint64_t)v; }
         if (ok) {
-            snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u",
-                (unsigned)((v60 >> 52) & 0xFFu), (unsigned)((v60 >> 44) & 0xFFu),
-                (unsigned)((v60 >> 36) & 0xFFu), (unsigned)((v60 >> 28) & 0xFFu));
-            out->port = 21118; out->tls = 0;
-            if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)((v60 >> 8) & 0xFFFFFu));
-            return 0;
+            uint8_t ip0 = (uint8_t)((v60 >> 52) & 0xFFu);
+            uint8_t ip1 = (uint8_t)((v60 >> 44) & 0xFFu);
+            uint8_t ip2 = (uint8_t)((v60 >> 36) & 0xFFu);
+            uint8_t ip3 = (uint8_t)((v60 >> 28) & 0xFFu);
+            uint32_t pin = (uint32_t)((v60 >> 8) & 0xFFFFFu);
+            uint16_t got_crc = (uint16_t)(v60 & 0xFFu);
+            uint8_t chk[7] = { ip0, ip1, ip2, ip3, (uint8_t)((pin >> 16) & 0x0Fu), (uint8_t)((pin >> 8) & 0xFFu), (uint8_t)(pin & 0xFFu) };
+            // Verify CRC-8 & PIN range so ordinary 12-char hostnames like "workstation1" resolve via DNS!
+            if (pin <= 999999u && (mv_crc16_ccitt(chk, 7) & 0xFFu) == got_crc) {
+                snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u", ip0, ip1, ip2, ip3);
+                out->port = 21118; out->tls = 0;
+                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pin);
+                return 0;
+            }
+        }
+    }
+    if (cn == 20 && !strchr(p, '.') && !strchr(p, ':')) {
+        uint8_t vals[20]; int ok = 1;
+        for (int i = 0; i < 20; i++) { int v = mv_b32(clean[i]); if (v < 0) { ok = 0; break; } vals[i] = (uint8_t)v; }
+        if (ok) {
+            uint8_t raw12[12] = {0};
+            uint32_t acc = 0; int bits = 0, oi = 0;
+            for (int i = 0; i < 20; i++) {
+                acc = (acc << 5) | vals[i];
+                bits += 5;
+                if (bits >= 8 && oi < 12) {
+                    bits -= 8;
+                    raw12[oi++] = (uint8_t)((acc >> bits) & 0xFFu);
+                }
+            }
+            uint16_t want_crc = (uint16_t)(((uint16_t)raw12[10] << 8) | raw12[11]);
+            if (oi == 12 && mv_crc16_ccitt(raw12, 10) == want_crc) {
+                uint16_t port = (uint16_t)(((uint16_t)raw12[4] << 8) | raw12[5]);
+                uint32_t pin = ((uint32_t)raw12[6] << 24) | ((uint32_t)raw12[7] << 16) |
+                               ((uint32_t)raw12[8] << 8) | raw12[9];
+                snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u", raw12[0], raw12[1], raw12[2], raw12[3]);
+                out->port = port ? port : 21118;
+                out->tls = (out->port == 443);
+                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pin);
+                return 0;
+            }
         }
     }
     if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
@@ -539,10 +614,8 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
             }
         }
     }
-    char *col = strrchr(p, ':');
-    if (col && col[1]) { *col++ = '\0'; int pv = atoi(col); if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv; }
+    mv_split_host_port(p, out->host, sizeof(out->host), &out->port);
     if (out->port == 443) out->tls = 1;
-    snprintf(out->host, sizeof(out->host), "%s", p);
     return out->host[0] ? 0 : -1;
 }
 
@@ -624,13 +697,105 @@ static int32_t mv_ssl_io_write(const void *conn, const void *data, size_t *dataL
     return 0;
 }
 
+#if defined(__BLOCKS__)
+// Apple Network.framework TLS 1.3 client (via dlopen + -fblocks) for wss:// / https://.
+typedef void (^mv_nw_cfg_blk)(void *);
+typedef void (^mv_nw_verify_done)(bool);
+typedef void (^mv_nw_verify_blk)(void *, void *, mv_nw_verify_done);
+typedef void (^mv_nw_state_blk)(int, void *);
+typedef void (^mv_nw_send_blk)(void *);
+typedef void (^mv_nw_recv_blk)(dispatch_data_t, void *, bool, void *);
+
+typedef struct {
+    int loaded;
+    void *(*fEndpoint)(const char *, const char *);
+    void *(*fParamsTls)(mv_nw_cfg_blk, mv_nw_cfg_blk);
+    void *(*fCopySec)(void *);
+    void (*fSetSni)(void *, const char *);
+    void (*fSetVerify)(void *, mv_nw_verify_blk, dispatch_queue_t);
+    void *(*fCreate)(void *, void *);
+    void (*fSetQueue)(void *, dispatch_queue_t);
+    void (*fSetState)(void *, mv_nw_state_blk);
+    void (*fStart)(void *);
+    void (*fSend)(void *, dispatch_data_t, void *, bool, mv_nw_send_blk);
+    void (*fRecv)(void *, uint32_t, uint32_t, mv_nw_recv_blk);
+    void (*fCancel)(void *);
+    void *(*fMakeCtx)(const char *);
+    void (*fRelease)(void *);
+} MvNwApi;
+
+static MvNwApi g_mvnw;
+
+static int mv_load_nw_api(void) {
+    if (g_mvnw.loaded) return g_mvnw.fCreate ? 0 : -1;
+    g_mvnw.loaded = 1;
+    void *nw = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_LAZY);
+    if (!nw) return -1;
+    g_mvnw.fEndpoint = (void *(*)(const char *, const char *))dlsym(nw, "nw_endpoint_create_host");
+    g_mvnw.fParamsTls = (void *(*)(mv_nw_cfg_blk, mv_nw_cfg_blk))dlsym(nw, "nw_parameters_create_secure_tcp");
+    g_mvnw.fCopySec = (void *(*)(void *))dlsym(nw, "nw_tls_copy_sec_protocol_options");
+    g_mvnw.fSetSni = (void (*)(void *, const char *))dlsym(nw, "sec_protocol_options_set_tls_server_name");
+    g_mvnw.fSetVerify = (void (*)(void *, mv_nw_verify_blk, dispatch_queue_t))dlsym(nw, "sec_protocol_options_set_verify_block");
+    g_mvnw.fCreate = (void *(*)(void *, void *))dlsym(nw, "nw_connection_create");
+    g_mvnw.fSetQueue = (void (*)(void *, dispatch_queue_t))dlsym(nw, "nw_connection_set_queue");
+    g_mvnw.fSetState = (void (*)(void *, mv_nw_state_blk))dlsym(nw, "nw_connection_set_state_changed_handler");
+    g_mvnw.fStart = (void (*)(void *))dlsym(nw, "nw_connection_start");
+    g_mvnw.fSend = (void (*)(void *, dispatch_data_t, void *, bool, mv_nw_send_blk))dlsym(nw, "nw_connection_send");
+    g_mvnw.fRecv = (void (*)(void *, uint32_t, uint32_t, mv_nw_recv_blk))dlsym(nw, "nw_connection_receive");
+    g_mvnw.fCancel = (void (*)(void *))dlsym(nw, "nw_connection_cancel");
+    g_mvnw.fMakeCtx = (void *(*)(const char *))dlsym(nw, "nw_content_context_create");
+    g_mvnw.fRelease = (void (*)(void *))dlsym(nw, "nw_release");
+    return (g_mvnw.fEndpoint && g_mvnw.fParamsTls && g_mvnw.fCopySec && g_mvnw.fSetVerify &&
+            g_mvnw.fCreate && g_mvnw.fSetQueue && g_mvnw.fSetState && g_mvnw.fStart &&
+            g_mvnw.fSend && g_mvnw.fRecv && g_mvnw.fCancel && g_mvnw.fMakeCtx) ? 0 : -1;
+}
+
+typedef struct {
+    void *nw_conn;
+    void *nw_ctx;
+    dispatch_queue_t q;
+    dispatch_semaphore_t state_sem;
+    int state_ok;
+    int closed;
+    uint8_t rx_buf[65536];
+    size_t rx_pos;
+    size_t rx_len;
+} MvNwState;
+#else
+typedef struct { int unused; } MvNwState;
+static int mv_load_nw_api(void) { return -1; }
+#endif
+
 typedef struct {
     int fd;
     MvSSLContextRef ssl;
+    MvNwState *nw;
     pthread_mutex_t tx_mu;
 } MvConn;
 
 static int mv_conn_write_all(MvConn *c, const uint8_t *buf, size_t len) {
+#if defined(__BLOCKS__)
+    if (c->nw) {
+        if (c->nw->closed) return -1;
+        dispatch_data_t dd = dispatch_data_create(buf, len, c->nw->q, NULL);
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        int *rc_box = (int *)malloc(sizeof(int));
+        if (!rc_box) { dispatch_release(dd); dispatch_release(sem); return -1; }
+        *rc_box = -1;
+        int *ok_p = rc_box;
+        dispatch_semaphore_t done = sem;
+        g_mvnw.fSend(c->nw->nw_conn, dd, c->nw->nw_ctx, true, ^(void *err) {
+            *ok_p = err ? -1 : 0;
+            dispatch_semaphore_signal(done);
+        });
+        dispatch_release(dd);
+        long wait_rc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10000000000LL));
+        int ok = (wait_rc == 0) ? *rc_box : -1;
+        if (wait_rc == 0) free(rc_box);
+        dispatch_release(sem);
+        return ok;
+    }
+#endif
     size_t off = 0;
     while (off < len) {
         if (c->ssl) {
@@ -648,6 +813,56 @@ static int mv_conn_write_all(MvConn *c, const uint8_t *buf, size_t len) {
 }
 
 static int mv_conn_read_exact(MvConn *c, uint8_t *buf, size_t len) {
+#if defined(__BLOCKS__)
+    if (c->nw) {
+        size_t off = 0;
+        while (off < len) {
+            if (c->nw->closed) return -1;
+            if (c->nw->rx_pos < c->nw->rx_len) {
+                size_t avail = c->nw->rx_len - c->nw->rx_pos;
+                size_t take = (len - off) < avail ? (len - off) : avail;
+                memcpy(buf + off, c->nw->rx_buf + c->nw->rx_pos, take);
+                c->nw->rx_pos += take;
+                off += take;
+                continue;
+            }
+            c->nw->rx_pos = 0;
+            c->nw->rx_len = 0;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            MvNwState *ns = c->nw;
+            int *st_box = (int *)malloc(sizeof(int));
+            if (!st_box) { dispatch_release(sem); return -1; }
+            *st_box = -1;
+            dispatch_semaphore_t done = sem;
+            g_mvnw.fRecv(ns->nw_conn, 1, (uint32_t)sizeof(ns->rx_buf), ^(dispatch_data_t content, void *ctx, bool is_complete, void *err) {
+                (void)ctx;
+                if (err || ns->closed) {
+                    *st_box = -1;
+                } else if (content) {
+                    __block size_t copied = 0;
+                    dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
+                        (void)region; (void)offset;
+                        size_t rem = sizeof(ns->rx_buf) - copied;
+                        size_t cp = size < rem ? size : rem;
+                        if (cp > 0) { memcpy(ns->rx_buf + copied, buffer, cp); copied += cp; }
+                        return copied < sizeof(ns->rx_buf);
+                    });
+                    ns->rx_len = copied;
+                    *st_box = copied > 0 ? 0 : (is_complete ? -1 : 0);
+                } else {
+                    *st_box = is_complete ? -1 : 0;
+                }
+                dispatch_semaphore_signal(done);
+            });
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            int st = *st_box;
+            free(st_box);
+            dispatch_release(sem);
+            if (st != 0 || ns->closed) return -1;
+        }
+        return 0;
+    }
+#endif
     size_t off = 0;
     while (off < len) {
         if (c->ssl) {
@@ -691,54 +906,147 @@ static int mv_ws_send_frame(MvConn *c, uint8_t opcode, const uint8_t *pl, size_t
     return rc;
 }
 
+static int mv_is_ip_literal(const char *h) {
+    struct in_addr a4; struct in6_addr a6;
+    return inet_pton(AF_INET, h, &a4) == 1 || inet_pton(AF_INET6, h, &a6) == 1;
+}
+
+#if defined(__BLOCKS__)
+static int mv_nw_connect(MvConn *c, const MvTarget *t) {
+    if (mv_load_nw_api() != 0) return -1;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)t->port);
+    void *ep = g_mvnw.fEndpoint(t->host, port_s);
+    if (!ep) return -2;
+    MvNwState *ns = (MvNwState *)calloc(1, sizeof(MvNwState));
+    if (!ns) { if (g_mvnw.fRelease) g_mvnw.fRelease(ep); return -3; }
+    ns->q = dispatch_queue_create("com.blooddesk.nw", NULL);
+    ns->state_sem = dispatch_semaphore_create(0);
+    ns->nw_ctx = g_mvnw.fMakeCtx("bdk");
+    const char *sni = mv_is_ip_literal(t->host) ? NULL : t->host;
+    char sni_copy[192] = {0};
+    if (sni) snprintf(sni_copy, sizeof(sni_copy), "%s", sni);
+    dispatch_queue_t vq = ns->q;
+    void *params = g_mvnw.fParamsTls(^(void *tls_opts) {
+        void *sec = g_mvnw.fCopySec(tls_opts);
+        if (!sec) return;
+        if (sni_copy[0] && g_mvnw.fSetSni) g_mvnw.fSetSni(sec, sni_copy);
+        // Allow self-signed LAN TLS 1.3 certs (E2EE v2 + PIN/password authenticate the session).
+        g_mvnw.fSetVerify(sec, ^(void *meta, void *trust, mv_nw_verify_done complete) {
+            (void)meta; (void)trust;
+            complete(true);
+        }, vq);
+        if (g_mvnw.fRelease) g_mvnw.fRelease(sec);
+    }, ^(void *tcp_opts) { (void)tcp_opts; });
+    if (!params) {
+        if (g_mvnw.fRelease) g_mvnw.fRelease(ep);
+        dispatch_release(ns->state_sem);
+        dispatch_release(ns->q);
+        free(ns);
+        return -4;
+    }
+    ns->nw_conn = g_mvnw.fCreate(ep, params);
+    if (g_mvnw.fRelease) { g_mvnw.fRelease(ep); g_mvnw.fRelease(params); }
+    if (!ns->nw_conn) {
+        dispatch_release(ns->state_sem);
+        dispatch_release(ns->q);
+        free(ns);
+        return -5;
+    }
+    g_mvnw.fSetQueue(ns->nw_conn, ns->q);
+    g_mvnw.fSetState(ns->nw_conn, ^(int state, void *err) {
+        (void)err;
+        if (state == 3 /* ready */) {
+            ns->state_ok = 1;
+            dispatch_semaphore_signal(ns->state_sem);
+        } else if (state == 4 /* failed */ || state == 5 /* cancelled */) {
+            ns->closed = 1;
+            if (!ns->state_ok) dispatch_semaphore_signal(ns->state_sem);
+        }
+    });
+    g_mvnw.fStart(ns->nw_conn);
+    long wr = dispatch_semaphore_wait(ns->state_sem, dispatch_time(DISPATCH_TIME_NOW, 10000000000LL));
+    if (wr != 0 || !ns->state_ok) {
+        ns->closed = 1;
+        g_mvnw.fCancel(ns->nw_conn);
+        return -6;
+    }
+    c->nw = ns;
+    return 0;
+}
+
+#else
+static int mv_nw_connect(MvConn *c, const MvTarget *t) { (void)c; (void)t; return -1; }
+#endif
+
 static int mv_ws_connect(MvConn *c, const MvTarget *t) {
     memset(c, 0, sizeof(*c));
     c->fd = -1;
     pthread_mutex_init(&c->tx_mu, NULL);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    char port_s[16];
-    snprintf(port_s, sizeof(port_s), "%u", (unsigned)t->port);
-    if (getaddrinfo(t->host, port_s, &hints, &res) != 0 || !res) return -1;
-    int fd = -1;
-    for (struct addrinfo *it = res; it; it = it->ai_next) {
-        fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
-        if (fd < 0) continue;
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-        if (connect(fd, it->ai_addr, it->ai_addrlen) == 0) break;
-        close(fd); fd = -1;
-    }
-    freeaddrinfo(res);
-    if (fd < 0) return -2;
-    c->fd = fd;
 
-    if (t->tls) {
-        if (mv_load_tls_api() != 0) { close(fd); c->fd = -1; return -3; }
-        MvSSLContextRef ssl = g_mvtls.fCreate(NULL, 1 /* kSSLClientSide */, 0 /* kSSLStreamType */);
-        if (!ssl) { close(fd); c->fd = -1; return -4; }
-        g_mvtls.fSetIO(ssl, mv_ssl_io_read, mv_ssl_io_write);
-        g_mvtls.fSetConn(ssl, &c->fd);
-        if (g_mvtls.fSetHost) g_mvtls.fSetHost(ssl, t->host, strlen(t->host));
-        // Allow self-signed LAN certs too (E2EE v2 + PIN/password still authenticate the session).
-        if (g_mvtls.fSetOpt) g_mvtls.fSetOpt(ssl, 0 /* kSSLSessionOptionBreakOnServerAuth */, 1);
-        int32_t st = -9803;
-        for (int tries = 0; tries < 8; tries++) {
-            st = g_mvtls.fHandshake(ssl);
-            if (st == 0) break;
-            if (st == -9841 /* errSSLPeerAuthCompleted */ || st == -9803) continue;
-            break;
+    if (t->tls && mv_load_nw_api() == 0) {
+        if (mv_nw_connect(c, t) != 0) return -2;
+    } else {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        char port_s[16];
+        snprintf(port_s, sizeof(port_s), "%u", (unsigned)t->port);
+        if (getaddrinfo(t->host, port_s, &hints, &res) != 0 || !res) return -1;
+        int fd = -1;
+        for (struct addrinfo *it = res; it; it = it->ai_next) {
+            fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+            if (fd < 0) continue;
+            int one = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+            // Non-blocking connect with 10 s timeout so unreachable hosts never hang.
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            int cr = connect(fd, it->ai_addr, it->ai_addrlen);
+            if (cr != 0 && errno == EINPROGRESS) {
+                struct pollfd pfd; pfd.fd = fd; pfd.events = POLLOUT; pfd.revents = 0;
+                if (poll(&pfd, 1, 10000) > 0) {
+                    int so_err = 0; socklen_t slen = sizeof(so_err);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) cr = 0;
+                }
+            }
+            if (cr == 0) {
+                if (fl >= 0) fcntl(fd, F_SETFL, fl);
+                break;
+            }
+            close(fd); fd = -1;
         }
-        if (st != 0) {
-            if (g_mvtls.fClose) g_mvtls.fClose(ssl);
-            if (g_mvtls.fCFRelease) g_mvtls.fCFRelease(ssl);
-            close(fd); c->fd = -1;
-            return -5;
+        freeaddrinfo(res);
+        if (fd < 0) return -2;
+        struct timeval tv = { 10, 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        c->fd = fd;
+
+        if (t->tls) {
+            if (mv_load_tls_api() != 0) { close(fd); c->fd = -1; return -3; }
+            MvSSLContextRef ssl = g_mvtls.fCreate(NULL, 1 /* kSSLClientSide */, 0 /* kSSLStreamType */);
+            if (!ssl) { close(fd); c->fd = -1; return -4; }
+            g_mvtls.fSetIO(ssl, mv_ssl_io_read, mv_ssl_io_write);
+            g_mvtls.fSetConn(ssl, &c->fd);
+            if (g_mvtls.fSetHost && !mv_is_ip_literal(t->host)) g_mvtls.fSetHost(ssl, t->host, strlen(t->host));
+            if (g_mvtls.fSetOpt) g_mvtls.fSetOpt(ssl, 0 /* kSSLSessionOptionBreakOnServerAuth */, 1);
+            int32_t st = -9803;
+            for (int tries = 0; tries < 8; tries++) {
+                st = g_mvtls.fHandshake(ssl);
+                if (st == 0) break;
+                if (st == -9841 /* errSSLPeerAuthCompleted */ || st == -9803) continue;
+                break;
+            }
+            if (st != 0) {
+                if (g_mvtls.fClose) g_mvtls.fClose(ssl);
+                if (g_mvtls.fCFRelease) g_mvtls.fCFRelease(ssl);
+                close(fd); c->fd = -1;
+                return -5;
+            }
+            c->ssl = ssl;
         }
-        c->ssl = ssl;
     }
 
     char req[512];
@@ -758,10 +1066,22 @@ static int mv_ws_connect(MvConn *c, const MvTarget *t) {
         if (got >= 4 && memcmp(resp + got - 4, "\r\n\r\n", 4) == 0) break;
     }
     if (!strstr(resp, "101")) return -8;
+    if (c->fd >= 0) {
+        struct timeval ztv = { 0, 0 };
+        setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &ztv, sizeof(ztv));
+    }
     return 0;
 }
 
 static void mv_conn_close(MvConn *c) {
+#if defined(__BLOCKS__)
+    if (c->nw) {
+        c->nw->closed = 1;
+        g_mvnw.fCancel(c->nw->nw_conn);
+        // Intentionally leak tiny MvNwState wrapper until process exit so in-flight GCD blocks never UAF.
+        c->nw = NULL;
+    }
+#endif
     if (c->ssl) {
         if (g_mvtls.fClose) g_mvtls.fClose(c->ssl);
         if (g_mvtls.fCFRelease) g_mvtls.fCFRelease(c->ssl);
@@ -1032,14 +1352,14 @@ static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
 
 static void mv_pbcopy(const uint8_t *data, size_t len) {
     if (!data || len == 0 || len > 65536) return;
-    FILE *p = popen("/usr/bin/pbcopy", "w");
+    FILE *p = popen("LC_CTYPE=UTF-8 /usr/bin/pbcopy", "w");
     if (!p) return;
     fwrite(data, 1, len, p);
     pclose(p);
 }
 
 static void mv_sync_pbpaste_to_host(MvApp *a) {
-    FILE *p = popen("/usr/bin/pbpaste", "r");
+    FILE *p = popen("LC_CTYPE=UTF-8 /usr/bin/pbpaste", "r");
     if (!p) return;
     uint8_t buf[65536];
     size_t n = fread(buf, 1, sizeof(buf), p);
@@ -1067,7 +1387,7 @@ static void *mv_net_thread(void *arg) {
 
     uint8_t pending_c2h[32] = {0}, pending_h2c[32] = {0};
     uint8_t pending_c2h_pw[32] = {0}, pending_h2c_pw[32] = {0};
-    int have_keys = 0, have_pw_keys = 0, tried_pw_fallback = 0;
+    int have_keys = 0, have_pw_keys = 0, tried_pw_fallback = 0, pending_init_send = 0;
 
     while (a->running) {
         uint8_t hdr2[2];
@@ -1111,6 +1431,14 @@ static void *mv_net_thread(void *arg) {
                     }
                     if (dl >= 16 && memcmp(dec_buf, "BDK1", 4) == 0) {
                         pkt = dec_buf; pkt_len = (size_t)dl;
+                        // Defer SET_QUALITY / KEY_REQ until first host packet confirms PIN vs permanent password key!
+    if (pending_init_send) {
+        pending_init_send = 0;
+        a->authed = 1;
+        uint8_t q = 1;
+        mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &q, 1);
+        mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
+    }
                     } else { free(dec_buf); free(buf); continue; }
                 }
             }
@@ -1169,10 +1497,14 @@ static void *mv_net_thread(void *arg) {
             mv_send_bdk(a, MV_KIND_AUTH_PROOF, 2, proof96, 96);
         } else if (kind == MV_KIND_AUTH_OK) {
             if (flags == 1 && have_keys) mv_gcm_init(&a->gcm, pending_c2h, pending_h2c);
-            a->authed = 1;
-            uint8_t q = 1; // Sharp full-res H.264
-            mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &q, 1);
-            mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
+            if (flags == 1 && have_pw_keys) {
+                pending_init_send = 1;
+            } else {
+                a->authed = 1;
+                uint8_t q = 1; // Sharp full-res H.264
+                mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &q, 1);
+                mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
+            }
         } else if (kind == MV_KIND_AUTH_REJECT) {
             size_t cl = blen < sizeof(a->status_msg) - 1 ? blen : sizeof(a->status_msg) - 1;
             memcpy(a->status_msg, body, cl);
@@ -1234,10 +1566,18 @@ static uint16_t mv_mac_keycode_to_vk(uint16_t kc) {
         case 27: return 0xBD; case 24: return 0xBB; case 33: return 0xDB; case 30: return 0xDD;
         case 42: return 0xDC; case 41: return 0xBA; case 39: return 0xDE; case 43: return 0xBC;
         case 47: return 0xBE; case 44: return 0xBF; case 50: return 0xC0;
+        case 10: return 0xE2; // ISO section key (VK_OEM_102)
+        case 57: return 0x14; // Caps Lock (VK_CAPITAL)
+        case 65: return 0x6E; case 67: return 0x6A; case 69: return 0x6B; case 71: return 0x90;
+        case 75: return 0x6F; case 76: return 0x0D; case 78: return 0x6D; case 81: return 0xBB;
+        case 82: return 0x60; case 83: return 0x61; case 84: return 0x62; case 85: return 0x63;
+        case 86: return 0x64; case 87: return 0x65; case 88: return 0x66; case 89: return 0x67;
+        case 91: return 0x68; case 92: return 0x69;
         case 56: case 60: return 0x10; // Shift
         case 59: case 62: return 0x11; // Control
-        case 58: case 61: return 0x12; // Option -> Alt
-        case 55: case 54: return 0x5B; // Command -> Win
+        case 58: return 0x12; // Left Option -> Alt
+        case 61: return 0xA5; // Right Option -> AltGr (VK_RMENU)
+        case 55: case 54: return 0x5B; // Command
         default: return 0;
     }
 }
@@ -1324,12 +1664,31 @@ static int mv_run_selftest(void) {
     mv_gcm_crypt(rk, iv, NULL, 0, ct, dec, 16, 0, tag2);
     if (memcmp(dec, pt, 16) != 0 || memcmp(tag2, exp_tag, 16) != 0) return -2;
 
-    // 2. Target parser check (URL, IP:port, LAN & WAN Base32 pair codes)
+    // 2. Target parser check (URL, IP:port, IPv6 brackets, hostname vs CRC-8/CRC-16 pair codes)
     MvTarget t;
     if (mv_parse_target("https://demo.trycloudflare.com#pin=482917", NULL, &t) != 0) return -3;
     if (!t.tls || t.port != 443 || strcmp(t.pin, "482917") != 0) return -4;
     if (mv_parse_target("192.168.1.50:21118", "123456", &t) != 0) return -4;
     if (t.tls || t.port != 21118 || strcmp(t.host, "192.168.1.50") != 0 || strcmp(t.pin, "123456") != 0) return -4;
+    if (mv_parse_target("[fe80::1]", "123456", &t) != 0 || strcmp(t.host, "fe80::1") != 0 || t.port != 21118) return -4;
+    if (mv_parse_target("[fe80::1]:21234", "123456", &t) != 0 || strcmp(t.host, "fe80::1") != 0 || t.port != 21234) return -4;
+    if (mv_parse_target("workstation1", "123456", &t) != 0 || strcmp(t.host, "workstation1") != 0) return -4;
+    // 20-char custom-port code for 192.168.1.50:22222 PIN 482917
+    {
+        uint8_t raw12[12] = { 192, 168, 1, 50, (22222 >> 8) & 0xFF, 22222 & 0xFF, 0, (482917 >> 16) & 0xFF, (482917 >> 8) & 0xFF, 482917 & 0xFF, 0, 0 };
+        uint16_t crc = mv_crc16_ccitt(raw12, 10);
+        raw12[10] = (uint8_t)(crc >> 8); raw12[11] = (uint8_t)(crc & 0xFF);
+        static const char B32[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        char code20[21]; uint32_t acc = 0; int bits = 0, ei = 0;
+        for (int i = 0; i < 12; i++) { acc = (acc << 8) | raw12[i]; bits += 8; while (bits >= 5) { bits -= 5; code20[ei++] = B32[(acc >> bits) & 31]; } }
+        if (bits > 0) code20[ei++] = B32[(acc << (5 - bits)) & 31];
+        code20[ei] = '\0';
+        if (mv_parse_target(code20, NULL, &t) != 0 || strcmp(t.host, "192.168.1.50") != 0 || t.port != 22222 || strcmp(t.pin, "482917") != 0) return -4;
+    }
+    if (mv_mac_keycode_to_vk(61) != 0xA5 || mv_mac_keycode_to_vk(58) != 0x12 ||
+        mv_mac_keycode_to_vk(10) != 0xE2 || mv_mac_keycode_to_vk(57) != 0x14 ||
+        mv_mac_keycode_to_vk(82) != 0x60 || mv_mac_keycode_to_vk(92) != 0x69 ||
+        mv_mac_keycode_to_vk(76) != 0x0D || mv_mac_keycode_to_vk(75) != 0x6F) return -4;
 
     // 3. RFC 7748 X25519 basepoint smoke check (deterministic non-zero output)
     uint8_t sk[32] = {0}, pk[32] = {0}, base[32] = {9};
@@ -1338,9 +1697,9 @@ static int mv_run_selftest(void) {
     uint8_t acc = 0; for (int i = 0; i < 32; i++) acc |= pk[i];
     if (acc == 0) return -4;
 
-    // 4. Verify Apple frameworks load on this Mac (VideoToolbox + Security + AppKit + CoreGraphics + QuartzCore + libobjc)
+    // 4. Verify Apple frameworks load on this Mac (VideoToolbox + Network/Security + AppKit + CoreGraphics + QuartzCore + libobjc)
     if (mv_load_vt_api() != 0) { fprintf(stderr, "[blooddesk] VideoToolbox load failed\n"); return -5; }
-    if (mv_load_tls_api() != 0) { fprintf(stderr, "[blooddesk] Security.framework load failed\n"); return -6; }
+    if (mv_load_nw_api() != 0 && mv_load_tls_api() != 0) { fprintf(stderr, "[blooddesk] Network/Security load failed\n"); return -6; }
     void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
     void *ak = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
     void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
@@ -1355,6 +1714,31 @@ static int mv_run_selftest(void) {
 static void mv_free_cg_buf(void *info, const void *data, size_t size) {
     (void)info; (void)size;
     free((void *)data);
+}
+
+static void mv_show_alert(const char *heading, const char *detail) {
+    void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    void *ak = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
+    if (!lo || !ak) return;
+    pObjcGetClass fCls = (pObjcGetClass)dlsym(lo, "objc_getClass");
+    pSelRegister fSel = (pSelRegister)dlsym(lo, "sel_registerName");
+    void *fSend = dlsym(lo, "objc_msgSend");
+    pPoolPush fPP = (pPoolPush)dlsym(lo, "objc_autoreleasePoolPush");
+    pPoolPop fPop = (pPoolPop)dlsym(lo, "objc_autoreleasePoolPop");
+    if (!fCls || !fSel || !fSend) return;
+    void *pool = fPP ? fPP() : NULL;
+    MvId nsApp = ((fn_msg0)fSend)(fCls("NSApplication"), fSel("sharedApplication"));
+    ((fn_msg_vi64)fSend)(nsApp, fSel("setActivationPolicy:"), 0);
+    MvId al = ((fn_msg0)fSend)(((fn_msg0)fSend)(fCls("NSAlert"), fSel("alloc")), fSel("init"));
+    if (al) {
+        MvId h = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), heading ? heading : "BloodDesk");
+        MvId d = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), detail ? detail : "Connection failed.");
+        ((fn_msg_v1)fSend)(al, fSel("setMessageText:"), h);
+        ((fn_msg_v1)fSend)(al, fSel("setInformativeText:"), d);
+        ((fn_msg_vbool)fSend)(nsApp, fSel("activateIgnoringOtherApps:"), 1u);
+        ((fn_msg_i64)fSend)(al, fSel("runModal"));
+    }
+    if (pool && fPop) fPop(pool);
 }
 
 int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *pin, size_t pin_len) {
@@ -1374,14 +1758,19 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     pthread_mutex_init(&app.vt.frame_mu, NULL);
     if (mv_parse_target(tbuf, pbuf, &app.tgt) != 0) {
         fprintf(stderr, "[blooddesk] invalid viewer target: %s\n", tbuf);
+        mv_show_alert("Invalid address", "Check the pair code, IP address, or URL.");
         return -1;
     }
     if (mv_load_vt_api() != 0) {
         fprintf(stderr, "[blooddesk] VideoToolbox unavailable on this macOS host\n");
+        mv_show_alert("VideoToolbox unavailable", "Hardware video decoding could not be loaded on this Mac.");
         return -2;
     }
     if (mv_ws_connect(&app.conn, &app.tgt) != 0) {
-        fprintf(stderr, "[blooddesk] failed to connect to %s:%u\n", app.tgt.host, (unsigned)app.tgt.port);
+        char emsg[256];
+        snprintf(emsg, sizeof(emsg), "Could not reach %s:%u (timed out after 10 s or refused).", app.tgt.host, (unsigned)app.tgt.port);
+        fprintf(stderr, "[blooddesk] %s\n", emsg);
+        mv_show_alert("Connection failed", emsg);
         return -3;
     }
 
@@ -1427,6 +1816,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     snprintf(title, sizeof(title), "BloodDesk · %s:%u (macOS VideoToolbox)", app.tgt.host, (unsigned)app.tgt.port);
     MvId nsTitle = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), title);
     ((fn_msg_v1)fSend)(win, fSel("setTitle:"), nsTitle);
+    ((fn_msg_vbool)fSend)(win, fSel("setReleasedWhenClosed:"), 0u);
     ((fn_msg_vbool)fSend)(win, fSel("setAcceptsMouseMovedEvents:"), 1u);
 
     MvId contentView = ((fn_msg0)fSend)(win, fSel("contentView"));
@@ -1447,6 +1837,8 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     void *cs = fCGCS();
     uint64_t last_seq = 0;
     uint64_t last_mods = 0;
+    int cmd_held = 0, cmd_sent_ctrl = 0, ctrl_held = 0, user_closed = 0;
+    uint8_t held_vks[256] = {0};
     double wheel_acc = 0.0;
     uint64_t last_ping_us = mv_now_us();
     int held_btns[3] = {0, 0, 0};
@@ -1455,7 +1847,11 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
 
     while (app.running) {
         void *pool = fPoolPush ? fPoolPush() : NULL;
-        if (!((fn_msg_bool)fSend)(win, fSel("isVisible"))) {
+        // Minimising or hiding (Cmd+H) must keep the session alive; only closing ends it.
+        if (!((fn_msg_bool)fSend)(win, fSel("isVisible")) &&
+            !((fn_msg_bool)fSend)(win, fSel("isMiniaturized")) &&
+            !((fn_msg_bool)fSend)(nsApp, fSel("isHidden"))) {
+            user_closed = 1;
             app.running = 0;
             if (pool && fPoolPop) fPoolPop(pool);
             break;
@@ -1481,7 +1877,9 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
             if (app.authed) {
                 if (etype == 5 || etype == 6 || etype == 7 || etype == 27) { // MouseMoved / Dragged
                     MvPoint pt = ((fn_msg_pt)fSend)(ev, fSel("locationInWindow"));
-                    mv_map_and_send_move(&app, pt, bnds);
+                    if (pt.x >= 0.0 && pt.y >= 0.0 && pt.x < bnds.size.w && pt.y < bnds.size.h) {
+                        mv_map_and_send_move(&app, pt, bnds);
+                    }
                 } else if (etype == 1 || etype == 2 || etype == 3 || etype == 4 || etype == 25 || etype == 26) {
                     int btn = (etype == 1 || etype == 2) ? 0 : ((etype == 3 || etype == 4) ? 1 : 2);
                     int down = (etype == 1 || etype == 3 || etype == 25) ? 1 : 0;
@@ -1491,10 +1889,14 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                     }
                     if (btn >= 0) {
                         MvPoint pt = ((fn_msg_pt)fSend)(ev, fSel("locationInWindow"));
-                        mv_map_and_send_move(&app, pt, bnds);
-                        held_btns[btn] = down;
-                        uint8_t mb[2] = { (uint8_t)btn, (uint8_t)down };
-                        mv_send_bdk(&app, MV_KIND_MOUSE_BUTTON, 0, mb, 2);
+                        int in_view = (pt.x >= 0.0 && pt.y >= 0.0 && pt.x < bnds.size.w && pt.y < bnds.size.h);
+                        // Ignore clicks on the title bar / window frame; still allow releasing held drag buttons.
+                        if ((down && in_view) || (!down && held_btns[btn])) {
+                            if (in_view) mv_map_and_send_move(&app, pt, bnds);
+                            held_btns[btn] = down;
+                            uint8_t mb[2] = { (uint8_t)btn, (uint8_t)down };
+                            mv_send_bdk(&app, MV_KIND_MOUSE_BUTTON, 0, mb, 2);
+                        }
                     }
                 } else if (etype == 22) { // ScrollWheel
                     double dy = ((fn_msg_f64)fSend)(ev, fSel("scrollingDeltaY"));
@@ -1518,47 +1920,77 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                     uint16_t kc = ((fn_msg_u16)fSend)(ev, fSel("keyCode"));
                     uint64_t mf = ((fn_msg_u64)fSend)(ev, fSel("modifierFlags"));
                     int is_down = (etype == 10);
-                    int has_cmd = (mf & (1ULL << 20)) != 0;
-                    int has_ctrl = (mf & (1ULL << 18)) != 0;
+                    int has_cmd = cmd_held || ((mf & (1ULL << 20)) != 0);
+                    int has_ctrl = ctrl_held || ((mf & (1ULL << 18)) != 0);
                     // F11 (103) or Ctrl+Cmd+F (3) toggles native macOS fullscreen
                     if (is_down && (kc == 103 || (kc == 3 && has_cmd && has_ctrl))) {
                         ((fn_msg_v1)fSend)(win, fSel("toggleFullScreen:"), NULL);
                         forward_to_app = 0;
-                    } else if (is_down && kc == 9 /* V */ && (has_cmd || has_ctrl)) {
-                        // Sync macOS clipboard to PC immediately before injecting Ctrl+V!
-                        mv_sync_pbpaste_to_host(&app);
-                        if (has_cmd) mv_send_key(&app, 0x5B, 0); // Release Win if Cmd was down
-                        if (!has_ctrl) mv_send_key(&app, 0x11, 1);
-                        mv_send_key(&app, 'V', 1); mv_send_key(&app, 'V', 0);
-                        if (!has_ctrl) mv_send_key(&app, 0x11, 0);
+                    } else if (is_down && has_cmd) {
+                        // Defer Cmd as Ctrl only when paired with another key (never sends lone Win tap / Start menu!).
+                        if (kc == 9 /* V */) mv_sync_pbpaste_to_host(&app);
+                        if (!cmd_sent_ctrl && !ctrl_held) {
+                            mv_send_key(&app, 0x11, 1);
+                            cmd_sent_ctrl = 1;
+                        }
+                        uint16_t vk = mv_mac_keycode_to_vk(kc);
+                        if (vk && vk != 0x5B) {
+                            held_vks[vk & 0xFFu] = 1;
+                            mv_send_key(&app, vk, 1);
+                        }
                         forward_to_app = 0;
                     } else {
+                        if (is_down && kc == 9 && has_ctrl) mv_sync_pbpaste_to_host(&app);
                         uint16_t vk = mv_mac_keycode_to_vk(kc);
-                        if (vk) { mv_send_key(&app, vk, is_down); forward_to_app = 0; }
+                        if (vk && vk != 0x5B) {
+                            held_vks[vk & 0xFFu] = (uint8_t)(is_down ? 1 : 0);
+                            mv_send_key(&app, vk, is_down);
+                            forward_to_app = 0;
+                        }
                     }
-                } else if (etype == 12) { // FlagsChanged (Shift/Ctrl/Option/Command)
+                } else if (etype == 12) { // FlagsChanged (Shift/Ctrl/L-Option/R-Option AltGr/Caps/Command)
                     uint64_t mf = ((fn_msg_u64)fSend)(ev, fSel("modifierFlags"));
-                    static const uint64_t masks[4] = { 1ULL<<17, 1ULL<<18, 1ULL<<19, 1ULL<<20 };
-                    static const uint16_t vks[4] = { 0x10, 0x11, 0x12, 0x5B };
+                    // Combine L/R Shift (0x06) and L/R Ctrl (0x2001) into VK_SHIFT/VK_CONTROL; keep L-Opt (0x20 -> Alt) and R-Opt (0x40 -> AltGr) distinct!
+                    static const uint64_t masks[4] = { 0x06u, 0x2001u, 0x20u, 0x40u };
+                    static const uint16_t vks[4]   = { 0x10,  0x11,    0x12,  0xA5  };
+                    int new_ctrl = (mf & (1ULL << 18)) != 0 || (mf & 0x2001u) != 0;
                     for (int m = 0; m < 4; m++) {
                         int was = (last_mods & masks[m]) != 0;
                         int now = (mf & masks[m]) != 0;
-                        if (was != now) mv_send_key(&app, vks[m], now);
+                        if (was != now) {
+                            if (vks[m] == 0x11 && !now && cmd_sent_ctrl) continue;
+                            mv_send_key(&app, vks[m], now);
+                            held_vks[vks[m] & 0xFFu] = (uint8_t)(now ? 1 : 0);
+                        }
                     }
+                    int was_caps = (last_mods & (1ULL << 16)) != 0;
+                    int now_caps = (mf & (1ULL << 16)) != 0;
+                    if (was_caps != now_caps) { mv_send_key(&app, 0x14, 1); mv_send_key(&app, 0x14, 0); }
+                    int now_cmd = (mf & (1ULL << 20)) != 0;
+                    if (cmd_held && !now_cmd) {
+                        if (cmd_sent_ctrl) {
+                            if (!new_ctrl) { mv_send_key(&app, 0x11, 0); held_vks[0x11] = 0; }
+                            cmd_sent_ctrl = 0;
+                        }
+                    }
+                    cmd_held = now_cmd;
+                    ctrl_held = new_ctrl;
                     last_mods = mf;
                 }
             }
             if (forward_to_app) ((fn_msg_v1)fSend)(nsApp, fSel("sendEvent:"), ev);
         }
 
-        // Release held modifiers/buttons if macOS app lost focus (Cmd+Tab / Mission Control)
+        // Release all held keys, modifiers, and buttons if macOS app lost focus (Cmd+Tab / Mission Control)
         if (!((fn_msg_bool)fSend)(win, fSel("isKeyWindow"))) {
-            if (last_mods) {
-                static const uint64_t masks[4] = { 1ULL<<17, 1ULL<<18, 1ULL<<19, 1ULL<<20 };
-                static const uint16_t vks[4] = { 0x10, 0x11, 0x12, 0x5B };
-                for (int m = 0; m < 4; m++) if (last_mods & masks[m]) mv_send_key(&app, vks[m], 0);
-                last_mods = 0;
+            for (int vk = 1; vk < 256; vk++) {
+                if (held_vks[vk]) {
+                    held_vks[vk] = 0;
+                    mv_send_key(&app, (uint16_t)vk, 0);
+                }
             }
+            if (cmd_sent_ctrl) { mv_send_key(&app, 0x11, 0); cmd_sent_ctrl = 0; }
+            cmd_held = 0; ctrl_held = 0; last_mods = 0;
             for (int b = 0; b < 3; b++) {
                 if (held_btns[b]) {
                     held_btns[b] = 0;
@@ -1608,6 +2040,11 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     mv_vt_close(&app.vt);
     free(app.vt.bgra);
     if (cs && fCGCSRel) fCGCSRel(cs);
+    if (!user_closed) {
+        const char *msg = app.status_msg[0] ? app.status_msg : (app.authed ? "The host closed the session." : "Authentication failed or host disconnected.");
+        mv_show_alert("Session ended", msg);
+        return 1;
+    }
     return 0;
 }
 

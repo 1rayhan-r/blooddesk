@@ -56,7 +56,7 @@ static int mg_pt_in_rect(MgPoint p, MgRect r) {
 
 static void mg_pbcopy_str(const char *s) {
     if (!s || !s[0]) return;
-    FILE *p = popen("/usr/bin/pbcopy", "w");
+    FILE *p = popen("LC_CTYPE=UTF-8 /usr/bin/pbcopy", "w");
     if (!p) return;
     fwrite(s, 1, strlen(s), p);
     pclose(p);
@@ -214,6 +214,19 @@ static void mg_launch_viewer(const char *self_exe, const char *target, const cha
     }
 }
 
+static pid_t g_mg_host_pid = -1;
+static int   g_mg_host_fd  = -1;
+
+static void mg_cleanup_atexit(void) {
+    mg_stop_child(&g_mg_host_pid, &g_mg_host_fd);
+}
+
+static void mg_sig_handler(int sig) {
+    (void)sig;
+    if (g_mg_host_pid > 0) kill(g_mg_host_pid, SIGTERM);
+    _exit(0);
+}
+
 int32_t bd_gui_run(int32_t auto_wan) {
     (void)auto_wan;
     void *libobjc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
@@ -284,8 +297,11 @@ int32_t bd_gui_run(int32_t auto_wan) {
     if (init_pool && fPoolPop) fPoolPop(init_pool);
 
     MgId rlMode = (kRunLoopDef && *kRunLoopDef) ? (MgId)*kRunLoopDef : mg_ns(&c, "kCFRunLoopDefaultMode");
-    pid_t host_pid = -1;
-    int host_fd = -1;
+    g_mg_host_pid = -1;
+    g_mg_host_fd = -1;
+    atexit(mg_cleanup_atexit);
+    signal(SIGTERM, mg_sig_handler);
+    signal(SIGINT, mg_sig_handler);
     char ipc_buf[8192] = {0};
     size_t ipc_len = 0;
     char cur_code[256] = {0};
@@ -295,16 +311,19 @@ int32_t bd_gui_run(int32_t auto_wan) {
 
     while (running) {
         void *pool = fPoolPush ? fPoolPush() : NULL;
-        if (!((mg_bool)c.fSend)(win, c.fSel("isVisible"))) {
+        // Minimising or hiding (Cmd+H) must keep the host running; only closing exits.
+        if (!((mg_bool)c.fSend)(win, c.fSel("isVisible")) &&
+            !((mg_bool)c.fSend)(win, c.fSel("isMiniaturized")) &&
+            !((mg_bool)c.fSend)(nsApp, c.fSel("isHidden"))) {
             running = 0;
             if (pool && fPoolPop) fPoolPop(pool);
             break;
         }
 
         // Poll host child stdout for BDK_GUI|id=...|pin=...|code=...
-        if (host_fd >= 0) {
+        if (g_mg_host_fd >= 0) {
             char tmp[512];
-            ssize_t r = read(host_fd, tmp, sizeof(tmp));
+            ssize_t r = read(g_mg_host_fd, tmp, sizeof(tmp));
             if (r > 0) {
                 size_t cp = (size_t)r;
                 if (ipc_len + cp >= sizeof(ipc_buf)) ipc_len = 0;
@@ -328,7 +347,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
                     ipc_len = 0;
                 }
             } else if (r == 0) {
-                mg_stop_child(&host_pid, &host_fd);
+                mg_stop_child(&g_mg_host_pid, &g_mg_host_fd);
                 mg_btn_set(&c, &host_btn, "Start Host", 0xD9143Au, 0xEF234Au);
                 ((mg_v1)c.fSend)(st_lbl, c.fSel("setStringValue:"), mg_ns(&c, "Stopped · Host exited (check macOS permissions)"));
                 ((mg_v1)c.fSend)(st_lbl, c.fSel("setTextColor:"), mg_rgb(&c, 0xEF234Au, 1.0));
@@ -349,8 +368,8 @@ int32_t bd_gui_run(int32_t auto_wan) {
             if (etype == 2 /* LeftMouseUp */) {
                 MgPoint pt = ((mg_pt)c.fSend)(ev, c.fSel("locationInWindow"));
                 if (mg_pt_in_rect(pt, host_btn.rc)) {
-                    if (host_pid > 0) {
-                        mg_stop_child(&host_pid, &host_fd);
+                    if (g_mg_host_pid > 0) {
+                        mg_stop_child(&g_mg_host_pid, &g_mg_host_fd);
                         cur_code[0] = '\0'; cur_id[0] = '\0'; cur_pin[0] = '\0';
                         mg_btn_set(&c, &host_btn, "Start Host", 0xD9143Au, 0xEF234Au);
                         mg_btn_set(&c, &copy_btn, "Copy Code", 0x1E2029u, 0x323644u);
@@ -359,7 +378,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
                         ((mg_v1)c.fSend)(code_lbl, c.fSel("setStringValue:"), mg_ns(&c, "Pair code: press Start Host"));
                         ((mg_v1)c.fSend)(st_lbl, c.fSel("setStringValue:"), mg_ns(&c, "Stopped · Needs Screen Recording + Accessibility"));
                         ((mg_v1)c.fSend)(st_lbl, c.fSel("setTextColor:"), mg_rgb(&c, 0x9CA3B2u, 1.0));
-                    } else if (mg_start_host(self_exe, &host_pid, &host_fd) == 0) {
+                    } else if (mg_start_host(self_exe, &g_mg_host_pid, &g_mg_host_fd) == 0) {
                         mg_btn_set(&c, &host_btn, "Stop Host", 0x2A151Bu, 0x9E1934u);
                         ((mg_v1)c.fSend)(st_lbl, c.fSel("setStringValue:"), mg_ns(&c, "Starting host..."));
                     }
@@ -406,7 +425,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
         if (pool && fPoolPop) fPoolPop(pool);
     }
 
-    mg_stop_child(&host_pid, &host_fd);
+    mg_stop_child(&g_mg_host_pid, &g_mg_host_fd);
     return 0;
 }
 #endif

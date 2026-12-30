@@ -771,12 +771,35 @@ int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
     return 0;
 }
 
-// ---- macOS Clipboard via pbcopy/pbpaste ----
-uint32_t bd_win_clipboard_seq(void) { return 0u; }
+// ---- macOS Clipboard via UTF-8 pbcopy/pbpaste + NSPasteboard changeCount ----
+static void *g_pb_send = NULL, *g_pb_cls = NULL, *g_pb_sel_gp = NULL, *g_pb_sel_cc = NULL;
+static int g_pb_init = 0;
+
+uint32_t bd_win_clipboard_seq(void) {
+    if (!g_pb_init) {
+        g_pb_init = 1;
+        void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+        void *ak = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
+        if (lo && ak) {
+            void *(*fCls)(const char *) = (void *(*)(const char *))dlsym(lo, "objc_getClass");
+            void *(*fSel)(const char *) = (void *(*)(const char *))dlsym(lo, "sel_registerName");
+            g_pb_send = dlsym(lo, "objc_msgSend");
+            if (fCls && fSel && g_pb_send) {
+                g_pb_cls = fCls("NSPasteboard");
+                g_pb_sel_gp = fSel("generalPasteboard");
+                g_pb_sel_cc = fSel("changeCount");
+            }
+        }
+    }
+    if (!g_pb_cls || !g_pb_sel_gp || !g_pb_sel_cc || !g_pb_send) return 0u;
+    void *pb = ((void *(*)(void *, void *))g_pb_send)(g_pb_cls, g_pb_sel_gp);
+    if (!pb) return 0u;
+    return (uint32_t)((long (*)(void *, void *))g_pb_send)(pb, g_pb_sel_cc);
+}
 
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return -1;
-    FILE *p = popen("/usr/bin/pbpaste 2>/dev/null", "r");
+    FILE *p = popen("LC_CTYPE=UTF-8 /usr/bin/pbpaste 2>/dev/null", "r");
     if (!p) return -1;
     size_t n = fread(dst, 1, dst_cap, p);
     pclose(p);
@@ -785,7 +808,7 @@ int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
 
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     if (!src) return -1;
-    FILE *p = popen("/usr/bin/pbcopy 2>/dev/null", "w");
+    FILE *p = popen("LC_CTYPE=UTF-8 /usr/bin/pbcopy 2>/dev/null", "w");
     if (!p) return -1;
     size_t n = fwrite(src, 1, len, p);
     pclose(p);
@@ -905,9 +928,9 @@ int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_
 int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h, int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
     (void)bitrate_bps;
     if (out_flags) *out_flags = 0;
-    if (!g_vt_sess || !rgba || !out_buf || !g_CVPBCreate || src_w != g_vt_w || src_h != g_vt_h) return -1;
+    if (!g_vt_sess || !rgba || !out_buf || !g_CVPBCreate || src_w < 64 || src_h < 64 || g_vt_w == 0 || g_vt_h == 0) return -1;
     // Skip encoding when frame is byte-identical to previous frame (0 KB/s idle desktop bandwidth).
-    size_t rgba_sz = (size_t)g_vt_w * (size_t)g_vt_h * 4u;
+    size_t rgba_sz = (size_t)src_w * (size_t)src_h * 4u;
     if (!force_key && g_vt_has_prev && g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz && memcmp(g_vt_prev_rgba, rgba, rgba_sz) == 0) {
         return 0;
     }
@@ -924,11 +947,27 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
     g_CVPBLock(pb, 0);
     uint8_t *dst = (uint8_t *)g_CVPBBase(pb);
     size_t bpr = g_CVPBStride(pb);
-    for (uint32_t y = 0; y < g_vt_h; y++) {
-        const uint8_t *s = rgba + (size_t)y * (size_t)g_vt_w * 4u;
-        uint8_t *d = dst + (size_t)y * bpr;
-        for (uint32_t x = 0; x < g_vt_w; x++) {
-            d[x*4] = s[x*4+2]; d[x*4+1] = s[x*4+1]; d[x*4+2] = s[x*4]; d[x*4+3] = 255u;
+    if (src_w == g_vt_w && src_h >= g_vt_h && src_h <= g_vt_h + 1) {
+        // Exact match or odd height (ignore last row without resampling).
+        for (uint32_t y = 0; y < g_vt_h; y++) {
+            const uint8_t *s = rgba + (size_t)y * (size_t)src_w * 4u;
+            uint8_t *d = dst + (size_t)y * bpr;
+            for (uint32_t x = 0; x < g_vt_w; x++) {
+                d[x*4] = s[x*4+2]; d[x*4+1] = s[x*4+1]; d[x*4+2] = s[x*4]; d[x*4+3] = 255u;
+            }
+        }
+    } else {
+        // Scale Smooth quality (e.g. half-res) or >4K screens down to encoder dimensions.
+        for (uint32_t y = 0; y < g_vt_h; y++) {
+            uint32_t sy = (uint32_t)(((uint64_t)y * (uint64_t)src_h) / (uint64_t)g_vt_h);
+            if (sy >= src_h) sy = src_h - 1;
+            const uint8_t *s = rgba + (size_t)sy * (size_t)src_w * 4u;
+            uint8_t *d = dst + (size_t)y * bpr;
+            for (uint32_t x = 0; x < g_vt_w; x++) {
+                uint32_t sx = (uint32_t)(((uint64_t)x * (uint64_t)src_w) / (uint64_t)g_vt_w);
+                if (sx >= src_w) sx = src_w - 1;
+                d[x*4] = s[sx*4+2]; d[x*4+1] = s[sx*4+1]; d[x*4+2] = s[sx*4]; d[x*4+3] = 255u;
+            }
         }
     }
     g_CVPBUnlock(pb, 0);

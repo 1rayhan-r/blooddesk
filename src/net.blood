@@ -1404,7 +1404,7 @@ priv fn handle_bloodhttp_request(
             return
         }
         let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
-        let body = "{\"version\":\"3.4.2\",\"status\":\"running\",\"busy\":$in_session,\"view_only\":${hctx.view_only},\"no_keyboard\":${hctx.no_keyboard},\"no_clipboard\":${hctx.no_clipboard},\"no_files\":${hctx.no_files},\"takeover\":${!hctx.no_takeover},\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let body = "{\"version\":\"3.4.3\",\"status\":\"running\",\"busy\":$in_session,\"view_only\":${hctx.view_only},\"no_keyboard\":${hctx.no_keyboard},\"no_clipboard\":${hctx.no_clipboard},\"no_files\":${hctx.no_files},\"takeover\":${!hctx.no_takeover},\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
         let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
         let _ = conn.send_all(std.bytes.of_str(r200).view_of())
         return
@@ -2308,7 +2308,7 @@ priv fn serve_ws_session(
                                             } else {
                                                 h264_w = compute_h264_w(full_w, full_h, q)
                                                 h264_h = compute_h264_h(full_w, full_h, q)
-                                                if rtc.active && rtc.is_hevc {
+                                                if rtc.ready && rtc.is_hevc {
                                                     h264_bitrate = if q == 2 { 2_500_000 } else { 4_000_000 }
                                                     h264_active = if rtc.is_hdr10 {
                                                         blooddesk.platform.DeskPlatform.hevc_init_hdr(h264_w, h264_h, target_fps, h264_bitrate)
@@ -2339,7 +2339,7 @@ priv fn serve_ws_session(
                                                 if quality != 0 {
                                                     h264_w = compute_h264_w(full_w, full_h, quality)
                                                     h264_h = compute_h264_h(full_w, full_h, quality)
-                                                    h264_active = if rtc.active && rtc.is_hevc {
+                                                    h264_active = if rtc.ready && rtc.is_hevc {
                                                         if rtc.is_hdr10 {
                                                             blooddesk.platform.DeskPlatform.hevc_init_hdr(h264_w, h264_h, target_fps, h264_bitrate)
                                                         } else {
@@ -2391,7 +2391,7 @@ priv fn serve_ws_session(
                                                         if quality != 0 {
                                                             h264_w = compute_h264_w(full_w, full_h, quality)
                                                             h264_h = compute_h264_h(full_w, full_h, quality)
-                                                            h264_active = if rtc.active && rtc.is_hevc {
+                                                            h264_active = if rtc.ready && rtc.is_hevc {
                                                                 if rtc.is_hdr10 {
                                                                     blooddesk.platform.DeskPlatform.hevc_init_hdr(h264_w, h264_h, target_fps, h264_bitrate)
                                                                 } else {
@@ -2428,7 +2428,6 @@ priv fn serve_ws_session(
                                             if allow_hdr && parsed_offer.has_hevc10 {
                                                 let hdr_br: u32 = if h264_bitrate > 5_000_000 { 5_000_000 } else { h264_bitrate }
                                                 if blooddesk.platform.DeskPlatform.hevc_init_hdr(h264_w, h264_h, target_fps, hdr_br) {
-                                                    h264_active = true
                                                     h264_bitrate = hdr_br
                                                     use_hevc = true
                                                     use_hdr10 = true
@@ -2437,17 +2436,12 @@ priv fn serve_ws_session(
                                             if !use_hevc && parsed_offer.has_hevc {
                                                 let hevc_br: u32 = if h264_bitrate > 4_000_000 { 4_000_000 } else { h264_bitrate }
                                                 if blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, hevc_br) {
-                                                    h264_active = true
                                                     h264_bitrate = hevc_br
                                                     use_hevc = true
                                                 }
                                             }
-                                            if !use_hevc {
-                                                if h264_bitrate > 5_500_000 { h264_bitrate = 5_500_000 }
-                                                if !h264_active {
-                                                    h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
-                                                }
-                                            }
+                                            // Keep H.264 active for WebSocket fallback until WebRTC ICE/DTLS actually reaches ready.
+                                            h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
                                             let cpref: blooddesk.webrtc.VideoCodecPref = if use_hdr10 {
                                                 .HevcHdr10
                                             } else if use_hevc {
@@ -2650,6 +2644,13 @@ priv fn serve_ws_session(
                 let was_ready = rtc.ready
                 rtc.on_udp_packet(udp_rx.view_of()[0..un.to_u64()], uip, upt)
                 if !was_ready && rtc.ready {
+                    if rtc.is_hevc && quality != 0 {
+                        h264_active = if rtc.is_hdr10 {
+                            blooddesk.platform.DeskPlatform.hevc_init_hdr(h264_w, h264_h, target_fps, h264_bitrate)
+                        } else {
+                            blooddesk.platform.DeskPlatform.hevc_init(h264_w, h264_h, target_fps, h264_bitrate)
+                        }
+                    }
                     force_h264_key = true
                     h264_since_key = 0
                 }

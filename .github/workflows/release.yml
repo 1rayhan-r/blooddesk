@@ -295,8 +295,8 @@ jobs:
       - name: Build Universal Standalone Viewer & Strict-Check Cocoa GUI
         run: |
           set -euo pipefail
-          clang -std=c11 -O2 -Wall -Wextra -Werror -arch arm64  -DBD_MAC_VIEWER_STANDALONE native/viewer_macos.c -lpthread -lm -o blooddesk-view-arm64
-          clang -std=c11 -O2 -Wall -Wextra -Werror -arch x86_64 -DBD_MAC_VIEWER_STANDALONE native/viewer_macos.c -lpthread -lm -o blooddesk-view-x86_64
+          clang -std=c11 -O2 -fblocks -Wall -Wextra -Werror -arch arm64  -DBD_MAC_VIEWER_STANDALONE native/viewer_macos.c -lpthread -lm -o blooddesk-view-arm64
+          clang -std=c11 -O2 -fblocks -Wall -Wextra -Werror -arch x86_64 -DBD_MAC_VIEWER_STANDALONE native/viewer_macos.c -lpthread -lm -o blooddesk-view-x86_64
           lipo -create blooddesk-view-arm64 blooddesk-view-x86_64 -output blooddesk-view-macos-universal
           codesign -s - --force blooddesk-view-macos-universal
           clang -std=c11 -O2 -Wall -Wextra -Werror -arch arm64  -c native/gui_macos.c -o /tmp/gui_macos_arm64.o
@@ -310,7 +310,7 @@ jobs:
         run: |
           set -euo pipefail
           for arch in arm64 x86_64; do
-            sed -i '' 's/-apple-macosx[0-9.]*/-apple-macosx12.0/g' "macos-ir/$arch/MANIFEST.txt"
+            sed -i '' -e 's/-apple-macosx[0-9.]*/-apple-macosx12.0/g' -e 's/^native-cflags: /native-cflags: -fblocks /' "macos-ir/$arch/MANIFEST.txt"
             (cd "macos-ir/$arch" && CC=clang sh bootstrap.sh)
           done
           lipo -create macos-ir/arm64/blood0 macos-ir/x86_64/blood0 -output blooddesk-macos-universal

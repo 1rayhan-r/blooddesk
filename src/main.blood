@@ -412,7 +412,7 @@ priv fn run_status_cli(as_json: bool) needs {
         }
     }
     if as_json {
-        let j = "{\"version\":\"3.4.2\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
+        let j = "{\"version\":\"3.4.3\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(j).view_of())?
     } else {
         let ansi = blooddesk.term.init()
