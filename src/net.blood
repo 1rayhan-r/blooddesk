@@ -1408,6 +1408,24 @@ priv fn arm_relay_standby(
 }
 
 /// Extracts a URL query parameter value from an HTTP request line (e.g. `POST /api/upload?name=a.bin&token=xyz HTTP/1.1`).
+/// True when a client-supplied file name ends in ".part" (case-insensitive).
+/// "<name>.part" is the temporary path of an upload in progress and is hidden
+/// from file listings, so it must never be accepted as a final name.
+pub fn upload_name_reserved(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    let n = b.len()
+    if n < 5u64 { return false }
+    if b[n - 5u64] != 0x2Eu8 { return false }
+    let w = std.bytes.of_str("part")
+    let i: u64 = 0
+    loop {
+        if i >= 4u64 { break }
+        if (b[n - 4u64 + i] | 0x20u8) != w[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
 pub fn extract_query_param(req_line: str, key: str) -> str {
     let sp1 = req_line.find(" ") catch { std.NotFound => return "" }
     let rest = req_line[(sp1 + 1)..req_line.len()]
@@ -1572,6 +1590,12 @@ priv fn try_start_active_upload(
     let fname = extract_query_param(req_line, "name")
     if fname.is_empty() {
         let r400 = blooddesk.web.build_http_response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing name\"}")
+        let _ = conn.send_all(std.bytes.of_str(r400).view_of())
+        conn.close()
+        return .None
+    }
+    if upload_name_reserved(fname) {
+        let r400 = blooddesk.web.build_http_response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"reserved name\"}")
         let _ = conn.send_all(std.bytes.of_str(r400).view_of())
         conn.close()
         return .None
@@ -1958,6 +1982,11 @@ priv fn handle_bloodhttp_request(
         let fname = extract_query_param(req_line, "name")
         if fname.is_empty() {
             let r400 = blooddesk.web.build_http_response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing name\"}")
+            let _ = conn.send_all(std.bytes.of_str(r400).view_of())
+            return
+        }
+        if upload_name_reserved(fname) {
+            let r400 = blooddesk.web.build_http_response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"reserved name\"}")
             let _ = conn.send_all(std.bytes.of_str(r400).view_of())
             return
         }

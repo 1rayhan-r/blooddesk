@@ -327,3 +327,16 @@ test "parse_upload_content_length and try_start_active_upload enforce bounds and
         assert (b3.to_str()?).starts_with("HTTP/1.1 413 ")
     }
 }
+
+test "upload_name_reserved rejects .part temp names case-insensitively (#86)" {
+    assert upload_name_reserved("archive.zip.part")
+    assert upload_name_reserved("archive.zip.PART")
+    assert upload_name_reserved("x.Part")
+    assert upload_name_reserved(".part")
+    assert !upload_name_reserved("archive.zip")
+    assert !upload_name_reserved("part")
+    assert !upload_name_reserved("archive.part.zip")
+    assert !upload_name_reserved("archive.zip.parts")
+    assert !upload_name_reserved("")
+    assert !upload_name_reserved("par")
+}
