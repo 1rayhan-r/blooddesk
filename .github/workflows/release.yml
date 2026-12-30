@@ -50,6 +50,8 @@ jobs:
         shell: bash
         env:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
+          BLOOD_NO_RELR: "1"
+          BLOOD_CPU: "x86-64-v2"
         run: |
           blood pkg update
           blood check --all-errors
@@ -172,6 +174,8 @@ jobs:
 
       - name: Check, Lint, Test & Build Windows x86_64
         shell: pwsh
+        env:
+          BLOOD_CPU: "x86-64-v2"
         run: |
           $ErrorActionPreference = "Stop"
           blood pkg update
@@ -354,6 +358,8 @@ jobs:
       - name: Link Universal BloodDesk.app, Package DMG & Smoke-Test
         env:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
+          BLOOD_NO_RELR: "1"
+          BLOOD_CPU: "x86-64-v2"
         run: |
           set -euo pipefail
           for arch in arm64 x86_64; do
