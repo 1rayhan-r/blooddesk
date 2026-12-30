@@ -807,10 +807,16 @@ static int mv_conn_write_all(MvConn *c, const uint8_t *buf, size_t len) {
         });
         dispatch_release(dd);
         long wait_rc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10000000000LL));
-        int ok = (wait_rc == 0) ? *rc_box : -1;
-        if (wait_rc == 0) free(rc_box);
-        dispatch_release(sem);
-        return ok;
+        if (wait_rc == 0) {
+            int ok = *rc_box;
+            free(rc_box);
+            dispatch_release(sem);
+            return ok;
+        }
+        // Leave rc_box and sem alive if the async send block is still pending so timeout never UAFs.
+        c->nw->closed = 1;
+        g_mvnw.fCancel(c->nw->nw_conn);
+        return -1;
     }
 #endif
     size_t off = 0;
@@ -1368,21 +1374,75 @@ static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
     return rc;
 }
 
+// Direct NSPasteboard UTF-8 clipboard (zero subprocess forks, skips password-manager concealed items, adapted from MIT vein).
+static int mv_pb_load(void **out_pb, void **out_nsstr, void *(**out_sel)(const char *), void **out_send, void *(**out_pp)(void), void (**out_pop)(void *)) {
+    void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    void *ak = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
+    if (!lo || !ak) return 0;
+    void *(*fCls)(const char *) = (void *(*)(const char *))dlsym(lo, "objc_getClass");
+    void *(*fSel)(const char *) = (void *(*)(const char *))dlsym(lo, "sel_registerName");
+    void *fSend = dlsym(lo, "objc_msgSend");
+    if (!fCls || !fSel || !fSend) return 0;
+    void *pbCls = fCls("NSPasteboard");
+    void *nsCls = fCls("NSString");
+    if (!pbCls || !nsCls) return 0;
+    void *pb = ((void *(*)(void *, void *))fSend)(pbCls, fSel("generalPasteboard"));
+    if (!pb) return 0;
+    *out_pb = pb; *out_nsstr = nsCls; *out_sel = fSel; *out_send = fSend;
+    *out_pp = (void *(*)(void))dlsym(lo, "objc_autoreleasePoolPush");
+    *out_pop = (void (*)(void *))dlsym(lo, "objc_autoreleasePoolPop");
+    return 1;
+}
+
 static void mv_pbcopy(const uint8_t *data, size_t len) {
     if (!data || len == 0 || len > 65536) return;
-    FILE *p = popen("LC_CTYPE=UTF-8 /usr/bin/pbcopy", "w");
-    if (!p) return;
-    fwrite(data, 1, len, p);
-    pclose(p);
+    void *pb = NULL, *nsCls = NULL, *fSend = NULL;
+    void *(*fSel)(const char *) = NULL;
+    void *(*fPP)(void) = NULL;
+    void (*fPop)(void *) = NULL;
+    if (!mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) return;
+    void *pool = fPP ? fPP() : NULL;
+    void *ptype = ((void *(*)(void *, void *, const char *))fSend)(nsCls, fSel("stringWithUTF8String:"), "public.utf8-plain-text");
+    void *ns = ((void *(*)(void *, void *))fSend)(nsCls, fSel("alloc"));
+    ns = ns ? ((void *(*)(void *, void *, const void *, unsigned long, unsigned long))fSend)(ns, fSel("initWithBytes:length:encoding:"), data, (unsigned long)len, 4UL) : NULL;
+    if (ptype && ns) {
+        ((long (*)(void *, void *))fSend)(pb, fSel("clearContents"));
+        ((uint8_t (*)(void *, void *, void *, void *))fSend)(pb, fSel("setString:forType:"), ns, ptype);
+    }
+    if (ns) ((void (*)(void *, void *))fSend)(ns, fSel("release"));
+    if (pool && fPop) fPop(pool);
 }
 
 static void mv_sync_pbpaste_to_host(MvApp *a) {
-    FILE *p = popen("LC_CTYPE=UTF-8 /usr/bin/pbpaste", "r");
-    if (!p) return;
-    uint8_t buf[65536];
-    size_t n = fread(buf, 1, sizeof(buf), p);
-    pclose(p);
-    if (n > 0) mv_send_bdk(a, MV_KIND_CLIPBOARD, 0, buf, n);
+    void *pb = NULL, *nsCls = NULL, *fSend = NULL;
+    void *(*fSel)(const char *) = NULL;
+    void *(*fPP)(void) = NULL;
+    void (*fPop)(void *) = NULL;
+    if (!mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) return;
+    void *pool = fPP ? fPP() : NULL;
+    void *types = ((void *(*)(void *, void *))fSend)(pb, fSel("types"));
+    int concealed = 0;
+    if (types) {
+        unsigned long cnt = ((unsigned long (*)(void *, void *))fSend)(types, fSel("count"));
+        for (unsigned long i = 0; i < cnt; i++) {
+            void *t = ((void *(*)(void *, void *, unsigned long))fSend)(types, fSel("objectAtIndex:"), i);
+            const char *u = t ? ((const char *(*)(void *, void *))fSend)(t, fSel("UTF8String")) : NULL;
+            if (u && (strcmp(u, "org.nspasteboard.ConcealedType") == 0 || strcmp(u, "org.nspasteboard.TransientType") == 0)) { concealed = 1; break; }
+        }
+    }
+    if (!concealed) {
+        void *ptype = ((void *(*)(void *, void *, const char *))fSend)(nsCls, fSel("stringWithUTF8String:"), "public.utf8-plain-text");
+        void *ns = ptype ? ((void *(*)(void *, void *, void *))fSend)(pb, fSel("stringForType:"), ptype) : NULL;
+        const char *u = ns ? ((const char *(*)(void *, void *))fSend)(ns, fSel("UTF8String")) : NULL;
+        if (u) {
+            size_t n = strlen(u);
+            if (n > 0) {
+                if (n > 65536) n = 65536;
+                mv_send_bdk(a, MV_KIND_CLIPBOARD, 0, (const uint8_t *)u, n);
+            }
+        }
+    }
+    if (pool && fPop) fPop(pool);
 }
 
 static void mv_auth_proof(const uint8_t nonce[32], const uint8_t *sec, size_t slen, uint8_t out[32]) {

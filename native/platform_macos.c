@@ -771,48 +771,92 @@ int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
     return 0;
 }
 
-// ---- macOS Clipboard via UTF-8 pbcopy/pbpaste + NSPasteboard changeCount ----
-static void *g_pb_send = NULL, *g_pb_cls = NULL, *g_pb_sel_gp = NULL, *g_pb_sel_cc = NULL;
+// ---- macOS Clipboard via direct NSPasteboard UTF-8 (concealed password-manager blocking, adapted from MIT vein) ----
+static void *g_pb_send = NULL, *g_pb_cls = NULL, *g_pb_nsstr_cls = NULL;
+static void *(*g_pb_sel)(const char *) = NULL;
+static void *(*g_pb_pool_push)(void) = NULL;
+static void (*g_pb_pool_pop)(void *) = NULL;
+static void *g_pb_sel_gp = NULL, *g_pb_sel_cc = NULL;
 static int g_pb_init = 0;
 
-uint32_t bd_win_clipboard_seq(void) {
+static int mac_pb_ensure(void) {
     if (!g_pb_init) {
         g_pb_init = 1;
         void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
         void *ak = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
         if (lo && ak) {
             void *(*fCls)(const char *) = (void *(*)(const char *))dlsym(lo, "objc_getClass");
-            void *(*fSel)(const char *) = (void *(*)(const char *))dlsym(lo, "sel_registerName");
+            g_pb_sel = (void *(*)(const char *))dlsym(lo, "sel_registerName");
             g_pb_send = dlsym(lo, "objc_msgSend");
-            if (fCls && fSel && g_pb_send) {
+            g_pb_pool_push = (void *(*)(void))dlsym(lo, "objc_autoreleasePoolPush");
+            g_pb_pool_pop = (void (*)(void *))dlsym(lo, "objc_autoreleasePoolPop");
+            if (fCls && g_pb_sel && g_pb_send) {
                 g_pb_cls = fCls("NSPasteboard");
-                g_pb_sel_gp = fSel("generalPasteboard");
-                g_pb_sel_cc = fSel("changeCount");
+                g_pb_nsstr_cls = fCls("NSString");
+                g_pb_sel_gp = g_pb_sel("generalPasteboard");
+                g_pb_sel_cc = g_pb_sel("changeCount");
             }
         }
     }
-    if (!g_pb_cls || !g_pb_sel_gp || !g_pb_sel_cc || !g_pb_send) return 0u;
+    return (g_pb_cls && g_pb_nsstr_cls && g_pb_sel && g_pb_sel_gp && g_pb_sel_cc && g_pb_send);
+}
+
+uint32_t bd_win_clipboard_seq(void) {
+    if (!mac_pb_ensure()) return 0u;
     void *pb = ((void *(*)(void *, void *))g_pb_send)(g_pb_cls, g_pb_sel_gp);
     if (!pb) return 0u;
     return (uint32_t)((long (*)(void *, void *))g_pb_send)(pb, g_pb_sel_cc);
 }
 
+static int mac_pb_is_concealed(void *pb) {
+    void *types = ((void *(*)(void *, void *))g_pb_send)(pb, g_pb_sel("types"));
+    if (!types) return 0;
+    unsigned long cnt = ((unsigned long (*)(void *, void *))g_pb_send)(types, g_pb_sel("count"));
+    for (unsigned long i = 0; i < cnt; i++) {
+        void *ns = ((void *(*)(void *, void *, unsigned long))g_pb_send)(types, g_pb_sel("objectAtIndex:"), i);
+        const char *u = ns ? ((const char *(*)(void *, void *))g_pb_send)(ns, g_pb_sel("UTF8String")) : NULL;
+        if (u && (strcmp(u, "org.nspasteboard.ConcealedType") == 0 || strcmp(u, "org.nspasteboard.TransientType") == 0)) return 1;
+    }
+    return 0;
+}
+
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return -1;
-    FILE *p = popen("LC_CTYPE=UTF-8 /usr/bin/pbpaste 2>/dev/null", "r");
-    if (!p) return -1;
-    size_t n = fread(dst, 1, dst_cap, p);
-    pclose(p);
-    return (int32_t)n;
+    if (!mac_pb_ensure()) return -1;
+    void *pool = g_pb_pool_push ? g_pb_pool_push() : NULL;
+    int32_t out = 0;
+    void *pb = ((void *(*)(void *, void *))g_pb_send)(g_pb_cls, g_pb_sel_gp);
+    if (pb && !mac_pb_is_concealed(pb)) {
+        void *ptype = ((void *(*)(void *, void *, const char *))g_pb_send)(g_pb_nsstr_cls, g_pb_sel("stringWithUTF8String:"), "public.utf8-plain-text");
+        void *ns = ptype ? ((void *(*)(void *, void *, void *))g_pb_send)(pb, g_pb_sel("stringForType:"), ptype) : NULL;
+        const char *u = ns ? ((const char *(*)(void *, void *))g_pb_send)(ns, g_pb_sel("UTF8String")) : NULL;
+        if (u) {
+            size_t len = strlen(u);
+            if (len > dst_cap) len = dst_cap;
+            memcpy(dst, u, len);
+            out = (int32_t)len;
+        }
+    }
+    if (pool && g_pb_pool_pop) g_pb_pool_pop(pool);
+    return out;
 }
 
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
-    if (!src) return -1;
-    FILE *p = popen("LC_CTYPE=UTF-8 /usr/bin/pbcopy 2>/dev/null", "w");
-    if (!p) return -1;
-    size_t n = fwrite(src, 1, len, p);
-    pclose(p);
-    return n == len ? 0 : -2;
+    if (!src || !mac_pb_ensure()) return -1;
+    void *pool = g_pb_pool_push ? g_pb_pool_push() : NULL;
+    int32_t rc = -2;
+    void *pb = ((void *(*)(void *, void *))g_pb_send)(g_pb_cls, g_pb_sel_gp);
+    void *ptype = ((void *(*)(void *, void *, const char *))g_pb_send)(g_pb_nsstr_cls, g_pb_sel("stringWithUTF8String:"), "public.utf8-plain-text");
+    void *ns = ((void *(*)(void *, void *))g_pb_send)(g_pb_nsstr_cls, g_pb_sel("alloc"));
+    ns = ns ? ((void *(*)(void *, void *, const void *, unsigned long, unsigned long))g_pb_send)(ns, g_pb_sel("initWithBytes:length:encoding:"), src, (unsigned long)len, 4UL /* NSUTF8StringEncoding */) : NULL;
+    if (pb && ptype && ns) {
+        ((long (*)(void *, void *))g_pb_send)(pb, g_pb_sel("clearContents"));
+        uint8_t ok = ((uint8_t (*)(void *, void *, void *, void *))g_pb_send)(pb, g_pb_sel("setString:forType:"), ns, ptype);
+        rc = ok ? 0 : -2;
+    }
+    if (ns) ((void (*)(void *, void *))g_pb_send)(ns, g_pb_sel("release"));
+    if (pool && g_pb_pool_pop) g_pb_pool_pop(pool);
+    return rc;
 }
 
 // ---- Apple Silicon VideoToolbox Hardware H.264 / H.265 / HDR10 Main10 Encoder ----
