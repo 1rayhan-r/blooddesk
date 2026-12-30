@@ -221,3 +221,22 @@ test "GET /api/status requires bearer token instead of Host loopback header" {
         assert resp3.contains("\"device_id\":\"482 917 304\"")
     }
 }
+
+test "parse_relay_list splits comma-separated failover relays cleanly" {
+    let list = parse_relay_list(" eu.example:21116 , ,us.example:21116,127.0.0.1:21117 ")
+    assert list.len() == 3
+    assert list[0] == "eu.example:21116"
+    assert list[1] == "us.example:21116"
+    assert list[2] == "127.0.0.1:21117"
+    assert parse_relay_list(" , ").len() == 0
+}
+
+test "relay_auth_allowed enforces constant-time shared key digest when configured" {
+    let good = relay_key_digest("s3cr3t-relay")
+    let bad = relay_key_digest("wrong-relay")
+    assert relay_auth_allowed("", .RendezvousRegister, [])
+    assert relay_auth_allowed("s3cr3t-relay", .AuthProof, good)
+    assert !relay_auth_allowed("s3cr3t-relay", .AuthProof, bad)
+    assert !relay_auth_allowed("s3cr3t-relay", .AuthProof, [])
+    assert !relay_auth_allowed("s3cr3t-relay", .RendezvousRegister, good)
+}

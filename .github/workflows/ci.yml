@@ -13,10 +13,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.26
+      - name: Install Blood 0.0.28
         run: |
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
-          sh install.sh --version 0.0.26
+          sh install.sh --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
@@ -40,6 +40,8 @@ jobs:
           ./blooddesk info
           ./blooddesk status --json
           ./blooddesk bench
+          cc -O2 -Wall -Wextra scripts/test_file_nofollow.c native/platform_posix.c -ldl -lm -lpthread -o /tmp/test_file_nofollow
+          TMPH="$(mktemp -d)" && HOME="$TMPH" /tmp/test_file_nofollow && rm -rf "$TMPH" /tmp/test_file_nofollow
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libx11-6
           xvfb-run -a env BLOODDESK_GUI_AUTOTEST=1 ./blooddesk ui
 
@@ -49,12 +51,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.26
+      - name: Install Blood 0.0.28
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           Invoke-WebRequest -UseBasicParsing -MaximumRetryCount 5 -RetryIntervalSec 3 -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile install.ps1
-          ./install.ps1 -Version 0.0.26
+          ./install.ps1 -Version 0.0.28
           echo "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" --version
 
@@ -72,6 +74,12 @@ jobs:
           ./blooddesk-cli.exe status --json
           ./blooddesk.exe info
           ./blooddesk.exe bench
+          $tmpH = Join-Path $env:TEMP ("bdk-nofollow-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $tmpH | Out-Null
+          clang -O2 -D_CRT_SECURE_NO_WARNINGS scripts/test_file_nofollow.c native/platform_win32.c -luser32 -lgdi32 -ld3d11 -ldxgi -ldxguid -lws2_32 -lbcrypt -lwinmm -ladvapi32 -lole32 -lshell32 -lwtsapi32 -lwinhttp -o (Join-Path $tmpH "t.exe")
+          $prevHome = $env:USERPROFILE; $env:USERPROFILE = $tmpH
+          try { & (Join-Path $tmpH "t.exe"); if ($LASTEXITCODE -ne 0) { throw "test_file_nofollow failed ($LASTEXITCODE)" } }
+          finally { $env:USERPROFILE = $prevHome; Remove-Item -Recurse -Force $tmpH -ErrorAction SilentlyContinue }
 
   emit-macos-ir:
     name: Emit macOS Universal LLVM IR (arm64 + x86_64)
@@ -79,10 +87,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.26
+      - name: Install Blood 0.0.28
         run: |
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
-          sh install.sh --version 0.0.26
+          sh install.sh --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
@@ -236,6 +244,8 @@ jobs:
           ./BloodDesk.app/Contents/MacOS/BloodDesk info
           ./BloodDesk.app/Contents/MacOS/BloodDesk status --json
           ./BloodDesk.app/Contents/MacOS/BloodDesk view __selftest__
+          clang -std=c11 -O2 -Wall -Wextra scripts/test_file_nofollow.c native/platform_macos.c -lpthread -lm -o /tmp/test_file_nofollow_mac
+          TMPH="$(mktemp -d)" && HOME="$TMPH" /tmp/test_file_nofollow_mac && rm -rf "$TMPH" /tmp/test_file_nofollow_mac
           env BLOODDESK_GUI_AUTOTEST=1 ./BloodDesk.app/Contents/MacOS/BloodDesk ui
 
   android-test-and-build:

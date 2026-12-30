@@ -215,6 +215,7 @@ priv struct PendingCtrl {
     pub fd: std.os.Fd
     pub buf: std.bytes.Bytes
     pub deadline_ns: u64
+    pub authed: bool
 }
 
 priv struct ActiveBridge {
@@ -272,12 +273,49 @@ pub fn resolve_socket_addr(raw: str) -> Option<std.sys.SocketAddr> needs { blood
     }
 }
 
+/// Splits a comma-separated `--relay` list (e.g. `eu.ex:21116, us.ex:21116`), trimming whitespace and skipping blanks.
+pub fn parse_relay_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Derives the 32-byte shared-secret digest sent over `.AuthProof` when `--relay-key` is configured.
+pub fn relay_key_digest(key: str) -> [u8; 32] {
+    let msg = std.bytes.Bytes.with_capacity(key.len() + 20)
+    msg.push_str("BDK-RELAY-KEY-V1:")
+    msg.push_str(key)
+    std.crypto.sha256(msg.view_of())
+}
+
+/// Returns true if the control packet satisfies the relay's optional `--relay-key` gate (constant-time digest match).
+pub fn relay_auth_allowed(expected_key: str, kind: blooddesk.proto.PacketKind, payload: [u8]) -> bool {
+    if expected_key.is_empty() { return true }
+    if !(kind is .AuthProof) || payload.len != 32 { return false }
+    let want = relay_key_digest(expected_key)
+    blooddesk.crypto.ct_eq_bytes(payload, want)
+}
+
+priv fn send_relay_auth(fd: std.os.Fd, relay_key: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if relay_key.is_empty() { return true }
+    let digest = relay_key_digest(relay_key)
+    send_bdk_quiet(fd, .AuthProof, 0, 0, digest)
+}
+
 /// Runs the unified Rendezvous + Multi-Session Non-Blocking Relay TCP server (`max_requests == 0` serves forever).
 /// All incoming control connections are read incrementally non-blockingly with a 2 s deadline so one idle/half-open
-/// client never blocks other peers or active relay bridges.
+/// client never blocks other peers or active relay bridges. When `relay_key` is non-empty, non-Ping packets require
+/// a matching `.AuthProof` digest first (constant-time comparison).
 pub fn serve_rendezvous(
     port: u16,
     max_requests: u64,
+    relay_key: str,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let addr = std.sys.SocketAddr.unspecified(port)
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
@@ -285,7 +323,8 @@ pub fn serve_rendezvous(
     let _ = set_nb(listener, true)
 
     let dir = blooddesk.session.RendezvousDirectory.new()
-    std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk-server] Unified Rendezvous+Relay (multi-session) listening on 0.0.0.0:$port\n").view_of())?
+    let auth_tag = if relay_key.is_empty() { "open" } else { "key-required" }
+    std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk-server] Unified Rendezvous+Relay (multi-session, auth=$auth_tag) listening on 0.0.0.0:$port\n").view_of())?
 
     let handled: u64 = 0
     let reply = std.bytes.Bytes.with_capacity(4096)
@@ -312,6 +351,7 @@ pub fn serve_rendezvous(
                             fd: move client
                             buf: std.bytes.Bytes.with_capacity(128)
                             deadline_ns: now_ns + RELAY_CTRL_DEADLINE_NS
+                            authed: relay_key.is_empty()
                         })
                     } else {
                         std.sys.Net.close_quiet(move client)
@@ -371,10 +411,27 @@ pub fn serve_rendezvous(
                     continue
                 }
 
-                // Complete BDK1 packet received! Dispatch immediately.
+                // Complete BDK1 packet received! Enforce optional --relay-key before dispatching.
                 progressed = true
                 let _ = dir.evict_stale(now_ns)
                 let pl = pc.buf.view_of()[blooddesk.proto.HEADER_LEN..need_total]
+                if !pc.authed {
+                    if hdr.kind is .AuthProof && relay_auth_allowed(relay_key, hdr.kind, pl) {
+                        pc.authed = true
+                        let rest = std.bytes.Bytes.with_capacity(pc.buf.len() - need_total)
+                        if need_total < pc.buf.len() {
+                            rest.push_bytes(pc.buf.view_of()[need_total..pc.buf.len()])
+                        }
+                        pc.buf = move rest
+                        ctrl_pending.push(move pc)
+                        continue
+                    } else if !(hdr.kind is .Ping) {
+                        let _ = send_bdk_quiet(pc.fd, .AuthReject, 0, hdr.seq, [])
+                        std.sys.Net.close_quiet(move pc.fd)
+                        handled += 1
+                        continue
+                    }
+                }
                 if hdr.kind is .RelayReady && pl.len >= 8 {
                     let tok = blooddesk.proto.read_u64_le(pl, 0) catch {
                         blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => 0
@@ -526,6 +583,7 @@ pub fn serve_rendezvous(
 pub fn probe_peer(
     server_addr: str,
     target_device_id: u32,
+    relay_key: str,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, blooddesk.platform.DeskPlatform } fails {
     std.sys.IoError,
     std.os.Errno,
@@ -548,6 +606,10 @@ pub fn probe_peer(
     let sig_ok = blooddesk.crypto.verify_peer_signature(ident.pubkey, lookup_pl.view_of(), sig)
 
     let t0 = std.perf.now_ns()
+    if !send_relay_auth(fd, relay_key) {
+        std.sys.Stdio.eprintln("[blooddesk] Failed to send relay auth")
+        return
+    }
     send_bdk_packet(fd, .RendezvousLookup, 0, 1, lookup_pl.view_of())?
     let rx = std.bytes.Bytes.with_capacity(512)
     let resp = recv_bdk_packet(fd, mut rx)?
@@ -589,6 +651,7 @@ pub struct HostConfig {
     pub pubkey_hex: str
     pub public_host: str
     pub relay_addr: str
+    pub relay_key: str
     pub gui_ipc: bool
     pub allow_hdr: bool
     pub view_only: bool
@@ -815,6 +878,7 @@ pub fn run_host(cfg: HostConfig) needs {
     let pubkey_hex = cfg.pubkey_hex
     let public_host = cfg.public_host
     let relay_addr = cfg.relay_addr
+    let relay_key = cfg.relay_key
     let gui_ipc = cfg.gui_ipc
     let allow_hdr = cfg.allow_hdr
     let view_only = cfg.view_only
@@ -993,12 +1057,18 @@ pub fn run_host(cfg: HostConfig) needs {
         no_takeover
     }
 
-    // Optional self-hosted relay standby (active ONLY when `--relay <host:port>` is passed; resolves IP & hostnames!).
-    let relay_sock_addr: Option<std.sys.SocketAddr> = if has_relay {
-        resolve_socket_addr(relay_addr)
-    } else {
-        .None
+    // Optional multi-relay standby with automatic failover (`--relay a:21116,b:21116`; resolves IP & hostnames!).
+    let relay_addrs: Vec<std.sys.SocketAddr> = []
+    if has_relay {
+        let rlist = parse_relay_list(relay_addr)
+        for ri in 0..rlist.len() {
+            match resolve_socket_addr(rlist[ri]) {
+                .Some(rsa) => relay_addrs.push(rsa)
+                .None => {}
+            }
+        }
     }
+    let relay_idx: u64 = 0
     let relay_standby: Option<std.os.Fd> = .None
     defer {
         match move relay_standby {
@@ -1025,15 +1095,20 @@ pub fn run_host(cfg: HostConfig) needs {
         let now_ns = std.perf.now_ns()
         let progressed = false
 
-        // 1. Maintain optional relay standby connection when `--relay` is configured.
-        if relay_sock_addr is .Some(rsa) {
+        // 1. Maintain optional relay standby connection with round-robin failover across configured relays.
+        if relay_addrs.len() > 0 {
             relay_standby = match move relay_standby {
                 .Some(existing) => .Some(move existing)
                 .None => {
                     if last_relay_arm_ns == 0 || (now_ns > last_relay_arm_ns && (now_ns - last_relay_arm_ns) >= 3_000_000_000) {
                         last_relay_arm_ns = now_ns
-                        register_with_relay(rsa, device_id, lan_text, port, pubkey_hex)
-                        arm_relay_standby(rsa, device_id)
+                        let rsa = relay_addrs[relay_idx % relay_addrs.len()]
+                        register_with_relay(rsa, device_id, lan_text, port, pubkey_hex, relay_key)
+                        let armed = arm_relay_standby(rsa, device_id, relay_key)
+                        if armed is .None && relay_addrs.len() > 1 {
+                            relay_idx = (relay_idx + 1) % relay_addrs.len()
+                        }
+                        move armed
                     } else {
                         .None
                     }
@@ -1057,6 +1132,9 @@ pub fn run_host(cfg: HostConfig) needs {
                             } else if n == 0 {
                                 std.sys.Net.close_quiet(move rfd)
                                 relay_standby = .None
+                                if relay_addrs.len() > 1 {
+                                    relay_idx = (relay_idx + 1) % relay_addrs.len()
+                                }
                             } else {
                                 relay_standby = .Some(move rfd)
                             }
@@ -1067,6 +1145,9 @@ pub fn run_host(cfg: HostConfig) needs {
                             } else {
                                 std.sys.Net.close_quiet(move rfd)
                                 relay_standby = .None
+                                if relay_addrs.len() > 1 {
+                                    relay_idx = (relay_idx + 1) % relay_addrs.len()
+                                }
                             }
                         }
                     }
@@ -1180,10 +1261,15 @@ priv fn register_with_relay(
     lan_host: str,
     port: u16,
     pubkey_hex: str,
+    relay_key: str,
 ) needs { std.sys.Net, std.sys.Clock } {
     let fd_r = try std.sys.Net.connect(relay_sa, .None)
     match move fd_r {
         .Ok(fd) => {
+            if !send_relay_auth(fd, relay_key) {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
             let reg_pl = std.bytes.Bytes.with_capacity(96)
             blooddesk.proto.encode_peer_reg(mut reg_pl, blooddesk.proto.PeerRegistration {
                 device_id
@@ -1206,10 +1292,15 @@ priv fn register_with_relay(
 priv fn arm_relay_standby(
     relay_sa: std.sys.SocketAddr,
     device_id: u32,
+    relay_key: str,
 ) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
     let fd_r = try std.sys.Net.connect(relay_sa, .None)
     match move fd_r {
         .Ok(fd) => {
+            if !send_relay_auth(fd, relay_key) {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
             let tok_pl = std.bytes.Bytes.with_capacity(8)
             tok_pl.push_u64_le(device_id.to_u64())
             if !send_bdk_quiet(fd, .RelayReady, 0, 1, tok_pl.view_of()) {
@@ -1402,7 +1493,7 @@ priv fn handle_bloodhttp_request(
 
     if req_line.starts_with("GET /api/status") {
         let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
-        let body = "{\"version\":\"3.4.5\",\"status\":\"running\",\"busy\":$in_session,\"view_only\":${hctx.view_only},\"no_keyboard\":${hctx.no_keyboard},\"no_clipboard\":${hctx.no_clipboard},\"no_files\":${hctx.no_files},\"takeover\":${!hctx.no_takeover},\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let body = "{\"version\":\"${blooddesk.term.VERSION}\",\"status\":\"running\",\"busy\":$in_session,\"view_only\":${hctx.view_only},\"no_keyboard\":${hctx.no_keyboard},\"no_clipboard\":${hctx.no_clipboard},\"no_files\":${hctx.no_files},\"takeover\":${!hctx.no_takeover},\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
         let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
         let _ = conn.send_all(std.bytes.of_str(r200).view_of())
         return

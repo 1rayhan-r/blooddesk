@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <io.h>
+#include <fcntl.h>
 
 // ---- Persistent GDI fallback state ----
 static HDC     g_mem_dc   = NULL;
@@ -1163,7 +1165,7 @@ static int resolve_existing_download_win(const uint8_t *name, size_t name_len, w
     if (h == INVALID_HANDLE_VALUE) return 0;
     int found = 0;
     do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) continue;
         if (fd.cFileName[0] == L'.') continue;
         char utf8[780];
         int ulen = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, utf8, (int)sizeof(utf8), NULL, NULL);
@@ -1207,6 +1209,38 @@ static uint64_t g_wr_pos = 0;
 
 static int win_is_disk_full(int err_no, DWORD win_err) {
     return err_no == ENOSPC || win_err == ERROR_DISK_FULL || win_err == ERROR_HANDLE_DISK_FULL;
+}
+
+// Opens a regular disk file without following symlinks/junctions; truncates after handle verification to avoid touching targets.
+static FILE *win_open_regular_nofollow(const wchar_t *path, int for_write, int truncate, const char *stdio_mode) {
+    DWORD access = for_write ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+    DWORD share = for_write ? FILE_SHARE_READ : (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    DWORD disp = for_write ? OPEN_ALWAYS : OPEN_EXISTING;
+    HANDLE h = CreateFileW(path, access, share, NULL, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    if (!GetFileInformationByHandle(h, &bhfi)
+        || (bhfi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+        || GetFileType(h) != FILE_TYPE_DISK) {
+        CloseHandle(h);
+        errno = EACCES;
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    if (for_write && truncate) {
+        LARGE_INTEGER z; z.QuadPart = 0;
+        if (!SetFilePointerEx(h, z, NULL, FILE_BEGIN) || !SetEndOfFile(h)) {
+            DWORD we = GetLastError();
+            CloseHandle(h);
+            SetLastError(we);
+            return NULL;
+        }
+    }
+    int fd = _open_osfhandle((intptr_t)h, for_write ? _O_BINARY : (_O_RDONLY | _O_BINARY));
+    if (fd < 0) { CloseHandle(h); return NULL; }
+    FILE *fp = _fdopen(fd, stdio_mode);
+    if (!fp) _close(fd);
+    return fp;
 }
 
 static void win_wr_abort(void) {
@@ -1272,11 +1306,15 @@ int32_t bd_win_file_write_chunk(
 
     if (!g_wr_f || offset == 0 || wcscmp(full, g_wr_path) != 0) {
         win_wr_abort();
-        _snwprintf(g_wr_tmp, MAX_PATH + 16, L"%ls.part", full);
+        int nw = _snwprintf(g_wr_tmp, MAX_PATH + 16, L"%ls.part", full);
+        if (nw <= 0 || (size_t)nw >= MAX_PATH + 16) {
+            g_wr_tmp[0] = L'\0';
+            g_wr_path[0] = L'\0';
+            return -2;
+        }
         errno = 0;
         SetLastError(0);
-        g_wr_f = _wfopen(g_wr_tmp, offset == 0 ? L"wb" : L"r+b");
-        if (!g_wr_f && offset > 0) g_wr_f = _wfopen(g_wr_tmp, L"wb");
+        g_wr_f = win_open_regular_nofollow(g_wr_tmp, 1, offset == 0, offset == 0 ? "wb" : "r+b");
         if (!g_wr_f) {
             int e = errno; DWORD we = GetLastError();
             g_wr_tmp[0] = L'\0';
@@ -1309,7 +1347,7 @@ int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
     if (!resolve_existing_download_win(name, name_len, full, MAX_PATH)) return -1;
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(full, GetFileExInfoStandard, &fad)) return -1;
-    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return -1;
+    if ((fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) return -1;
     return (int64_t)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
 }
 
@@ -1325,7 +1363,7 @@ int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
     if (h == INVALID_HANDLE_VALUE) return 0;
     size_t pos = 0;
     do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) continue;
         if (fd.cFileName[0] == L'.') continue;
         char utf8[780];
         int ulen = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, utf8, (int)sizeof(utf8), NULL, NULL);
@@ -1361,14 +1399,14 @@ int32_t bd_win_file_read_chunk(
     if (!resolve_existing_download_win(name, name_len, full, MAX_PATH)) return -1;
     if (!g_rd_f || wcscmp(full, g_rd_path) != 0) {
         if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; }
-        g_rd_f = _wfopen(full, L"rb");
+        g_rd_f = win_open_regular_nofollow(full, 0, 0, "rb");
         if (!g_rd_f) { g_rd_path[0] = L'\0'; return -2; }
         setvbuf(g_rd_f, NULL, _IOFBF, 1024 * 1024);
         wcscpy(g_rd_path, full);
         g_rd_pos = 0;
     }
     if (offset != g_rd_pos) {
-        if (_fseeki64(g_rd_f, (long long)offset, SEEK_SET) != 0) { fclose(g_rd_f); g_rd_f = NULL; return -3; }
+        if (_fseeki64(g_rd_f, (long long)offset, SEEK_SET) != 0) { fclose(g_rd_f); g_rd_f = NULL; g_rd_path[0] = L'\0'; g_rd_pos = 0; return -3; }
         g_rd_pos = offset;
     }
     size_t rd = fread(out_buf, 1, out_cap, g_rd_f);

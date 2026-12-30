@@ -244,7 +244,7 @@ static int posix_is_disk_full(int e) {
 }
 
 static FILE *bd_open_regular_nofollow(const char *path, int flags, mode_t mode, const char *stdio_mode) {
-    int fd = open(path, flags | O_NOFOLLOW, mode);
+    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK, mode);
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -252,6 +252,8 @@ static FILE *bd_open_regular_nofollow(const char *path, int flags, mode_t mode, 
         errno = ELOOP;
         return NULL;
     }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK) != 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     FILE *fp = fdopen(fd, stdio_mode);
     if (!fp) close(fd);
     return fp;

@@ -59,6 +59,8 @@ test "validate_cli_flags rejects missing or empty values for value-taking flags 
     // Valid values (including a secret starting with '-' that is NOT a known flag, plus host access limits)
     assert validate_cli_flags(["host", "--password", "--secret", "--fps", "60", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover"], known, vals) is .None
     assert validate_cli_flags(["host", "--relay", "localhost:21116", "--hdr"], known, vals) is .None
+    assert validate_cli_flags(["server", "--port", "21116", "--relay-key"], ["--port", "--relay-key"], ["--port", "--relay-key"]) is .Some(_)
+    assert validate_cli_flags(["server", "--port", "21116", "--relay-key", "shared-secret"], ["--port", "--relay-key"], ["--port", "--relay-key"]) is .None
 }
 
 test "resolve_socket_addr handles IP literals and localhost hostnames (#10)" {

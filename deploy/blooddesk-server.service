@@ -1,0 +1,23 @@
+# Self-hosted BloodDesk unified Rendezvous + Relay systemd unit.
+# Install:
+#   sudo cp deploy/blooddesk-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now blooddesk-server
+[Unit]
+Description=BloodDesk Unified Rendezvous & Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+Environment="BDK_RELAY_KEY="
+ExecStart=/usr/local/bin/blooddesk server --port 21116
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
