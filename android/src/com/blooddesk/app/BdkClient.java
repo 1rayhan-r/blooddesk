@@ -838,9 +838,12 @@ public final class BdkClient {
                 } else if (kind == KIND_AUTH_REJECT) {
                     String msg = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
                     if (listener != null) {
-                        listener.onAuthReject("locked".equals(msg)
-                                ? "Session locked after 3 invalid attempts"
-                                : "Invalid session PIN");
+                        String reasonMsg;
+                        if ("locked".equals(msg)) reasonMsg = "Session locked after 3 invalid attempts";
+                        else if ("busy".equals(msg)) reasonMsg = "Another viewer is connected";
+                        else if ("taken_over".equals(msg)) reasonMsg = "Session taken over by another viewer";
+                        else reasonMsg = "Invalid session PIN";
+                        listener.onAuthReject(reasonMsg);
                     }
                 } else if (kind == KIND_MONITOR_INFO && plen >= 2) {
                     if (listener != null) listener.onMonitorInfo(data[16] & 0xFF, data[17] & 0xFF);

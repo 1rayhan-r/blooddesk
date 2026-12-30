@@ -740,6 +740,9 @@ typedef struct {
     void (*fCancel)(void *);
     void *(*fMakeCtx)(const char *);
     void (*fRelease)(void *);
+    void *(*fCopyTrust)(void *);
+    bool (*fEvalTrust)(void *, void **);
+    void (*fCFRelease)(const void *);
 } MvNwApi;
 
 static MvNwApi g_mvnw;
@@ -748,6 +751,8 @@ static int mv_load_nw_api(void) {
     if (g_mvnw.loaded) return g_mvnw.fCreate ? 0 : -1;
     g_mvnw.loaded = 1;
     void *nw = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_LAZY);
+    void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
     if (!nw) return -1;
     g_mvnw.fEndpoint = (void *(*)(const char *, const char *))dlsym(nw, "nw_endpoint_create_host");
     g_mvnw.fParamsTls = (void *(*)(mv_nw_cfg_blk, mv_nw_cfg_blk))dlsym(nw, "nw_parameters_create_secure_tcp");
@@ -763,6 +768,13 @@ static int mv_load_nw_api(void) {
     g_mvnw.fCancel = (void (*)(void *))dlsym(nw, "nw_connection_cancel");
     g_mvnw.fMakeCtx = (void *(*)(const char *))dlsym(nw, "nw_content_context_create");
     g_mvnw.fRelease = (void (*)(void *))dlsym(nw, "nw_release");
+    if (sec) {
+        g_mvnw.fCopyTrust = (void *(*)(void *))dlsym(sec, "sec_trust_copy_ref");
+        g_mvnw.fEvalTrust = (bool (*)(void *, void **))dlsym(sec, "SecTrustEvaluateWithError");
+    }
+    if (cf) {
+        g_mvnw.fCFRelease = (void (*)(const void *))dlsym(cf, "CFRelease");
+    }
     return (g_mvnw.fEndpoint && g_mvnw.fParamsTls && g_mvnw.fCopySec && g_mvnw.fSetVerify &&
             g_mvnw.fCreate && g_mvnw.fSetQueue && g_mvnw.fSetState && g_mvnw.fStart &&
             g_mvnw.fSend && g_mvnw.fRecv && g_mvnw.fCancel && g_mvnw.fMakeCtx) ? 0 : -1;
@@ -935,6 +947,18 @@ static int mv_is_ip_literal(const char *h) {
     return inet_pton(AF_INET, h, &a4) == 1 || inet_pton(AF_INET6, h, &a6) == 1;
 }
 
+static int mv_is_private_or_loopback_ipv4(const char *host) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char tail = 0;
+    if (!host || sscanf(host, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4) return 0;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
+    return (a == 127)
+        || (a == 10)
+        || (a == 192 && b == 168)
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 100 && b >= 64 && b <= 127);
+}
+
 #if defined(__BLOCKS__)
 static int mv_nw_connect(MvConn *c, const MvTarget *t) {
     if (mv_load_nw_api() != 0) return -1;
@@ -952,14 +976,23 @@ static int mv_nw_connect(MvConn *c, const MvTarget *t) {
     if (sni) snprintf(sni_copy, sizeof(sni_copy), "%s", sni);
     const char *sni_ptr = sni_copy[0] ? sni_copy : NULL;
     dispatch_queue_t vq = ns->q;
+    int allow_self_signed = mv_is_private_or_loopback_ipv4(t->host);
     void *params = g_mvnw.fParamsTls(^(void *tls_opts) {
         void *sec = g_mvnw.fCopySec(tls_opts);
         if (!sec) return;
         if (sni_ptr && g_mvnw.fSetSni) g_mvnw.fSetSni(sec, sni_ptr);
-        // Allow self-signed LAN TLS 1.3 certs (E2EE v2 + PIN/password authenticate the session).
+        // Allow self-signed LAN/Tailscale TLS 1.3 certs; strictly verify public domains via SecTrustEvaluateWithError.
         g_mvnw.fSetVerify(sec, ^(void *meta, void *trust, mv_nw_verify_done complete) {
-            (void)meta; (void)trust;
-            complete(true);
+            (void)meta;
+            if (allow_self_signed) { complete(true); return; }
+            if (!trust || !g_mvnw.fCopyTrust || !g_mvnw.fEvalTrust) { complete(false); return; }
+            void *ref = g_mvnw.fCopyTrust(trust);
+            if (!ref) { complete(false); return; }
+            void *cf_err = NULL;
+            bool ok = g_mvnw.fEvalTrust(ref, &cf_err);
+            if (cf_err && g_mvnw.fCFRelease) g_mvnw.fCFRelease(cf_err);
+            if (g_mvnw.fCFRelease) g_mvnw.fCFRelease(ref);
+            complete(ok);
         }, vq);
         if (g_mvnw.fRelease) g_mvnw.fRelease(sec);
     }, ^(void *tcp_opts) { (void)tcp_opts; });

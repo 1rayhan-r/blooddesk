@@ -685,6 +685,33 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
             return 0;
         }
     }
+    if ((cn == 20 || (cn == 23 && strncmp(clean, "BDK", 3) == 0)) && !strchr(p, '.') && !strchr(p, ':')) {
+        const char *c20 = (cn == 23) ? (clean + 3) : clean;
+        uint8_t raw[12] = {0};
+        int acc = 0, bits = 0, out_i = 0, ok = 1;
+        for (int i = 0; i < 20; i++) {
+            int v = vw_b32_val(c20[i]);
+            if (v < 0) { ok = 0; break; }
+            acc = (acc << 5) | v; bits += 5;
+            if (bits >= 8 && out_i < 12) { bits -= 8; raw[out_i++] = (uint8_t)((acc >> bits) & 0xFF); }
+        }
+        if (ok) {
+            uint16_t crc = 0xFFFFu;
+            for (int i = 0; i < 10; i++) {
+                crc ^= (uint16_t)((uint16_t)raw[i] << 8);
+                for (int b = 0; b < 8; b++) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+            }
+            uint16_t want = (uint16_t)(((uint16_t)raw[10] << 8) | raw[11]);
+            uint16_t port = (uint16_t)(((uint16_t)raw[4] << 8) | raw[5]);
+            uint32_t pv = ((uint32_t)raw[6] << 24) | ((uint32_t)raw[7] << 16) | ((uint32_t)raw[8] << 8) | raw[9];
+            if (crc == want && port > 0 && pv <= 999999u) {
+                snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u", raw[0], raw[1], raw[2], raw[3]);
+                out->port = port; out->tls = (port == 443);
+                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
+                return 0;
+            }
+        }
+    }
     if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
         uint8_t bits[660];
         int nb = 0, ok = 1;
