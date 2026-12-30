@@ -948,10 +948,19 @@ uint32_t bd_win_clipboard_seq(void) {
     return (uint32_t)GetClipboardSequenceNumber();
 }
 
+static int win_open_clipboard_retry(void) {
+    // Another program (Explorer, browser, Office) may hold the clipboard briefly.
+    for (int i = 0; i < 10; i++) {
+        if (OpenClipboard(NULL)) return 1;
+        Sleep(5);
+    }
+    return 0;
+}
+
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return -1;
     if (bd_win_clipboard_seq() == 0u) return 0; // Never exfiltrate password-manager entries!
-    if (!OpenClipboard(NULL)) return -2;
+    if (!win_open_clipboard_retry()) return -2;
     HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
     if (!hdata) { CloseClipboard(); return 0; }
     const wchar_t *wstr = (const wchar_t *)GlobalLock(hdata);
@@ -974,7 +983,7 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, wbuf, wlen);
     wbuf[wlen] = L'\0';
     GlobalUnlock(hmem);
-    if (!OpenClipboard(NULL)) { GlobalFree(hmem); return -5; }
+    if (!win_open_clipboard_retry()) { GlobalFree(hmem); return -5; }
     EmptyClipboard();
     if (!SetClipboardData(CF_UNICODETEXT, hmem)) { CloseClipboard(); GlobalFree(hmem); return -6; }
     CloseClipboard();

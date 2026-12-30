@@ -184,7 +184,7 @@ priv fn tile_unchanged(
     true
 }
 
-/// Copies one dirty tile into `prev_frame`, packs into `tile_buf` (when `quant_mask == 0xff`), and checks solid in one pass.
+/// Copies one dirty tile into `prev_frame`, packs into `tile_buf` (when `quant_mask == 0xff`), and checks solid in one SIMD pass (u32x8 pattern adapted from MIT vein).
 priv fn update_prev_pack_and_check_solid(
     rgba: [u8],
     mut prev: Vec<u8>,
@@ -197,10 +197,8 @@ priv fn update_prev_pack_and_check_solid(
     quant_mask: u8,
 ) -> bool {
     let p0 = y0 * stride_bytes + x0 * 4
-    let r0 = rgba[p0]
-    let g0 = rgba[p0 + 1]
-    let b0 = rgba[p0 + 2]
-    let a0 = rgba[p0 + 3]
+    let px0 = std.bytes.load_u32_le(rgba, p0)
+    let want = std.simd.u32x8.splat(px0)
     let solid = true
     let row_bytes = tw * 4
     let pack_direct = quant_mask == 0xff
@@ -209,20 +207,28 @@ priv fn update_prev_pack_and_check_solid(
         let base = (y0 + dy) * stride_bytes + x0 * 4
         let row = rgba[base..(base + row_bytes)]
         let prev_row = prev.items.slice_mut(base, base + row_bytes)
-        for i in 0..row_bytes {
+        let i: u64 = 0
+        while i + 32 <= row_bytes {
+            let v = std.simd.u32x8.load(row, i)
+            std.simd.u32x8.store(v, mut prev_row, i)
+            if solid && std.simd.boolx8.bitmask(v != want) != 0 {
+                solid = false
+            }
+            i += 32
+        }
+        while i + 4 <= row_bytes {
+            let p = std.bytes.load_u32_le(row, i)
+            std.bytes.store_u32_le_slice(mut prev_row, i, p)
+            if solid && p != px0 { solid = false }
+            i += 4
+        }
+        while i < row_bytes {
             prev_row[i] = row[i]
+            solid = false
+            i += 1
         }
         if pack_direct {
             tile_buf.push_bytes(row)
-        }
-        if solid {
-            for dx in 0..tw {
-                let q = dx * 4
-                if row[q] != r0 || row[q + 1] != g0 || row[q + 2] != b0 || row[q + 3] != a0 {
-                    solid = false
-                    break
-                }
-            }
         }
     }
     solid
@@ -496,18 +502,20 @@ pub fn TileDecoder.decode_frame(
         match enc_kind {
             .Solid => {
                 if tile_data.len != 4 { fail .CorruptTile }
-                let r = tile_data[0]
-                let g = tile_data[1]
-                let b = tile_data[2]
-                let a = tile_data[3]
+                let px = std.bytes.load_u32_le(tile_data, 0)
+                let fill = std.simd.u32x8.splat(px)
+                let row_bytes = tw * 4
                 for dy in 0..th {
                     let base = (y0 + dy) * stride + x0 * 4
-                    for dx in 0..tw {
-                        let p = base + dx * 4
-                        fb[p] = r
-                        fb[p + 1] = g
-                        fb[p + 2] = b
-                        fb[p + 3] = a
+                    let dst_row = fb.items.slice_mut(base, base + row_bytes)
+                    let i: u64 = 0
+                    while i + 32 <= row_bytes {
+                        std.simd.u32x8.store(fill, mut dst_row, i)
+                        i += 32
+                    }
+                    while i + 4 <= row_bytes {
+                        std.bytes.store_u32_le_slice(mut dst_row, i, px)
+                        i += 4
                     }
                 }
             }
@@ -557,8 +565,20 @@ priv fn blit_tile(
     for dy in 0..th {
         let src_off = dy * row_bytes
         let dst_off = (y0 + dy) * stride + x0 * 4
-        for i in 0..row_bytes {
-            fb[dst_off + i] = src[src_off + i]
+        let dst_row = fb.items.slice_mut(dst_off, dst_off + row_bytes)
+        let i: u64 = 0
+        while i + 32 <= row_bytes {
+            let v = std.simd.u32x8.load(src, src_off + i)
+            std.simd.u32x8.store(v, mut dst_row, i)
+            i += 32
+        }
+        while i + 4 <= row_bytes {
+            std.bytes.store_u32_le_slice(mut dst_row, i, std.bytes.load_u32_le(src, src_off + i))
+            i += 4
+        }
+        while i < row_bytes {
+            dst_row[i] = src[src_off + i]
+            i += 1
         }
     }
 }

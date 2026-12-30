@@ -893,7 +893,15 @@ int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
 
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return -1;
-    FILE *p = popen("xclip -o -selection clipboard 2>/dev/null || wl-paste --no-newline 2>/dev/null", "r");
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    if (wl && wl[0]) {
+        // Never leak KeePassXC/Bitwarden entries marked with x-kde-passwordManagerHint (adapted from MIT vein).
+        if (system("wl-paste --list-types 2>/dev/null | grep -qi passwordManagerHint") == 0) return 0;
+    }
+    const char *cmd = (wl && wl[0])
+        ? "wl-paste --no-newline 2>/dev/null || xclip -o -selection clipboard 2>/dev/null"
+        : "xclip -o -selection clipboard 2>/dev/null || wl-paste --no-newline 2>/dev/null";
+    FILE *p = popen(cmd, "r");
     if (!p) return -1;
     size_t n = fread(dst, 1, dst_cap, p);
     pclose(p);
@@ -902,7 +910,11 @@ int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
 
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     if (!src) return -1;
-    FILE *p = popen("xclip -i -selection clipboard 2>/dev/null || wl-copy 2>/dev/null", "w");
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *cmd = (wl && wl[0])
+        ? "wl-copy 2>/dev/null || xclip -i -selection clipboard 2>/dev/null"
+        : "xclip -i -selection clipboard 2>/dev/null || wl-copy 2>/dev/null";
+    FILE *p = popen(cmd, "w");
     if (!p) return -1;
     size_t n = fwrite(src, 1, len, p);
     pclose(p);
