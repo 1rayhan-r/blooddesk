@@ -421,6 +421,8 @@ int32_t bd_win_file_read_chunk(
 
 int32_t bd_win_monitor_count(void) { return 1; }
 int32_t bd_win_set_monitor(int32_t idx) { (void)idx; return 0; }
+int32_t bd_win_list_windows(uint8_t *dst, size_t cap) { (void)dst; (void)cap; return -1; }
+int32_t bd_win_set_window(const uint8_t *q, size_t q_len) { (void)q; (void)q_len; return -1; }
 int32_t bd_audio_start(void) { return -1; }
 int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) { (void)out; (void)out_cap; return 0; }
 void bd_audio_stop(void) {}
