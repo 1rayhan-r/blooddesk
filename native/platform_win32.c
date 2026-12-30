@@ -897,6 +897,20 @@ int32_t bd_win_mouse_wheel(int16_t delta_y) {
     return SendInput(1, &inp, sizeof(INPUT)) == 1 ? 0 : -1;
 }
 
+int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) {
+    int32_t rc = 0;
+    if (delta_y != 0) rc = bd_win_mouse_wheel(delta_y);
+    if (delta_x != 0) {
+        INPUT inp;
+        memset(&inp, 0, sizeof(inp));
+        inp.type = INPUT_MOUSE;
+        inp.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+        inp.mi.mouseData = (DWORD)(int32_t)delta_x;
+        if (SendInput(1, &inp, sizeof(INPUT)) != 1) rc = -1;
+    }
+    return rc;
+}
+
 static int is_extended_vk(uint16_t vk) {
     return vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN ||
            vk == VK_INSERT || vk == VK_DELETE || vk == VK_HOME || vk == VK_END ||

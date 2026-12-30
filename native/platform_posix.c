@@ -435,6 +435,8 @@ void bd_audio_stop(void) {}
 #include <sys/ioctl.h>
 #include <linux/uinput.h>
 #include <signal.h>
+#include <poll.h>
+#include <time.h>
 extern int32_t bd_linux_gui_run(int32_t auto_wan);
 
 typedef void Display;
@@ -843,6 +845,24 @@ int32_t bd_win_mouse_wheel(int16_t delta_y) {
     return 0;
 }
 
+int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) {
+    int32_t rc = 0;
+    if (delta_y != 0) rc = bd_win_mouse_wheel(delta_y);
+    if (delta_x != 0) {
+        if (is_wayland_session() && ensure_uinput()) {
+            uinput_emit(EV_REL, REL_HWHEEL, delta_x > 0 ? 1 : -1);
+        } else if (ensure_x11() && g_btn && g_flush) {
+            unsigned int xbtn = delta_x > 0 ? 7u : 6u;
+            g_btn(g_dpy, xbtn, 1, 0);
+            g_btn(g_dpy, xbtn, 0, 0);
+            g_flush(g_dpy);
+        } else {
+            rc = -1;
+        }
+    }
+    return rc;
+}
+
 static unsigned long vk_to_keysym(uint16_t vk) {
     if (vk >= 'A' && vk <= 'Z') return (unsigned long)(vk + 32);
     if (vk >= '0' && vk <= '9') return (unsigned long)vk;
@@ -943,31 +963,287 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
 }
 
 // ---- Linux Hardware VA-API / NVENC / x264 zero-header pipe encoder ----
-static pid_t    g_ff_pid   = 0;
-static int      g_ff_in    = -1;
-static int      g_ff_out   = -1;
-static uint32_t g_ff_w     = 0;
-static uint32_t g_ff_h     = 0;
-static int      g_ff_hevc  = 0;
+static pid_t    g_ff_pid           = 0;
+static int      g_ff_in            = -1;
+static int      g_ff_out           = -1;
+static uint32_t g_ff_w             = 0;
+static uint32_t g_ff_h             = 0;
+static uint32_t g_ff_fps           = 60;
+static uint32_t g_ff_bitrate_bps   = 0;
+static int      g_ff_hevc          = 0;
+static int      g_ff_is_hdr10      = 0;
+static uint64_t g_ff_last_start_ms = 0;
+static uint64_t g_ff_frames_sent   = 0;
+static uint8_t *g_ff_out_buf       = NULL;
+static size_t   g_ff_out_len       = 0;
+static size_t   g_ff_out_cap       = 0;
+static uint8_t *g_ff_scale_buf     = NULL;
+static size_t   g_ff_scale_cap     = 0;
+static int      g_ff_sigpipe_ign   = 0;
 
-void bd_h264_close(void) {
+static uint64_t ff_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void ff_close_pipe(void) {
     if (g_ff_in >= 0) { close(g_ff_in); g_ff_in = -1; }
     if (g_ff_out >= 0) { close(g_ff_out); g_ff_out = -1; }
     if (g_ff_pid > 0) {
-        kill(g_ff_pid, SIGTERM);
         int st = 0;
-        waitpid(g_ff_pid, &st, 0);
-        g_ff_pid = 0;
+        if (waitpid(g_ff_pid, &st, WNOHANG) == 0) {
+            kill(g_ff_pid, SIGTERM);
+            for (int i = 0; i < 10; i++) {
+                pid_t r = waitpid(g_ff_pid, &st, WNOHANG);
+                if (r == g_ff_pid || r < 0) { g_ff_pid = 0; break; }
+                struct timespec ts = { 0, 10000000L };
+                nanosleep(&ts, NULL);
+            }
+            if (g_ff_pid > 0) {
+                kill(g_ff_pid, SIGKILL);
+                for (int i = 0; i < 5; i++) {
+                    pid_t r = waitpid(g_ff_pid, &st, WNOHANG);
+                    if (r == g_ff_pid || r < 0) break;
+                    struct timespec ts = { 0, 5000000L };
+                    nanosleep(&ts, NULL);
+                }
+                g_ff_pid = 0;
+            }
+        } else {
+            g_ff_pid = 0;
+        }
     }
-    g_ff_w = 0; g_ff_h = 0; g_ff_hevc = 0;
+    g_ff_w = 0; g_ff_h = 0; g_ff_hevc = 0; g_ff_is_hdr10 = 0;
+    g_ff_bitrate_bps = 0; g_ff_frames_sent = 0;
+    g_ff_out_len = 0;
+}
+
+void bd_h264_close(void) {
+    ff_close_pipe();
+    free(g_ff_out_buf);
+    g_ff_out_buf = NULL;
+    g_ff_out_cap = 0;
+    free(g_ff_scale_buf);
+    g_ff_scale_buf = NULL;
+    g_ff_scale_cap = 0;
+}
+
+static void scale_rgba_nearest(
+    const uint8_t *src, uint32_t sw, uint32_t sh,
+    uint8_t *dst, uint32_t dw, uint32_t dh
+) {
+    if (sw == dw && sh == dh) {
+        memcpy(dst, src, (size_t)dw * (size_t)dh * 4u);
+        return;
+    }
+    // Fast exact 2x2 box downsample when Smooth mode halves resolution.
+    if (sw == dw * 2u && sh == dh * 2u) {
+        for (uint32_t y = 0u; y < dh; y++) {
+            const uint32_t *r0 = (const uint32_t *)(src + (size_t)(y * 2u) * (size_t)sw * 4u);
+            const uint32_t *r1 = r0 + sw;
+            uint32_t *out = (uint32_t *)(dst + (size_t)y * (size_t)dw * 4u);
+            for (uint32_t x = 0u; x < dw; x++) {
+                uint32_t a = r0[x * 2u], b = r0[x * 2u + 1u];
+                uint32_t c = r1[x * 2u], d = r1[x * 2u + 1u];
+                uint32_t rb = (((a & 0x00FF00FFu) + (b & 0x00FF00FFu) + (c & 0x00FF00FFu) + (d & 0x00FF00FFu)) >> 2) & 0x00FF00FFu;
+                uint32_t g  = (((a & 0x0000FF00u) + (b & 0x0000FF00u) + (c & 0x0000FF00u) + (d & 0x0000FF00u)) >> 2) & 0x0000FF00u;
+                out[x] = rb | g | 0xFF000000u;
+            }
+        }
+        return;
+    }
+    uint64_t x_step = ((uint64_t)sw << 16) / (uint64_t)dw;
+    uint64_t y_step = ((uint64_t)sh << 16) / (uint64_t)dh;
+    uint64_t sy_fp = 0u;
+    for (uint32_t y = 0u; y < dh; y++, sy_fp += y_step) {
+        uint32_t sy = (uint32_t)(sy_fp >> 16);
+        if (sy >= sh) sy = sh - 1u;
+        const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * (size_t)sw * 4u);
+        uint32_t *drow = (uint32_t *)(dst + (size_t)y * (size_t)dw * 4u);
+        uint64_t sx_fp = 0u;
+        for (uint32_t x = 0u; x < dw; x++, sx_fp += x_step) {
+            uint32_t sx = (uint32_t)(sx_fp >> 16);
+            if (sx >= sw) sx = sw - 1u;
+            drow[x] = srow[sx];
+        }
+    }
+}
+
+static int ff_out_append(const uint8_t *data, size_t n) {
+    const size_t max_out = 16u * 1024u * 1024u;
+    if (n == 0u) return 0;
+    if (n > max_out) return -1;
+    if (g_ff_out_len + n > max_out) {
+        g_ff_out_len = 0u;
+    }
+    if (g_ff_out_len + n > g_ff_out_cap) {
+        size_t ncap = g_ff_out_cap ? g_ff_out_cap * 2u : (256u * 1024u);
+        while (ncap < g_ff_out_len + n) ncap *= 2u;
+        if (ncap > max_out) ncap = max_out;
+        uint8_t *nb = (uint8_t *)realloc(g_ff_out_buf, ncap);
+        if (!nb) return -1;
+        g_ff_out_buf = nb;
+        g_ff_out_cap = ncap;
+    }
+    memcpy(g_ff_out_buf + g_ff_out_len, data, n);
+    g_ff_out_len += n;
+    return 0;
+}
+
+static int ff_drain_stdout(int *out_eof) {
+    uint8_t tmp[65536];
+    while (g_ff_out >= 0) {
+        ssize_t r = read(g_ff_out, tmp, sizeof(tmp));
+        if (r > 0) {
+            if (ff_out_append(tmp, (size_t)r) != 0) return -1;
+            continue;
+        }
+        if (r == 0) {
+            if (out_eof) *out_eof = 1;
+            return 0;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        if (out_eof) *out_eof = 1;
+        return -1;
+    }
+    return 0;
+}
+
+static size_t ff_find_start_code(const uint8_t *buf, size_t len, size_t from, size_t *out_sc_len) {
+    for (size_t i = from; i + 3u < len; i++) {
+        if (buf[i] == 0u && buf[i + 1u] == 0u) {
+            if (buf[i + 2u] == 0u && buf[i + 3u] == 1u) {
+                if (i + 4u >= len) return len;
+                *out_sc_len = 4u;
+                return i;
+            }
+            if (buf[i + 2u] == 1u) {
+                *out_sc_len = 3u;
+                return i;
+            }
+        }
+    }
+    return len;
+}
+
+static int ff_is_aud(uint8_t nal_hdr, int is_hevc) {
+    return is_hevc ? (((nal_hdr >> 1) & 0x3Fu) == 35u) : ((nal_hdr & 0x1Fu) == 9u);
+}
+
+static int ff_is_idr(uint8_t nal_hdr, int is_hevc) {
+    if (is_hevc) {
+        uint8_t nt = (nal_hdr >> 1) & 0x3Fu;
+        return nt == 19u || nt == 20u || nt == 21u;
+    }
+    return (nal_hdr & 0x1Fu) == 5u;
+}
+
+static int ff_has_complete_au(const uint8_t *buf, size_t len, int is_hevc) {
+    size_t pos = 0u, sc = 0u;
+    int aud_count = 0;
+    while ((pos = ff_find_start_code(buf, len, pos, &sc)) < len) {
+        if (ff_is_aud(buf[pos + sc], is_hevc)) {
+            aud_count++;
+            if (aud_count >= 2) return 1;
+        }
+        pos += sc + 1u;
+    }
+    return 0;
+}
+
+static size_t ff_extract_au(uint8_t *out_buf, size_t out_cap, int flush_eof, uint32_t *out_flags) {
+    if (out_flags) *out_flags = 0u;
+    if (g_ff_out_len < 5u) return 0u;
+
+    size_t pos = 0u, sc = 0u;
+    size_t first_aud = g_ff_out_len;
+    size_t second_aud = g_ff_out_len;
+    while ((pos = ff_find_start_code(g_ff_out_buf, g_ff_out_len, pos, &sc)) < g_ff_out_len) {
+        if (ff_is_aud(g_ff_out_buf[pos + sc], g_ff_hevc)) {
+            if (first_aud == g_ff_out_len) first_aud = pos;
+            else { second_aud = pos; break; }
+        }
+        pos += sc + 1u;
+    }
+
+    size_t au_start = 0u, au_end = 0u, consume = 0u;
+    if (first_aud < g_ff_out_len && second_aud < g_ff_out_len) {
+        au_start = first_aud;
+        au_end = second_aud;
+        consume = second_aud;
+    } else if (flush_eof) {
+        au_start = (first_aud < g_ff_out_len) ? first_aud : 0u;
+        au_end = g_ff_out_len;
+        consume = g_ff_out_len;
+    } else {
+        if (first_aud > 0u && first_aud < g_ff_out_len) {
+            memmove(g_ff_out_buf, g_ff_out_buf + first_aud, g_ff_out_len - first_aud);
+            g_ff_out_len -= first_aud;
+        }
+        return 0u;
+    }
+
+    size_t au_len = au_end - au_start;
+    size_t emitted = 0u;
+    if (au_len > 0u && au_len <= out_cap) {
+        memcpy(out_buf, g_ff_out_buf + au_start, au_len);
+        emitted = au_len;
+        if (out_flags) {
+            size_t p = 0u, s = 0u;
+            while ((p = ff_find_start_code(out_buf, emitted, p, &s)) < emitted) {
+                if (ff_is_idr(out_buf[p + s], g_ff_hevc)) {
+                    *out_flags = 1u;
+                    break;
+                }
+                p += s + 1u;
+            }
+        }
+    }
+    if (consume < g_ff_out_len) {
+        memmove(g_ff_out_buf, g_ff_out_buf + consume, g_ff_out_len - consume);
+        g_ff_out_len -= consume;
+    } else {
+        g_ff_out_len = 0u;
+    }
+    return emitted;
+}
+
+static int bitrate_changed_50pct(uint32_t old_br, uint32_t new_br) {
+    if (old_br == 0u || new_br == 0u) return 0;
+    uint32_t diff = (new_br > old_br) ? (new_br - old_br) : (old_br - new_br);
+    return (uint64_t)diff * 2u >= (uint64_t)old_br;
 }
 
 static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    if (w == 0u || h == 0u) return -1;
+    // Clamp >4K proportionally to <=3840x2160 with even dims so ultrawide/5K stay on H.264.
+    if (w > 3840u || h > 2160u) {
+        if ((uint64_t)w * 2160u >= (uint64_t)h * 3840u) {
+            h = (uint32_t)(((uint64_t)h * 3840u) / (uint64_t)w);
+            w = 3840u;
+        } else {
+            w = (uint32_t)(((uint64_t)w * 2160u) / (uint64_t)h);
+            h = 2160u;
+        }
+    }
     w &= ~1u; h &= ~1u;
     if (w < 64u || h < 64u) return -1;
     if (system("command -v ffmpeg >/dev/null 2>&1") != 0) return -1;
-    bd_h264_close();
+    if (!g_ff_sigpipe_ign) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_IGN;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGPIPE, &sa, NULL);
+        g_ff_sigpipe_ign = 1;
+    }
+    ff_close_pipe();
 
+    uint32_t eff_fps = fps ? fps : 60u;
+    uint32_t eff_br = (bitrate_bps >= 1000u) ? bitrate_bps : 4000000u;
     int has_vaapi = (access("/dev/dri/renderD128", R_OK | W_OK) == 0);
     int in_p[2], out_p[2];
     if (pipe(in_p) != 0) return -2;
@@ -985,46 +1261,58 @@ static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_
         if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
 
-        char sz[32], fr[16], br[24], cmd[512];
+        char sz[32], fr[16], br[24], cmd[640];
         snprintf(sz, sizeof(sz), "%ux%u", w, h);
-        snprintf(fr, sizeof(fr), "%u", fps ? fps : 60u);
-        snprintf(br, sizeof(br), "%uk", (bitrate_bps / 1000u) ? (bitrate_bps / 1000u) : 4000u);
+        snprintf(fr, sizeof(fr), "%u", eff_fps);
+        snprintf(br, sizeof(br), "%uk", eff_br / 1000u);
 
         if (is_hevc && has_vaapi) {
             const char *vf = is_hdr10 ? "format=p010,hwupload" : "format=nv12,hwupload";
             snprintf(cmd, sizeof(cmd),
                 "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-vaapi_device /dev/dri/renderD128 -vf '%s' -c:v hevc_vaapi -b:v %s -bf 0 -g %u -f hevc pipe:1",
-                sz, fr, vf, br, (fps ? fps : 60u) * 2u);
+                "-vaapi_device /dev/dri/renderD128 -vf '%s' -c:v hevc_vaapi -b:v %s -bf 0 -g %u "
+                "-bsf:v hevc_metadata=aud=insert -f hevc pipe:1",
+                sz, fr, vf, br, eff_fps * 2u);
         } else if (has_vaapi && !is_hevc) {
             snprintf(cmd, sizeof(cmd),
                 "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-vaapi_device /dev/dri/renderD128 -vf 'format=nv12,hwupload' -c:v h264_vaapi -b:v %s -bf 0 -g %u -f h264 pipe:1",
-                sz, fr, br, (fps ? fps : 60u) * 2u);
+                "-vaapi_device /dev/dri/renderD128 -vf 'format=nv12,hwupload' -c:v h264_vaapi -b:v %s -bf 0 -g %u "
+                "-bsf:v h264_metadata=aud=insert -f h264 pipe:1",
+                sz, fr, br, eff_fps * 2u);
         } else if (is_hevc) {
             snprintf(cmd, sizeof(cmd),
                 "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-c:v libx265 -preset ultrafast -tune zerolatency -pix_fmt %s -b:v %s -f hevc pipe:1",
+                "-c:v libx265 -preset ultrafast -tune zerolatency -pix_fmt %s -b:v %s "
+                "-x265-params aud=1:keyint=60:min-keyint=15:scenecut=0 -f hevc pipe:1",
                 sz, fr, is_hdr10 ? "yuv420p10le" : "yuv420p", br);
         } else {
             snprintf(cmd, sizeof(cmd),
                 "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -b:v %s -bf 0 -g %u -f h264 pipe:1",
-                sz, fr, br, (fps ? fps : 60u) * 2u);
+                "-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -b:v %s -bf 0 "
+                "-x264-params aud=1:keyint=60:min-keyint=15:scenecut=0 -f h264 pipe:1",
+                sz, fr, br);
         }
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
     close(in_p[0]);
     close(out_p[1]);
-    int fl = fcntl(out_p[0], F_GETFL, 0);
-    if (fl >= 0) fcntl(out_p[0], F_SETFL, fl | O_NONBLOCK);
+    int fl_in = fcntl(in_p[1], F_GETFL, 0);
+    if (fl_in >= 0) fcntl(in_p[1], F_SETFL, fl_in | O_NONBLOCK);
+    int fl_out = fcntl(out_p[0], F_GETFL, 0);
+    if (fl_out >= 0) fcntl(out_p[0], F_SETFL, fl_out | O_NONBLOCK);
     g_ff_pid = pid;
     g_ff_in = in_p[1];
     g_ff_out = out_p[0];
     g_ff_w = w;
     g_ff_h = h;
+    g_ff_fps = eff_fps;
+    g_ff_bitrate_bps = eff_br;
     g_ff_hevc = is_hevc;
+    g_ff_is_hdr10 = is_hdr10;
+    g_ff_last_start_ms = ff_now_ms();
+    g_ff_frames_sent = 0u;
+    g_ff_out_len = 0u;
     return 0;
 }
 
@@ -1045,41 +1333,104 @@ int32_t bd_h264_encode_rgba(
     int32_t force_key, uint32_t bitrate_bps,
     uint8_t *out_buf, size_t out_cap, uint32_t *out_flags
 ) {
-    (void)force_key; (void)bitrate_bps;
-    if (out_flags) *out_flags = 0;
-    if (g_ff_in < 0 || g_ff_out < 0 || !rgba || !out_buf || src_w != g_ff_w || src_h != g_ff_h) return -1;
-    size_t frame_bytes = (size_t)src_w * (size_t)src_h * 4u;
-    size_t written = 0;
+    if (out_flags) *out_flags = 0u;
+    if (g_ff_in < 0 || g_ff_out < 0 || !rgba || !out_buf || out_cap == 0u || src_w == 0u || src_h == 0u) return -1;
+
+    uint64_t now_ms = ff_now_ms();
+    int need_restart = 0;
+    uint32_t new_br = g_ff_bitrate_bps;
+    // CLI ffmpeg cannot force an IDR mid-stream; restart with rate limits for PLI or big bitrate shifts.
+    if (force_key != 0 && g_ff_frames_sent > 0u &&
+        now_ms >= g_ff_last_start_ms && (now_ms - g_ff_last_start_ms) >= 500u) {
+        need_restart = 1;
+        if (bitrate_bps >= 1000u) new_br = bitrate_bps;
+    } else if (bitrate_bps >= 1000u && bitrate_changed_50pct(g_ff_bitrate_bps, bitrate_bps) &&
+               now_ms >= g_ff_last_start_ms && (now_ms - g_ff_last_start_ms) >= 3000u) {
+        need_restart = 1;
+        new_br = bitrate_bps;
+    }
+    if (need_restart) {
+        uint32_t rw = g_ff_w, rh = g_ff_h, rfps = g_ff_fps;
+        int rhevc = g_ff_hevc, rhdr = g_ff_is_hdr10;
+        if (start_linux_video_pipe(rhevc, rhdr, rw, rh, rfps, new_br) != 0) return -2;
+    }
+
+    const uint8_t *src_ptr = rgba;
+    if (src_w != g_ff_w || src_h != g_ff_h) {
+        size_t need = (size_t)g_ff_w * (size_t)g_ff_h * 4u;
+        if (g_ff_scale_cap < need) {
+            uint8_t *nb = (uint8_t *)realloc(g_ff_scale_buf, need);
+            if (!nb) return -1;
+            g_ff_scale_buf = nb;
+            g_ff_scale_cap = need;
+        }
+        scale_rgba_nearest(rgba, src_w, src_h, g_ff_scale_buf, g_ff_w, g_ff_h);
+        src_ptr = g_ff_scale_buf;
+    }
+
+    size_t frame_bytes = (size_t)g_ff_w * (size_t)g_ff_h * 4u;
+    size_t written = 0u;
+    int out_eof = 0;
+    uint64_t deadline_ms = ff_now_ms() + 200u;
+
     while (written < frame_bytes) {
-        ssize_t w = write(g_ff_in, rgba + written, frame_bytes - written);
-        if (w <= 0) { if (errno == EINTR) continue; bd_h264_close(); return -2; }
-        written += (size_t)w;
-    }
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(g_ff_out, &rfds);
-    struct timeval tv = { 0, 16000 };
-    if (select(g_ff_out + 1, &rfds, NULL, NULL, &tv) <= 0) return 0;
-    size_t got = 0;
-    while (got < out_cap) {
-        ssize_t r = read(g_ff_out, out_buf + got, out_cap - got);
-        if (r > 0) { got += (size_t)r; continue; }
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        if (r < 0 && errno == EINTR) continue;
-        break;
-    }
-    if (got >= 5 && out_flags) {
-        for (size_t i = 0; i + 4 < got; i++) {
-            if (out_buf[i] == 0 && out_buf[i+1] == 0 && out_buf[i+2] == 1) {
-                uint8_t nt = g_ff_hevc ? ((out_buf[i+3] >> 1) & 0x3Fu) : (out_buf[i+3] & 0x1Fu);
-                if ((!g_ff_hevc && nt == 5) || (g_ff_hevc && (nt == 19 || nt == 20 || nt == 21))) {
-                    *out_flags = 1u;
-                    break;
-                }
+        struct pollfd pfds[2];
+        pfds[0].fd = g_ff_in;
+        pfds[0].events = POLLOUT;
+        pfds[0].revents = 0;
+        pfds[1].fd = g_ff_out;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+
+        uint64_t tnow = ff_now_ms();
+        if (tnow >= deadline_ms) { ff_close_pipe(); return -2; }
+        int pr = poll(pfds, 2, (int)(deadline_ms - tnow));
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            ff_close_pipe();
+            return -2;
+        }
+        if (pr == 0) { ff_close_pipe(); return -2; }
+        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (ff_drain_stdout(&out_eof) < 0) { ff_close_pipe(); return -2; }
+        }
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            out_eof = 1;
+            break;
+        }
+        if (pfds[0].revents & POLLOUT) {
+            ssize_t w = write(g_ff_in, src_ptr + written, frame_bytes - written);
+            if (w > 0) {
+                written += (size_t)w;
+            } else if (w == 0) {
+                out_eof = 1;
+                break;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                out_eof = 1;
+                break;
             }
         }
+        if (out_eof) break;
     }
-    return (int32_t)got;
+
+    if (written == frame_bytes) g_ff_frames_sent++;
+    if (!out_eof && !ff_has_complete_au(g_ff_out_buf, g_ff_out_len, g_ff_hevc) && g_ff_out >= 0) {
+        struct pollfd pfd;
+        pfd.fd = g_ff_out;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 16);
+        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+            (void)ff_drain_stdout(&out_eof);
+        }
+    }
+
+    size_t emitted = ff_extract_au(out_buf, out_cap, out_eof, out_flags);
+    if (out_eof || written < frame_bytes) {
+        ff_close_pipe();
+        return (emitted > 0u && emitted <= (size_t)INT32_MAX) ? (int32_t)emitted : -2;
+    }
+    return (emitted <= (size_t)INT32_MAX) ? (int32_t)emitted : 0;
 }
 
 int32_t bd_h264_capture_and_encode(
@@ -1117,6 +1468,7 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
 int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) { (void)x;(void)y;(void)w;(void)h; return -1; }
 int32_t bd_win_mouse_button(uint8_t button, uint8_t down) { (void)button;(void)down; return -1; }
 int32_t bd_win_mouse_wheel(int16_t delta_y) { (void)delta_y; return -1; }
+int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) { (void)delta_x;(void)delta_y; return -1; }
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) { (void)vk;(void)down; return -1; }
 int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) { (void)utf16;(void)down; return -1; }
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) { (void)dst;(void)dst_cap; return -1; }

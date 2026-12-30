@@ -15,13 +15,18 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 // ---- Minimal Apple CoreFoundation / CoreGraphics / VideoToolbox / Security ABI types ----
@@ -56,6 +61,8 @@ typedef CGDirectDisplayID (*pCGMainDisplayID)(void);
 typedef int32_t (*pCGGetActiveDisplayList)(uint32_t, CGDirectDisplayID *, uint32_t *);
 typedef size_t (*pCGDisplayPixelsWide)(CGDirectDisplayID);
 typedef size_t (*pCGDisplayPixelsHigh)(CGDirectDisplayID);
+typedef CGRect (*pCGDisplayBounds)(CGDirectDisplayID);
+typedef bool (*pCGPreflightScreenCaptureAccess)(void);
 typedef CGImageRef (*pCGDisplayCreateImage)(CGDirectDisplayID);
 typedef void (*pCGImageRelease)(CGImageRef);
 typedef CGColorSpaceRef (*pCGColorSpaceCreateDeviceRGB)(void);
@@ -64,7 +71,8 @@ typedef CGContextRef (*pCGBitmapContextCreate)(void *, size_t, size_t, size_t, s
 typedef void (*pCGContextDrawImage)(CGContextRef, CGRect, CGImageRef);
 typedef void (*pCGContextRelease)(CGContextRef);
 typedef CGEventRef (*pCGEventCreateMouseEvent)(void *, uint32_t, CGPoint, uint32_t);
-typedef CGEventRef (*pCGEventCreateScrollWheelEvent)(void *, uint32_t, uint32_t, int32_t);
+typedef void (*pCGEventSetIntegerValueField)(CGEventRef, uint32_t, int64_t);
+typedef CGEventRef (*pCGEventCreateScrollWheelEvent)(void *, uint32_t, uint32_t, int32_t, ...);
 typedef CGEventRef (*pCGEventCreateKeyboardEvent)(void *, uint16_t, int);
 typedef void (*pCGEventKeyboardSetUnicodeString)(CGEventRef, unsigned long, const uint16_t *);
 typedef void (*pCGEventPost)(uint32_t, CGEventRef);
@@ -114,6 +122,8 @@ static pCGMainDisplayID g_CGMainDisplayID;
 static pCGGetActiveDisplayList g_CGGetActiveDisplayList;
 static pCGDisplayPixelsWide g_CGDisplayPixelsWide;
 static pCGDisplayPixelsHigh g_CGDisplayPixelsHigh;
+static pCGDisplayBounds g_CGDisplayBounds;
+static pCGPreflightScreenCaptureAccess g_CGPreflightScreenCaptureAccess;
 static pCGDisplayCreateImage g_CGDisplayCreateImage;
 static pCGImageRelease g_CGImageRelease;
 static pCGColorSpaceCreateDeviceRGB g_CGColorSpaceCreateDeviceRGB;
@@ -122,6 +132,7 @@ static pCGBitmapContextCreate g_CGBitmapContextCreate;
 static pCGContextDrawImage g_CGContextDrawImage;
 static pCGContextRelease g_CGContextRelease;
 static pCGEventCreateMouseEvent g_CGEventCreateMouseEvent;
+static pCGEventSetIntegerValueField g_CGEventSetIntegerValueField;
 static pCGEventCreateScrollWheelEvent g_CGEventCreateScrollWheelEvent;
 static pCGEventCreateKeyboardEvent g_CGEventCreateKeyboardEvent;
 static pCGEventKeyboardSetUnicodeString g_CGEventKeyboardSetUnicodeString;
@@ -170,6 +181,7 @@ static pCMSampleBufferGetFormatDescription g_CMGetFmt;
 static pCMBlockBufferGetDataPointer g_CMBlockPtr;
 static pCMVideoFormatDescriptionGetH264ParameterSetAtIndex g_CMH264PS;
 static pCMVideoFormatDescriptionGetHEVCParameterSetAtIndex g_CMHEVCPS;
+static CFStringRef g_kVTPropAvgBitRate;
 
 static int load_apple_frameworks(void) {
     if (g_mac_loaded) return 1;
@@ -204,6 +216,8 @@ static int load_apple_frameworks(void) {
         g_CGGetActiveDisplayList = (pCGGetActiveDisplayList)dlsym(cg, "CGGetActiveDisplayList");
         g_CGDisplayPixelsWide = (pCGDisplayPixelsWide)dlsym(cg, "CGDisplayPixelsWide");
         g_CGDisplayPixelsHigh = (pCGDisplayPixelsHigh)dlsym(cg, "CGDisplayPixelsHigh");
+        g_CGDisplayBounds = (pCGDisplayBounds)dlsym(cg, "CGDisplayBounds");
+        g_CGPreflightScreenCaptureAccess = (pCGPreflightScreenCaptureAccess)dlsym(cg, "CGPreflightScreenCaptureAccess");
         g_CGDisplayCreateImage = (pCGDisplayCreateImage)dlsym(cg, "CGDisplayCreateImage");
         g_CGImageRelease = (pCGImageRelease)dlsym(cg, "CGImageRelease");
         g_CGColorSpaceCreateDeviceRGB = (pCGColorSpaceCreateDeviceRGB)dlsym(cg, "CGColorSpaceCreateDeviceRGB");
@@ -212,6 +226,7 @@ static int load_apple_frameworks(void) {
         g_CGContextDrawImage = (pCGContextDrawImage)dlsym(cg, "CGContextDrawImage");
         g_CGContextRelease = (pCGContextRelease)dlsym(cg, "CGContextRelease");
         g_CGEventCreateMouseEvent = (pCGEventCreateMouseEvent)dlsym(cg, "CGEventCreateMouseEvent");
+        g_CGEventSetIntegerValueField = (pCGEventSetIntegerValueField)dlsym(cg, "CGEventSetIntegerValueField");
         g_CGEventCreateScrollWheelEvent = (pCGEventCreateScrollWheelEvent)dlsym(cg, "CGEventCreateScrollWheelEvent");
         g_CGEventCreateKeyboardEvent = (pCGEventCreateKeyboardEvent)dlsym(cg, "CGEventCreateKeyboardEvent");
         g_CGEventKeyboardSetUnicodeString = (pCGEventKeyboardSetUnicodeString)dlsym(cg, "CGEventKeyboardSetUnicodeString");
@@ -255,8 +270,82 @@ static int load_apple_frameworks(void) {
         g_CMBlockPtr = (pCMBlockBufferGetDataPointer)dlsym(cm, "CMBlockBufferGetDataPointer");
         g_CMH264PS = (pCMVideoFormatDescriptionGetH264ParameterSetAtIndex)dlsym(cm, "CMVideoFormatDescriptionGetH264ParameterSetAtIndex");
         g_CMHEVCPS = (pCMVideoFormatDescriptionGetHEVCParameterSetAtIndex)dlsym(cm, "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex");
+        CFStringRef *pBR = (CFStringRef *)dlsym(vt, "kVTCompressionPropertyKey_AverageBitRate");
+        if (pBR) g_kVTPropAvgBitRate = *pBR;
     }
     return 1;
+}
+
+// Exit cleanly if the launching GUI parent process dies (Force Quit / SIGKILL).
+static pthread_once_t g_parent_watch_once = PTHREAD_ONCE_INIT;
+static pid_t g_watched_parent_pid = 0;
+
+static void *mac_parent_watch_thread(void *arg) {
+    (void)arg;
+    pid_t ppid = g_watched_parent_pid;
+    int kq = kqueue();
+    if (kq < 0) return NULL;
+    struct kevent ch, out;
+    EV_SET(&ch, (uintptr_t)ppid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent(kq, &ch, 1, NULL, 0, NULL) < 0) {
+        int e = errno;
+        close(kq);
+        if (e == ESRCH) _exit(0);
+        return NULL;
+    }
+    if (kill(ppid, 0) != 0 && errno == ESRCH) {
+        close(kq);
+        _exit(0);
+    }
+    for (;;) {
+        int rc = kevent(kq, NULL, 0, &out, 1, NULL);
+        if (rc > 0) {
+            if ((out.flags & EV_ERROR) != 0) {
+                if (out.data == ESRCH) { close(kq); _exit(0); }
+                break;
+            }
+            if (out.filter == EVFILT_PROC && (out.fflags & NOTE_EXIT) != 0) {
+                close(kq);
+                _exit(0);
+            }
+        } else if (rc < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(kq);
+    return NULL;
+}
+
+static void mac_parent_watch_init(void) {
+    const char *env = getenv("BDK_PARENT_PID");
+    if (!env || !env[0]) return;
+    char *end = NULL;
+    long v = strtol(env, &end, 10);
+    if (!end || *end != '\0' || v <= 1 || v > 2147483647L) return;
+    g_watched_parent_pid = (pid_t)v;
+    pthread_attr_t attr;
+    pthread_t th;
+    if (pthread_attr_init(&attr) != 0) return;
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    (void)pthread_create(&th, &attr, mac_parent_watch_thread, NULL);
+    (void)pthread_attr_destroy(&attr);
+}
+
+static void bd_mac_watch_parent(void) {
+    (void)pthread_once(&g_parent_watch_once, mac_parent_watch_init);
+}
+
+static int g_mac_scr_perm_warned = 0;
+
+static void mac_check_screen_perm(void) {
+    if (g_mac_scr_perm_warned) return;
+    if (g_CGPreflightScreenCaptureAccess && !g_CGPreflightScreenCaptureAccess()) {
+        g_mac_scr_perm_warned = 1;
+        fprintf(stderr, "[blooddesk] Screen Recording permission missing. Enable BloodDesk in System Settings > Privacy & Security > Screen Recording and restart.\n");
+        fflush(stderr);
+    }
 }
 
 static CGDirectDisplayID g_mac_mons[16];
@@ -289,6 +378,7 @@ static int get_config_dir(char *out, size_t cap) {
 }
 
 int32_t bd_win_load_identity(uint8_t *out_seed, size_t cap) {
+    bd_mac_watch_parent();
     if (!out_seed || cap < 32u) return -1;
     char dir[448], path[512];
     if (!get_config_dir(dir, sizeof(dir))) return -2;
@@ -670,7 +760,9 @@ int32_t bd_win_set_monitor(int32_t idx) {
 }
 
 int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
+    bd_mac_watch_parent();
     CGDirectDisplayID d = active_mac_display();
+    mac_check_screen_perm();
     if (!g_CGDisplayPixelsWide || !g_CGDisplayPixelsHigh || d == 0) return -1;
     size_t w = g_CGDisplayPixelsWide(d), h = g_CGDisplayPixelsHigh(d);
     if (w == 0 || h == 0) return -1;
@@ -690,7 +782,10 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
     if (!dst || dst_cap < need) return -2;
 
     CGImageRef img = g_CGDisplayCreateImage(d);
-    if (!img) return -3;
+    if (!img) {
+        mac_check_screen_perm();
+        return -3;
+    }
     CGColorSpaceRef cs = g_CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = g_CGBitmapContextCreate(dst, w, h, 8, (size_t)w * 4u, cs, 1u /* kCGImageAlphaPremultipliedLast = RGBA */);
     if (ctx) {
@@ -705,16 +800,53 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
 
 // ---- CoreGraphics Mouse & Keyboard Injection ----
 static double g_mac_cx = 0.0, g_mac_cy = 0.0;
+static uint32_t g_mac_btn_mask = 0;
+static uint32_t g_mac_last_other_btn = 2u;
+static double g_mac_last_click_t = 0.0;
+static double g_mac_last_click_x = 0.0, g_mac_last_click_y = 0.0;
+static uint8_t g_mac_last_click_btn = 0xFFu;
+static int64_t g_mac_click_state = 0;
+
+static double mac_now_sec(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     load_apple_frameworks();
     if (!g_CGEventCreateMouseEvent || !g_CGEventPost || w == 0 || h == 0) return -1;
-    uint32_t sw = 0, sh = 0;
-    if (bd_win_screen_size(&sw, &sh) != 0) return -1;
-    g_mac_cx = ((double)x * (double)sw) / (double)w;
-    g_mac_cy = ((double)y * (double)sh) / (double)h;
+    CGDirectDisplayID d = active_mac_display();
+    double ox = 0.0, oy = 0.0, dw = 0.0, dh = 0.0;
+    if (g_CGDisplayBounds && d != 0) {
+        CGRect b = g_CGDisplayBounds(d);
+        ox = b.origin.x;
+        oy = b.origin.y;
+        dw = b.size.width;
+        dh = b.size.height;
+    }
+    if (dw <= 0.0 || dh <= 0.0) {
+        uint32_t sw = 0, sh = 0;
+        if (bd_win_screen_size(&sw, &sh) != 0) return -1;
+        dw = (double)sw;
+        dh = (double)sh;
+    }
+    g_mac_cx = ox + ((double)x * dw) / (double)w;
+    g_mac_cy = oy + ((double)y * dh) / (double)h;
     CGPoint pt = { g_mac_cx, g_mac_cy };
-    CGEventRef ev = g_CGEventCreateMouseEvent(NULL, 5 /* kCGEventMouseMoved */, pt, 0);
+    uint32_t type = 5u; /* kCGEventMouseMoved */
+    uint32_t btn = 0u;
+    if ((g_mac_btn_mask & 1u) != 0) {
+        type = 6u; /* kCGEventLeftMouseDragged */
+        btn = 0u;
+    } else if ((g_mac_btn_mask & 2u) != 0) {
+        type = 7u; /* kCGEventRightMouseDragged */
+        btn = 1u;
+    } else if (g_mac_btn_mask != 0) {
+        type = 27u; /* kCGEventOtherMouseDragged */
+        btn = g_mac_last_other_btn;
+    }
+    CGEventRef ev = g_CGEventCreateMouseEvent(NULL, type, pt, btn);
     if (!ev) return -2;
     g_CGEventPost(0 /* kCGHIDEventTap */, ev);
     g_CFRelease(ev);
@@ -724,9 +856,57 @@ int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
 int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
     load_apple_frameworks();
     if (!g_CGEventCreateMouseEvent || !g_CGEventPost) return -1;
+    if (button < 32u) {
+        uint32_t bit = 1u << button;
+        if (down) g_mac_btn_mask |= bit;
+        else g_mac_btn_mask &= ~bit;
+    }
+    if (button >= 2u && down) g_mac_last_other_btn = (uint32_t)button;
+    if (down) {
+        double now = mac_now_sec();
+        double dx = g_mac_cx - g_mac_last_click_x;
+        double dy = g_mac_cy - g_mac_last_click_y;
+        if (button == g_mac_last_click_btn && g_mac_click_state > 0 &&
+            now > 0.0 && (now - g_mac_last_click_t) <= 0.5 &&
+            (dx * dx + dy * dy) <= 25.0) {
+            g_mac_click_state++;
+        } else {
+            g_mac_click_state = 1;
+        }
+        g_mac_last_click_t = now;
+        g_mac_last_click_x = g_mac_cx;
+        g_mac_last_click_y = g_mac_cy;
+        g_mac_last_click_btn = button;
+    }
     uint32_t type = (button == 0) ? (down ? 1u : 2u) : (button == 1 ? (down ? 3u : 4u) : (down ? 25u : 26u));
     CGPoint pt = { g_mac_cx, g_mac_cy };
     CGEventRef ev = g_CGEventCreateMouseEvent(NULL, type, pt, button);
+    if (!ev) return -2;
+    if (g_CGEventSetIntegerValueField) {
+        int64_t cs = (button == g_mac_last_click_btn && g_mac_click_state > 0) ? g_mac_click_state : 1;
+        g_CGEventSetIntegerValueField(ev, 1u /* kCGMouseEventClickState */, cs);
+    }
+    g_CGEventPost(0, ev);
+    g_CFRelease(ev);
+    return 0;
+}
+
+static int32_t mac_scale_wheel(int16_t delta) {
+    if (delta == 0) return 0;
+    int32_t v = (int32_t)delta / 40;
+    if (v == 0) v = (delta > 0) ? 1 : -1;
+    if (v > 30) v = 30;
+    if (v < -30) v = -30;
+    return v;
+}
+
+int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) {
+    load_apple_frameworks();
+    if (!g_CGEventCreateScrollWheelEvent || !g_CGEventPost) return -1;
+    int32_t wy = mac_scale_wheel(delta_y);
+    int32_t wx = mac_scale_wheel(delta_x);
+    if (wx == 0 && wy == 0) return 0;
+    CGEventRef ev = g_CGEventCreateScrollWheelEvent(NULL, 1u /* kCGScrollEventUnitLine */, 2u, wy, wx);
     if (!ev) return -2;
     g_CGEventPost(0, ev);
     g_CFRelease(ev);
@@ -734,13 +914,7 @@ int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
 }
 
 int32_t bd_win_mouse_wheel(int16_t delta_y) {
-    load_apple_frameworks();
-    if (!g_CGEventCreateScrollWheelEvent || !g_CGEventPost) return -1;
-    CGEventRef ev = g_CGEventCreateScrollWheelEvent(NULL, 1 /* kCGScrollEventUnitLine */, 1, delta_y > 0 ? 3 : -3);
-    if (!ev) return -2;
-    g_CGEventPost(0, ev);
-    g_CFRelease(ev);
-    return 0;
+    return bd_win_mouse_wheel_xy(0, delta_y);
 }
 
 static uint16_t vk_to_macos_kc(uint16_t vk) {
@@ -762,16 +936,66 @@ static uint16_t vk_to_macos_kc(uint16_t vk) {
         case 0x21: return 116; case 0x22: return 121; case 0x23: return 119; case 0x24: return 115;
         case 0x25: return 123; case 0x26: return 126; case 0x27: return 124; case 0x28: return 125;
         case 0x2D: return 114; case 0x2E: return 117; case 0x5B: return 55; case 0x5C: return 54;
+        case 0x5D: return 110; /* VK_APPS -> kVK_ContextualMenu */
+        case 0x60: return 82; case 0x61: return 83; case 0x62: return 84; case 0x63: return 85;
+        case 0x64: return 86; case 0x65: return 87; case 0x66: return 88; case 0x67: return 89;
+        case 0x68: return 91; case 0x69: return 92;
+        case 0x6A: return 67; case 0x6B: return 69; case 0x6C: return 76; case 0x6D: return 78;
+        case 0x6E: return 65; case 0x6F: return 75;
+        case 0x90: return 71; /* Num Lock -> kVK_ANSI_KeypadClear */
+        case 0xAD: return 74; case 0xAE: return 73; case 0xAF: return 72;
         case 0xBA: return 41; case 0xBB: return 24; case 0xBC: return 43; case 0xBD: return 27;
         case 0xBE: return 47; case 0xBF: return 44; case 0xC0: return 50; case 0xDB: return 33;
         case 0xDC: return 42; case 0xDD: return 30; case 0xDE: return 39;
+        case 0xE2: return 10; /* VK_OEM_102 -> kVK_ISO_Section */
         default: return 0xFFFFu;
     }
+}
+
+static int mac_post_media_key(uint16_t vk, uint8_t down) {
+    int nx = -1;
+    switch (vk) {
+        case 0xAD: nx = 7;  break; /* NX_KEYTYPE_MUTE */
+        case 0xAE: nx = 1;  break; /* NX_KEYTYPE_SOUND_DOWN */
+        case 0xAF: nx = 0;  break; /* NX_KEYTYPE_SOUND_UP */
+        case 0xB0: nx = 17; break; /* NX_KEYTYPE_NEXT */
+        case 0xB1: nx = 18; break; /* NX_KEYTYPE_PREVIOUS */
+        case 0xB3: nx = 16; break; /* NX_KEYTYPE_PLAY */
+        default: return -1;
+    }
+    void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    void *ak = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
+    if (!lo || !ak) return -1;
+    void *(*fCls)(const char *) = (void *(*)(const char *))dlsym(lo, "objc_getClass");
+    void *(*fSel)(const char *) = (void *(*)(const char *))dlsym(lo, "sel_registerName");
+    void *fSend = dlsym(lo, "objc_msgSend");
+    void *(*fPoolPush)(void) = (void *(*)(void))dlsym(lo, "objc_autoreleasePoolPush");
+    void (*fPoolPop)(void *) = (void (*)(void *))dlsym(lo, "objc_autoreleasePoolPop");
+    if (!fCls || !fSel || !fSend) return -1;
+    void *cls = fCls("NSEvent");
+    if (!cls) return -1;
+    void *pool = fPoolPush ? fPoolPush() : NULL;
+    int rc = -1;
+    long state = down ? 0x0A00L : 0x0B00L;
+    long data1 = ((long)nx << 16) | state;
+    CGPoint zero = { 0.0, 0.0 };
+    typedef void *(*pEvOther)(void *, void *, unsigned long, CGPoint, unsigned long, double, long, void *, short, long, long);
+    void *ns = ((pEvOther)fSend)(cls, fSel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+                                 14UL /* NSEventTypeSystemDefined */, zero, (unsigned long)state, 0.0, 0L, NULL, (short)8, data1, -1L);
+    if (ns) {
+        CGEventRef cg = (CGEventRef)((void *(*)(void *, void *))fSend)(ns, fSel("CGEvent"));
+        if (cg && g_CGEventPost) { g_CGEventPost(0, cg); rc = 0; }
+    }
+    if (pool && fPoolPop) fPoolPop(pool);
+    return rc;
 }
 
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
     load_apple_frameworks();
     if (!g_CGEventCreateKeyboardEvent || !g_CGEventPost) return -1;
+    if (vk >= 0xADu && vk <= 0xB3u) {
+        if (mac_post_media_key(vk, down) == 0) return 0;
+    }
     uint16_t kc = vk_to_macos_kc(vk);
     if (kc == 0xFFFFu) return -1;
     CGEventRef ev = g_CGEventCreateKeyboardEvent(NULL, kc, down ? 1 : 0);
@@ -781,15 +1005,40 @@ int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
     return 0;
 }
 
-int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
-    load_apple_frameworks();
-    if (!g_CGEventCreateKeyboardEvent || !g_CGEventKeyboardSetUnicodeString || !g_CGEventPost) return -1;
+static uint16_t g_mac_high_surr[2] = { 0, 0 };
+
+static int32_t mac_post_unicode(const uint16_t *units, unsigned long count, uint8_t down) {
     CGEventRef ev = g_CGEventCreateKeyboardEvent(NULL, 0, down ? 1 : 0);
     if (!ev) return -2;
-    g_CGEventKeyboardSetUnicodeString(ev, 1, &utf16);
+    g_CGEventKeyboardSetUnicodeString(ev, count, units);
     g_CGEventPost(0, ev);
     g_CFRelease(ev);
     return 0;
+}
+
+int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
+    load_apple_frameworks();
+    if (!g_CGEventCreateKeyboardEvent || !g_CGEventKeyboardSetUnicodeString || !g_CGEventPost) return -1;
+    int slot = down ? 1 : 0;
+    if (utf16 >= 0xD800u && utf16 <= 0xDBFFu) {
+        if (g_mac_high_surr[slot] != 0) (void)mac_post_unicode(&g_mac_high_surr[slot], 1, down);
+        g_mac_high_surr[slot] = utf16;
+        return 0;
+    }
+    if (utf16 >= 0xDC00u && utf16 <= 0xDFFFu) {
+        if (g_mac_high_surr[slot] != 0) {
+            uint16_t pair[2] = { g_mac_high_surr[slot], utf16 };
+            g_mac_high_surr[slot] = 0;
+            return mac_post_unicode(pair, 2, down);
+        }
+        return mac_post_unicode(&utf16, 1, down);
+    }
+    if (g_mac_high_surr[slot] != 0) {
+        uint16_t lone = g_mac_high_surr[slot];
+        g_mac_high_surr[slot] = 0;
+        (void)mac_post_unicode(&lone, 1, down);
+    }
+    return mac_post_unicode(&utf16, 1, down);
 }
 
 // ---- macOS Clipboard via direct NSPasteboard UTF-8 (concealed password-manager blocking, adapted from MIT vein) ----
@@ -882,7 +1131,7 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
 
 // ---- Apple Silicon VideoToolbox Hardware H.264 / H.265 / HDR10 Main10 Encoder ----
 static VTCompressionSessionRef g_vt_sess = NULL;
-static uint32_t g_vt_w = 0, g_vt_h = 0, g_vt_fps = 60;
+static uint32_t g_vt_w = 0, g_vt_h = 0, g_vt_fps = 60, g_vt_bitrate_bps = 0;
 static int g_vt_is_hevc = 0;
 static uint64_t g_vt_frame = 0;
 static uint8_t *g_vt_out = NULL;
@@ -947,7 +1196,7 @@ void bd_h264_close(void) {
     g_vt_prev_rgba = NULL;
     g_vt_prev_cap = 0;
     g_vt_has_prev = 0;
-    g_vt_w = 0; g_vt_h = 0; g_vt_is_hevc = 0; g_vt_frame = 0;
+    g_vt_w = 0; g_vt_h = 0; g_vt_bitrate_bps = 0; g_vt_is_hevc = 0; g_vt_frame = 0;
 }
 
 static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
@@ -964,14 +1213,16 @@ static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h
     }
     CFStringRef kRT = g_CFStringCreateWithCString(NULL, "RealTime", 0x08000100u);
     CFStringRef kReord = g_CFStringCreateWithCString(NULL, "AllowFrameReordering", 0x08000100u);
-    CFStringRef kBR = g_CFStringCreateWithCString(NULL, "AverageBitRate", 0x08000100u);
+    CFStringRef kBR = g_kVTPropAvgBitRate ? g_kVTPropAvgBitRate : g_CFStringCreateWithCString(NULL, "AverageBitRate", 0x08000100u);
     CFStringRef kProf = g_CFStringCreateWithCString(NULL, "ProfileLevel", 0x08000100u);
+    int32_t init_br = (int32_t)(bitrate_bps ? (bitrate_bps > 0x7FFFFFFFu ? 0x7FFFFFFFu : bitrate_bps) : 4000000u);
     if (kRT && g_kCFBooleanTrue) { g_VTSetProp(sess, kRT, g_kCFBooleanTrue); g_CFRelease(kRT); }
     if (kReord && g_kCFBooleanFalse) { g_VTSetProp(sess, kReord, g_kCFBooleanFalse); g_CFRelease(kReord); }
     if (kBR && g_CFNumberCreate) {
-        int32_t br = (int32_t)(bitrate_bps ? bitrate_bps : 4000000u);
-        CFNumberRef n = g_CFNumberCreate(NULL, 3 /* kCFNumberSInt32Type */, &br);
+        CFNumberRef n = g_CFNumberCreate(NULL, 3 /* kCFNumberSInt32Type */, &init_br);
         if (n) { g_VTSetProp(sess, kBR, n); g_CFRelease(n); }
+        if (!g_kVTPropAvgBitRate) g_CFRelease(kBR);
+    } else if (kBR && !g_kVTPropAvgBitRate) {
         g_CFRelease(kBR);
     }
     if (kProf && is_hevc && is_hdr10) {
@@ -982,7 +1233,7 @@ static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h
     if (g_VTPrepare) g_VTPrepare(sess);
 
     g_vt_sess = sess;
-    g_vt_w = w; g_vt_h = h; g_vt_fps = fps ? fps : 60u; g_vt_is_hevc = is_hevc; g_vt_frame = 0;
+    g_vt_w = w; g_vt_h = h; g_vt_fps = fps ? fps : 60u; g_vt_bitrate_bps = (uint32_t)init_br; g_vt_is_hevc = is_hevc; g_vt_frame = 0;
     return 0;
 }
 
@@ -991,9 +1242,30 @@ int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps)
 int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(1, 1, w, h, fps, bitrate_bps); }
 
 int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h, int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
-    (void)bitrate_bps;
     if (out_flags) *out_flags = 0;
     if (!g_vt_sess || !rgba || !out_buf || !g_CVPBCreate || src_w < 64 || src_h < 64 || g_vt_w == 0 || g_vt_h == 0) return -1;
+    // Live adaptive bitrate update when target differs by >= 10% (no session restart).
+    if (bitrate_bps > 0 && g_VTSetProp && g_CFNumberCreate && g_CFRelease) {
+        uint32_t prev = g_vt_bitrate_bps;
+        uint32_t diff = (bitrate_bps > prev) ? (bitrate_bps - prev) : (prev - bitrate_bps);
+        if (prev == 0 || (uint64_t)diff * 10u >= (uint64_t)prev) {
+            CFStringRef kBR = g_kVTPropAvgBitRate;
+            int owned = 0;
+            if (!kBR && g_CFStringCreateWithCString) {
+                kBR = g_CFStringCreateWithCString(NULL, "AverageBitRate", 0x08000100u);
+                owned = 1;
+            }
+            if (kBR) {
+                int32_t br = (bitrate_bps > 0x7FFFFFFFu) ? 0x7FFFFFFF : (int32_t)bitrate_bps;
+                CFNumberRef n = g_CFNumberCreate(NULL, 3 /* kCFNumberSInt32Type */, &br);
+                if (n) {
+                    if (g_VTSetProp(g_vt_sess, kBR, n) == 0) g_vt_bitrate_bps = (uint32_t)br;
+                    g_CFRelease(n);
+                }
+                if (owned) g_CFRelease(kBR);
+            }
+        }
+    }
     // Skip encoding when frame is byte-identical to previous frame (0 KB/s idle desktop bandwidth).
     size_t rgba_sz = (size_t)src_w * (size_t)src_h * 4u;
     if (!force_key && g_vt_has_prev && g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz && memcmp(g_vt_prev_rgba, rgba, rgba_sz) == 0) {
@@ -1196,31 +1468,47 @@ int32_t bd_display_list(uint8_t *dst, size_t cap) {
         CGDirectDisplayID d = g_mac_mon_cnt > 0 ? g_mac_mons[i] : active_mac_display();
         size_t w = g_CGDisplayPixelsWide ? g_CGDisplayPixelsWide(d) : 0;
         size_t h = g_CGDisplayPixelsHigh ? g_CGDisplayPixelsHigh(d) : 0;
-        int n = snprintf((char *)dst + pos, cap - pos, "%u|CGDisplay-%u|%zu|%zu|60|%d|0|Apple CoreGraphics\n", i, d, w, h, i == 0 ? 1 : 0);
+        uint32_t hz = 60u;
+        if (g_CGDisplayCopyDisplayMode && g_CGDisplayModeGetRefreshRate) {
+            CGDisplayModeRef cur = g_CGDisplayCopyDisplayMode(d);
+            if (cur) {
+                double r = g_CGDisplayModeGetRefreshRate(cur);
+                if (r > 0.0) hz = (uint32_t)(r + 0.5);
+                if (g_CGDisplayModeRelease) g_CGDisplayModeRelease(cur);
+            }
+        }
+        int n = snprintf((char *)dst + pos, cap - pos, "%u|CGDisplay-%u|%zu|%zu|%u|%d|0|Apple CoreGraphics\n", i, d, w, h, hz, i == 0 ? 1 : 0);
         if (n > 0 && pos + (size_t)n < cap) pos += (size_t)n;
     }
     return (int32_t)pos;
 }
 
 int32_t bd_display_set_mode(int32_t mon_idx, uint32_t width, uint32_t height, uint32_t hz) {
-    (void)hz;
     active_mac_display();
-    if (!g_CGDisplayCopyAllDisplayModes || !g_CGDisplaySetDisplayMode) return -1;
+    if (!g_CGDisplayCopyAllDisplayModes || !g_CGDisplaySetDisplayMode ||
+        !g_CFArrayGetCount || !g_CFArrayGetValueAtIndex ||
+        !g_CGDisplayModeGetWidth || !g_CGDisplayModeGetHeight) return -1;
     CGDirectDisplayID d = (mon_idx >= 0 && (uint32_t)mon_idx < g_mac_mon_cnt) ? g_mac_mons[mon_idx] : active_mac_display();
     CFArrayRef modes = g_CGDisplayCopyAllDisplayModes(d, NULL);
     if (!modes) return -2;
     CFIndex n = g_CFArrayGetCount(modes);
-    CGDisplayModeRef best = NULL;
-    double best_err = 1e18;
+    CGDisplayModeRef exact = NULL;
+    double best_hz_diff = 1e18;
     for (CFIndex i = 0; i < n; i++) {
         CGDisplayModeRef m = (CGDisplayModeRef)g_CFArrayGetValueAtIndex(modes, i);
         size_t mw = g_CGDisplayModeGetWidth(m), mh = g_CGDisplayModeGetHeight(m);
-        double err = (double)llabs((long long)mw - (long long)width) + (double)llabs((long long)mh - (long long)height);
-        if (err < best_err) { best_err = err; best = m; }
+        if (mw == width && mh == height) {
+            double mhz = g_CGDisplayModeGetRefreshRate ? g_CGDisplayModeGetRefreshRate(m) : 0.0;
+            double diff = (hz > 0 && mhz > 0.0) ? ((mhz > (double)hz) ? (mhz - (double)hz) : ((double)hz - mhz)) : 0.0;
+            if (!exact || diff < best_hz_diff) {
+                exact = m;
+                best_hz_diff = diff;
+            }
+        }
     }
-    int32_t rc = best ? g_CGDisplaySetDisplayMode(d, best, NULL) : -3;
+    int32_t rc = exact ? g_CGDisplaySetDisplayMode(d, exact, NULL) : -2;
     g_CFRelease(modes);
-    return rc == 0 ? 0 : -4;
+    return rc == 0 ? 0 : (exact ? -4 : -2);
 }
 
 int32_t bd_display_match(int32_t action, int32_t mon_idx, uint32_t req_w, uint32_t req_h) {
@@ -1249,10 +1537,11 @@ int32_t bd_audio_start(void) { return -1; }
 int32_t bd_audio_read_adpcm(uint8_t *dst, size_t cap) { (void)dst; (void)cap; return 0; }
 void bd_audio_stop(void) {}
 void bd_win_trim_memory(void) {}
-int32_t bd_service_manage(int32_t action) { (void)action; return 0; }
+int32_t bd_service_manage(int32_t action) { (void)action; return -1; }
 int32_t bd_service_run(void) { return -1; }
 int32_t bd_send_sas(void) { return -1; }
 int32_t bd_term_init(void) {
+    bd_mac_watch_parent();
     if (!isatty(STDOUT_FILENO)) return 0;
     if (getenv("NO_COLOR") != NULL) return 0;
     const char *term = getenv("TERM");

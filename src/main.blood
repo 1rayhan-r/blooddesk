@@ -167,7 +167,10 @@ priv fn run_cli() -> u8 needs {
             print_usage()?
             return 2
         }
-        let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_SERVER_PORT)?
+        let port = match parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_SERVER_PORT) {
+            .Some(v) => v
+            .None => return 2
+        }
         let cli_rkey = parse_str_flag(args, "--relay-key", "")
         let relay_key = if !cli_rkey.is_empty() { cli_rkey } else { std.sys.Env.var("BDK_RELAY_KEY") ?? "" }
         blooddesk.net.serve_rendezvous(port, 0, relay_key)?
@@ -197,7 +200,7 @@ priv fn run_cli() -> u8 needs {
             std.sys.Stdio.eprintln("[blooddesk] invalid or unresolvable --server address '$server' (expected host:port)")
             return 2
         }
-        blooddesk.net.probe_peer(server, target_id, relay_key)?
+        return blooddesk.net.probe_peer(server, target_id, relay_key)?
     } else if cmd == "host" {
         let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--relay-key", "--gui-ipc", "--hdr", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover"]
         let takes_val = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--relay-key"]
@@ -206,8 +209,14 @@ priv fn run_cli() -> u8 needs {
             print_usage()?
             return 2
         }
-        let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_HOST_PORT)?
-        let raw_fps = parse_u32_flag(args, "--fps", 60)?
+        let port = match parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_HOST_PORT) {
+            .Some(v) => v
+            .None => return 2
+        }
+        let raw_fps = match parse_u32_flag(args, "--fps", 60) {
+            .Some(v) => v
+            .None => return 2
+        }
         if raw_fps < 5 || raw_fps > 120 {
             std.sys.Stdio.eprintln("[blooddesk] invalid --fps value '$raw_fps': must be between 5 and 120")
             return 2
@@ -216,6 +225,16 @@ priv fn run_cli() -> u8 needs {
         let cli_pin = parse_str_flag(args, "--pin", "")
         let env_pin = std.sys.Env.var("BDK_PIN") ?? ""
         let pin = if !cli_pin.is_empty() { cli_pin } else { env_pin }
+        if !pin.is_empty() {
+            if !is_digits_only(pin) {
+                std.sys.Stdio.eprintln("[blooddesk] invalid --pin value '$pin': PIN must contain only digits")
+                return 2
+            }
+            if pin.len() > 9 {
+                std.sys.Stdio.eprintln("[blooddesk] invalid --pin value '$pin': PIN must be at most 9 digits")
+                return 2
+            }
+        }
         let password = parse_str_flag(args, "--password", "")
         let public_host = parse_str_flag(args, "--public", "")
         let relay_addr = parse_str_flag(args, "--relay", "")
@@ -311,8 +330,6 @@ priv fn run_display_cli(args: Vec<str>) -> u8 needs {
     blooddesk.platform.DeskPlatform,
 } fails {
     std.sys.IoError,
-    std.Malformed,
-    std.Overflow,
 } {
     let sub = if args.len() >= 2 { args[1] } else { "list" }
     if sub == "list" {
@@ -346,10 +363,22 @@ priv fn run_display_cli(args: Vec<str>) -> u8 needs {
             std.sys.Stdio.write_out(out.view_of())?
         }
     } else if sub == "resize" {
-        let mon = parse_u32_flag(args, "--monitor", 0)?.to_i32()
-        let w = parse_u32_flag(args, "--width", 0)?
-        let h = parse_u32_flag(args, "--height", 0)?
-        let hz = parse_u32_flag(args, "--hz", 60)?
+        let mon = match parse_u32_flag(args, "--monitor", 0) {
+            .Some(v) => v.to_i32()
+            .None => return 2
+        }
+        let w = match parse_u32_flag(args, "--width", 0) {
+            .Some(v) => v
+            .None => return 2
+        }
+        let h = match parse_u32_flag(args, "--height", 0) {
+            .Some(v) => v
+            .None => return 2
+        }
+        let hz = match parse_u32_flag(args, "--hz", 60) {
+            .Some(v) => v
+            .None => return 2
+        }
         if w < 640 || h < 480 {
             std.sys.Stdio.eprintln("Usage: blooddesk display resize [--monitor 0] --width 1920 --height 1080 [--hz 60]")
             return 2
@@ -357,14 +386,26 @@ priv fn run_display_cli(args: Vec<str>) -> u8 needs {
         let rc = blooddesk.platform.DeskPlatform.display_set_mode(mon, w, h, hz)
         if rc == 0 {
             std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Display #$mon switched to ${w}x${h} @ ${hz} Hz\n").view_of())?
+        } else if rc == -2 {
+            std.sys.Stdio.eprintln("[blooddesk] No exact matching resolution/Hz mode (${w}x${h} @ ${hz} Hz) was found for monitor #$mon")
+            return 1
         } else {
             std.sys.Stdio.eprintln("[blooddesk] Display resize failed (code=$rc; verify resolution is supported by monitor #$mon)")
             return 1
         }
     } else if sub == "add" {
-        let w = parse_u32_flag(args, "--width", 1920)?
-        let h = parse_u32_flag(args, "--height", 1080)?
-        let hz = parse_u32_flag(args, "--hz", 60)?
+        let w = match parse_u32_flag(args, "--width", 1920) {
+            .Some(v) => v
+            .None => return 2
+        }
+        let h = match parse_u32_flag(args, "--height", 1080) {
+            .Some(v) => v
+            .None => return 2
+        }
+        let hz = match parse_u32_flag(args, "--hz", 60) {
+            .Some(v) => v
+            .None => return 2
+        }
         let rc = blooddesk.platform.DeskPlatform.display_vdd_manage(1, w, h, hz)
         if rc == 1 {
             std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Virtual display (MttVDD) enabled at ${w}x${h} @ ${hz} Hz\n").view_of())?
@@ -428,15 +469,20 @@ priv fn run_status_cli(as_json: bool) needs {
             lan_ip = addrs[i].text()
         }
     }
+    let listening = probe_local_host_port(blooddesk.net.DEFAULT_HOST_PORT)
     if as_json {
-        let j = "{\"version\":\"${blooddesk.term.VERSION}\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
+        let j = "{\"version\":\"${blooddesk.term.VERSION}\",\"device_id\":\"$id_str\",\"lan_ip\":\"$lan_ip\",\"tailscale_ip\":\"$ts_ip\",\"listening\":$listening,\"display\":\"$sz_txt\",\"monitors\":$mon_cnt,\"unattended\":$has_pass,\"service\":\"$svc_lbl\",\"vdd\":\"$vdd_lbl\"}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(j).view_of())?
     } else {
         let ansi = blooddesk.term.init()
         let out = std.bytes.Bytes.with_capacity(2048)
         blooddesk.term.push_banner(mut out, ansi, "Host Telemetry & Status")
         blooddesk.term.push_kv(mut out, ansi, "Device ID       : ", id_str, blooddesk.term.C_BONE)
-        blooddesk.term.push_kv(mut out, ansi, "LAN HTTPS       : ", "https://$lan_ip:21118 (TLS 1.3)", blooddesk.term.C_BLOOD_HI)
+        if listening {
+            blooddesk.term.push_kv(mut out, ansi, "LAN HTTPS       : ", "https://$lan_ip:${blooddesk.net.DEFAULT_HOST_PORT} (TLS 1.3, listening)", blooddesk.term.C_LIVE)
+        } else {
+            blooddesk.term.push_kv(mut out, ansi, "Default Port    : ", "${blooddesk.net.DEFAULT_HOST_PORT} (not listening on 127.0.0.1 — host stopped or custom port)", blooddesk.term.C_MUTED)
+        }
         blooddesk.term.push_kv(mut out, ansi, "Tailscale IP    : ", if ts_ip.is_empty() { "(none)" } else { ts_ip }, blooddesk.term.C_TEXT)
         blooddesk.term.push_kv(mut out, ansi, "Active Display  : ", "$sz_txt ($mon_cnt monitor(s))", blooddesk.term.C_TEXT)
         blooddesk.term.push_kv(mut out, ansi, "Virtual Display : ", vdd_lbl, blooddesk.term.C_TEXT)
@@ -451,11 +497,13 @@ priv fn run_wake_cli(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     blooddesk.platform.DeskPlatform,
 } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("Usage: blooddesk wake <AA:BB:CC:DD:EE:FF> [--ip 255.255.255.255] [--port 9]")
-        return 2
+    let mac_str = match find_positional_arg(args, ["--ip", "--port"]) {
+        .Some(m) => m
+        .None => {
+            std.sys.Stdio.eprintln("Usage: blooddesk wake <AA:BB:CC:DD:EE:FF> [--ip 255.255.255.255] [--port 9]")
+            return 2
+        }
     }
-    let mac_str = args[1]
     let mac = match try blooddesk.proto.parse_mac_address(mac_str) {
         .Ok(m) => m
         .Err(_) => {
@@ -465,7 +513,10 @@ priv fn run_wake_cli(args: Vec<str>) -> u8 needs {
     }
     let magic = blooddesk.proto.build_wol_magic_packet(mac)
     let ip_str = parse_str_flag(args, "--ip", "255.255.255.255")
-    let port = parse_u16_flag(args, "--port", 9)?
+    let port = match parse_u16_flag(args, "--port", 9) {
+        .Some(v) => v
+        .None => return 2
+    }
     let bcast_be: u32 = if ip_str == "255.255.255.255" {
         0xffff_ffff
     } else {
@@ -514,6 +565,9 @@ priv fn run_service_cli(args: Vec<str>) -> u8 needs {
         let rc = blooddesk.platform.DeskPlatform.service_manage(1)
         if rc == 0 {
             std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Installed & started BloodDeskService (SYSTEM — Lock Screen, Ctrl+Alt+Del & UAC supported).\n").view_of())?
+        } else if rc == -1 {
+            std.sys.Stdio.eprintln("[blooddesk] Service management is not supported on this platform yet")
+            return 1
         } else {
             std.sys.Stdio.eprintln("[blooddesk] Service install failed (code=$rc; run from an Administrator / elevated terminal)")
             return 1
@@ -522,6 +576,9 @@ priv fn run_service_cli(args: Vec<str>) -> u8 needs {
         let rc = blooddesk.platform.DeskPlatform.service_manage(2)
         if rc == 0 {
             std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Stopped & uninstalled BloodDeskService.\n").view_of())?
+        } else if rc == -1 {
+            std.sys.Stdio.eprintln("[blooddesk] Service management is not supported on this platform yet")
+            return 1
         } else {
             std.sys.Stdio.eprintln("[blooddesk] Service uninstall failed (code=$rc; run as Administrator)")
             return 1
@@ -730,33 +787,108 @@ priv fn has_flag(args: Vec<str>, flag: str) -> bool {
     false
 }
 
+priv fn is_digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn find_positional_arg(args: Vec<str>, takes_val: [str]) -> Option<str> {
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            return if i + 1 < args.len() { Option.Some(args[i + 1].clone()) } else { Option.None }
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            let has_val = false
+            for v in takes_val {
+                if a == v { has_val = true }
+            }
+            i += if has_val { 2 } else { 1 }
+            continue
+        }
+        return Option.Some(a.clone())
+    }
+    Option.None
+}
+
+priv fn probe_local_host_port(port: u16) -> bool needs { std.sys.Net } {
+    let sa = match try std.sys.SocketAddr.parse("127.0.0.1:$port") {
+        .Ok(addr) => addr
+        .Err(_) => return false
+    }
+    match move try std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 0, nsec: 200_000_000 })) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn parse_flag_raw(args: Vec<str>, flag: str) -> Option<str> {
+    let found: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--" { break }
+        if args[i] == flag && i + 1 < args.len() {
+            found = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    found
+}
+
 priv fn parse_str_flag(args: Vec<str>, flag: str, fallback: str) -> str {
-    for i in 0..args.len() {
-        if args[i] == flag && i + 1 < args.len() {
-            return args[i + 1].clone()
-        }
-    }
-    fallback.clone()
+    parse_flag_raw(args, flag) ?? fallback.clone()
 }
 
-priv fn parse_u16_flag(args: Vec<str>, flag: str, fallback: u16) -> u16 fails { std.Malformed, std.Overflow } {
-    for i in 0..args.len() {
-        if args[i] == flag && i + 1 < args.len() {
-            let v = std.num.parse_u64(args[i + 1])?
-            if v > 65_535 { fail std.Overflow {} }
-            return v.to_u16()
+priv fn parse_u16_flag(args: Vec<str>, flag: str, fallback: u16) -> Option<u16> needs { std.sys.Stdio } {
+    let raw = match parse_flag_raw(args, flag) {
+        .Some(v) => v
+        .None => return .Some(fallback)
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    match parsed {
+        .Some(v) => {
+            if v >= 1 && v <= 65_535 {
+                .Some(v.to_u16())
+            } else {
+                std.sys.Stdio.eprintln("[blooddesk] invalid $flag value '$raw' (expected integer 1-65535)")
+                .None
+            }
+        }
+        .None => {
+            std.sys.Stdio.eprintln("[blooddesk] invalid $flag value '$raw' (expected integer 1-65535)")
+            .None
         }
     }
-    fallback
 }
 
-priv fn parse_u32_flag(args: Vec<str>, flag: str, fallback: u32) -> u32 fails { std.Malformed, std.Overflow } {
-    for i in 0..args.len() {
-        if args[i] == flag && i + 1 < args.len() {
-            let v = std.num.parse_u64(args[i + 1])?
-            if v > 4_294_967_295 { fail std.Overflow {} }
-            return v.to_u32()
+priv fn parse_u32_flag(args: Vec<str>, flag: str, fallback: u32) -> Option<u32> needs { std.sys.Stdio } {
+    let raw = match parse_flag_raw(args, flag) {
+        .Some(v) => v
+        .None => return .Some(fallback)
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    match parsed {
+        .Some(v) => {
+            if v <= 4_294_967_295 {
+                .Some(v.to_u32())
+            } else {
+                std.sys.Stdio.eprintln("[blooddesk] invalid $flag value '$raw' (expected integer 0-4294967295)")
+                .None
+            }
+        }
+        .None => {
+            std.sys.Stdio.eprintln("[blooddesk] invalid $flag value '$raw' (expected integer 0-4294967295)")
+            .None
         }
     }
-    fallback
 }

@@ -240,3 +240,12 @@ test "relay_auth_allowed enforces constant-time shared key digest when configure
     assert !relay_auth_allowed("s3cr3t-relay", .AuthProof, [])
     assert !relay_auth_allowed("s3cr3t-relay", .RendezvousRegister, good)
 }
+
+test "next_relay_backoff doubles exponentially from 3s to 30s cap (#50)" {
+    assert next_relay_backoff(0) == 3_000_000_000
+    assert next_relay_backoff(3_000_000_000) == 6_000_000_000
+    assert next_relay_backoff(6_000_000_000) == 12_000_000_000
+    assert next_relay_backoff(12_000_000_000) == 24_000_000_000
+    assert next_relay_backoff(24_000_000_000) == 30_000_000_000
+    assert next_relay_backoff(30_000_000_000) == 30_000_000_000
+}

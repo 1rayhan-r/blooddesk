@@ -76,3 +76,45 @@ test "resolve_socket_addr handles IP literals and localhost hostnames (#10)" {
         assert blooddesk.net.resolve_socket_addr("localhost:99999") is .None
     }
 }
+
+test "trim_utf8_boundary preserves valid UTF-8 and drops split trailing codepoints (#48)" {
+    // Plain ASCII unchanged
+    assert blooddesk.platform.trim_utf8_boundary(std.bytes.of_str("hello").view_of()) == 5
+    assert blooddesk.platform.trim_utf8_boundary([]) == 0
+
+    // 2-byte 'ă' (0xC4 0x83): complete stays, split drops leading byte
+    let two_ok: [u8; 3] = ['a', 0xC4, 0x83]
+    let two_cut: [u8; 2] = ['a', 0xC4]
+    assert blooddesk.platform.trim_utf8_boundary(two_ok) == 3
+    assert blooddesk.platform.trim_utf8_boundary(two_cut) == 1
+
+    // 4-byte emoji '😀' (0xF0 0x9F 0x98 0x80): complete stays, 1/2/3-byte splits drop sequence
+    let four_ok: [u8; 5] = ['x', 0xF0, 0x9F, 0x98, 0x80]
+    let four_c3: [u8; 4] = ['x', 0xF0, 0x9F, 0x98]
+    let four_c2: [u8; 3] = ['x', 0xF0, 0x9F]
+    let four_c1: [u8; 2] = ['x', 0xF0]
+    assert blooddesk.platform.trim_utf8_boundary(four_ok) == 5
+    assert blooddesk.platform.trim_utf8_boundary(four_c3) == 1
+    assert blooddesk.platform.trim_utf8_boundary(four_c2) == 1
+    assert blooddesk.platform.trim_utf8_boundary(four_c1) == 1
+
+    // Stray continuation byte after ASCII drops only the stray byte
+    let stray: [u8; 2] = ['a', 0x80]
+    assert blooddesk.platform.trim_utf8_boundary(stray) == 1
+}
+
+test "PIN digit validation, duplicate flag last-wins, and wake positional MAC (#51)" {
+    assert is_digits_only("001234")
+    assert is_digits_only("1234567")
+    assert !is_digits_only("")
+    assert !is_digits_only("abc123")
+    assert !is_digits_only("12 34")
+
+    assert parse_str_flag(["host", "--pin", "111111", "--pin", "222222"], "--pin", "") == "222222"
+    assert parse_flag_raw(["server", "--port", "21116", "--port", "22222"], "--port") is .Some("22222")
+    assert parse_flag_raw(["host", "--pin", "111111", "--", "--pin", "999999"], "--pin") is .Some("111111")
+
+    assert find_positional_arg(["wake", "AA:BB:CC:DD:EE:FF", "--ip", "127.0.0.1"], ["--ip", "--port"]) is .Some("AA:BB:CC:DD:EE:FF")
+    assert find_positional_arg(["wake", "--ip", "127.0.0.1", "AA:BB:CC:DD:EE:FF"], ["--ip", "--port"]) is .Some("AA:BB:CC:DD:EE:FF")
+    assert find_positional_arg(["wake", "--ip", "127.0.0.1", "--port", "9"], ["--ip", "--port"]) is .None
+}

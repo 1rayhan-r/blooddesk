@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "3.4.6"
+    version: "3.4.7"
     entry: "blooddesk.main"
     src: "src"
     deps: [
@@ -18,6 +18,7 @@ Package {
             "bd_win_mouse_move",
             "bd_win_mouse_button",
             "bd_win_mouse_wheel",
+            "bd_win_mouse_wheel_xy",
             "bd_win_key_event",
             "bd_win_key_unicode",
             "bd_win_clipboard_get",

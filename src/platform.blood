@@ -1,5 +1,41 @@
 namespace blooddesk.platform
 
+/// Maximum clipboard payload size (1 MiB) before UTF-8 boundary trimming.
+pub const CLIPBOARD_MAX_BYTES: u64 = 1_048_576
+
+/// Returns the largest byte length `<= bytes.len` that does not cut a UTF-8 codepoint mid-sequence.
+pub fn trim_utf8_boundary(bytes: [u8]) -> u64 {
+    let n = bytes.len
+    if n == 0 { return 0 }
+    if bytes[n - 1] < 0x80 { return n }
+    let i = n - 1
+    let cont: u64 = 0
+    while (bytes[i] & 0xC0) == 0x80 {
+        cont += 1
+        if i == 0 || cont >= 4 { return i }
+        i -= 1
+    }
+    let lead = bytes[i]
+    if lead < 0x80 { return i + 1 }
+    let expect: u64 = if lead >= 0xC2 && lead <= 0xDF {
+        2
+    } else if lead >= 0xE0 && lead <= 0xEF {
+        3
+    } else if lead >= 0xF0 && lead <= 0xF4 {
+        4
+    } else {
+        return i
+    }
+    let have = n - i
+    if have == expect {
+        n
+    } else if have < expect {
+        i
+    } else {
+        i + expect
+    }
+}
+
 /// Captured screen dimensions in physical pixels.
 @derive(Copy, Eq, Show)
 pub struct ScreenSize {
@@ -26,6 +62,7 @@ extern service NativeHost {
     fn mouse_move(x: u16, y: u16, w: u16, h: u16) -> i32 = "bd_win_mouse_move"
     fn mouse_button(button: u8, down: u8) -> i32 = "bd_win_mouse_button"
     fn mouse_wheel(delta_y: i16) -> i32 = "bd_win_mouse_wheel"
+    fn mouse_wheel_xy(delta_x: i16, delta_y: i16) -> i32 = "bd_win_mouse_wheel_xy"
     fn key_event(vk: u16, down: u8) -> i32 = "bd_win_key_event"
     fn key_unicode(utf16: u16, down: u8) -> i32 = "bd_win_key_unicode"
     fn clipboard_get(@ptr mut dst: [u8], dst_cap: u64) -> i32 = "bd_win_clipboard_get"
@@ -124,6 +161,7 @@ pub service DeskPlatform {
     fn mouse_move(x: u16, y: u16, w: u16, h: u16)
     fn mouse_button(button: u8, down: bool)
     fn mouse_wheel(delta_y: i16)
+    fn mouse_wheel_xy(delta_x: i16, delta_y: i16)
     fn key_event(vk: u16, down: bool)
     fn key_unicode(utf16: u16, down: bool)
     fn clipboard_get() -> str
@@ -228,6 +266,10 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         let _ = NativeHost.mouse_wheel(delta_y)
     }
 
+    fn mouse_wheel_xy(delta_x: i16, delta_y: i16) {
+        let _ = NativeHost.mouse_wheel_xy(delta_x, delta_y)
+    }
+
     fn key_event(vk: u16, down: bool) {
         let _ = NativeHost.key_event(vk, if down { 1 } else { 0 })
     }
@@ -237,10 +279,13 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
     }
 
     fn clipboard_get() -> str {
-        let buf: Vec<u8> = Vec.filled<u8>(65_536, 0)
-        let n = NativeHost.clipboard_get(mut buf.items.slice_mut(0, 65_536), 65_536)
+        let buf: Vec<u8> = Vec.filled<u8>(CLIPBOARD_MAX_BYTES, 0)
+        let n = NativeHost.clipboard_get(mut buf.items.slice_mut(0, CLIPBOARD_MAX_BYTES), CLIPBOARD_MAX_BYTES)
         if n <= 0 { return "" }
-        std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+        let raw = n.to_u64()
+        let bounded = if raw > CLIPBOARD_MAX_BYTES { CLIPBOARD_MAX_BYTES } else { raw }
+        let take = trim_utf8_boundary(buf.view_of()[0..bounded])
+        std.text.from_utf8_slice(buf.view_of()[0..take]) ?? ""
     }
 
     fn clipboard_set(text: str) {

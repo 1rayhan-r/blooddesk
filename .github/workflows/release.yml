@@ -16,9 +16,25 @@ permissions:
 
 jobs:
   build-linux:
-    name: Build & Upload blooddesk-linux-x86_64
+    name: Build blooddesk-linux-x86_64 (glibc 2.35)
     runs-on: ubuntu-latest
+    container: ubuntu:22.04
     steps:
+      - name: Install build dependencies (Ubuntu 22.04 / glibc 2.35)
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            curl ca-certificates gnupg gcc g++ libatomic1 xz-utils zstd dpkg-dev python3 git
+          curl -fsSL --retry 5 --retry-delay 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" \
+            > /etc/apt/sources.list.d/llvm.list
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends clang-18 lld-18
+          ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          ln -sf /usr/bin/clang-18 /usr/local/bin/cc
+
       - uses: actions/checkout@v4
 
       - name: Install Blood 0.0.28
@@ -39,6 +55,8 @@ jobs:
           blood build --release --opt z --lto full -o blooddesk-linux-x86_64
           bash scripts/build-cli.sh blooddesk-cli-linux-x86_64
           chmod +x blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64
+          ldd blooddesk-linux-x86_64 || true
+          objdump -T blooddesk-linux-x86_64 | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5 || true
           VER="${REL_TAG#v}"
 
           # Build Debian/Ubuntu .deb with .desktop launcher + systemd --user host unit
@@ -50,6 +68,8 @@ jobs:
           Section: net
           Priority: optional
           Architecture: amd64
+          Depends: libc6 (>= 2.35), libx11-6
+          Recommends: ffmpeg, libxext6, libxtst6, xclip, wl-clipboard
           Maintainer: Dafenxz0 <https://github.com/Dafenxz0/blooddesk>
           Description: Ultra-lightweight 120 FPS WebRTC (H.265/H.264 + 2D FlexFEC-03) remote desktop written in Blood
           EOF
@@ -94,11 +114,31 @@ jobs:
           tar --zstd -cf blooddesk-linux-x86_64.pkg.tar.zst -C pkg_arch .PKGINFO usr
           ls -lh blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            blooddesk-linux-x86_64
+            blooddesk-cli-linux-x86_64
+            blooddesk-linux-amd64.deb
+            blooddesk-linux-x86_64.pkg.tar.zst
+          retention-days: 1
+
+  upload-linux:
+    name: Upload blooddesk-linux-x86_64
+    runs-on: ubuntu-latest
+    needs: build-linux
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+
       - name: Attach Linux binaries & packages to Release
         env:
           GH_TOKEN: ${{ github.token }}
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          chmod +x blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64
           for i in 1 2 3 4 5; do
             if gh release view "$REL_TAG" >/dev/null 2>&1; then
               gh release upload "$REL_TAG" blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --clobber

@@ -163,31 +163,55 @@ static void mg_btn_set(MgCtx *c, MgBtn *b, const char *txt, uint32_t bg_hex, uin
     ((mg_v1)c->fSend)(b->lbl, c->fSel("setStringValue:"), mg_ns(c, txt));
 }
 
-static void mg_stop_child(pid_t *pid, int *pipe_fd) {
+static void mg_update_last_msg(const char *line, char *out, size_t cap) {
+    if (!line || !out || cap == 0) return;
+    while (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n') line++;
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t' || line[len - 1] == '\r' || line[len - 1] == '\n')) len--;
+    if (len == 0 || (len >= 8 && strncmp(line, "BDK_GUI|", 8) == 0)) return;
+    if (len >= cap) len = cap - 1;
+    memcpy(out, line, len);
+    out[len] = '\0';
+}
+
+static int mg_stop_child(pid_t *pid, int *pipe_fd) {
+    int rc = 0;
     if (*pipe_fd >= 0) { close(*pipe_fd); *pipe_fd = -1; }
     if (*pid > 0) {
+        int st = 0;
+        if (waitpid(*pid, &st, WNOHANG) == *pid) {
+            *pid = -1;
+            return WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -(WTERMSIG(st)) : -1);
+        }
         kill(*pid, SIGTERM);
         for (int i = 0; i < 15; i++) {
-            int st = 0;
-            if (waitpid(*pid, &st, WNOHANG) == *pid) { *pid = -1; return; }
+            if (waitpid(*pid, &st, WNOHANG) == *pid) {
+                *pid = -1;
+                return WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -(WTERMSIG(st)) : -1);
+            }
             usleep(20000);
         }
         kill(*pid, SIGKILL);
-        int st = 0;
         waitpid(*pid, &st, 0);
+        rc = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -(WTERMSIG(st)) : -1);
         *pid = -1;
     }
+    return rc;
 }
 
 static int mg_start_host(const char *self_exe, pid_t *out_pid, int *out_fd) {
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
+    char ppid_buf[32];
+    snprintf(ppid_buf, sizeof(ppid_buf), "%ld", (long)getpid());
     pid_t pid = fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); return -2; }
     if (pid == 0) {
         dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
         close(pfd[0]);
         close(pfd[1]);
+        setenv("BDK_PARENT_PID", ppid_buf, 1);
         char *const argv[] = { (char *)self_exe, "host", "--fps", "60", "--gui-ipc", NULL };
         execv(self_exe, argv);
         _exit(127);
@@ -304,6 +328,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
     signal(SIGINT, mg_sig_handler);
     char ipc_buf[8192] = {0};
     size_t ipc_len = 0;
+    char last_msg[256] = {0};
     char cur_code[256] = {0};
     char cur_id[64] = {0};
     char cur_pin[64] = {0};
@@ -320,36 +345,65 @@ int32_t bd_gui_run(int32_t auto_wan) {
             break;
         }
 
-        // Poll host child stdout for BDK_GUI|id=...|pin=...|code=...
+        // Poll host child stdout/stderr for BDK_GUI|... and last error/status line
         if (g_mg_host_fd >= 0) {
             char tmp[512];
             ssize_t r = read(g_mg_host_fd, tmp, sizeof(tmp));
             if (r > 0) {
                 size_t cp = (size_t)r;
-                if (ipc_len + cp >= sizeof(ipc_buf)) ipc_len = 0;
+                if (ipc_len + cp >= sizeof(ipc_buf)) {
+                    ipc_buf[ipc_len] = '\0';
+                    mg_update_last_msg(ipc_buf, last_msg, sizeof(last_msg));
+                    ipc_len = 0;
+                }
                 memcpy(ipc_buf + ipc_len, tmp, cp);
                 ipc_len += cp;
                 ipc_buf[ipc_len] = '\0';
-                char *hit = strstr(ipc_buf, "BDK_GUI|");
-                if (hit && strchr(hit, '\n')) {
-                    mg_parse_ipc_field(hit, "id", cur_id, sizeof(cur_id));
-                    mg_parse_ipc_field(hit, "pin", cur_pin, sizeof(cur_pin));
-                    mg_parse_ipc_field(hit, "code", cur_code, sizeof(cur_code));
-                    char s1[96], s2[96], s3[300];
-                    snprintf(s1, sizeof(s1), "ID: %s", cur_id[0] ? cur_id : "—");
-                    snprintf(s2, sizeof(s2), "PIN: %s", cur_pin[0] ? cur_pin : "—");
-                    snprintf(s3, sizeof(s3), "Pair code: %s", cur_code[0] ? cur_code : "—");
-                    ((mg_v1)c.fSend)(id_lbl, c.fSel("setStringValue:"), mg_ns(&c, s1));
-                    ((mg_v1)c.fSend)(pin_lbl, c.fSel("setStringValue:"), mg_ns(&c, s2));
-                    ((mg_v1)c.fSend)(code_lbl, c.fSel("setStringValue:"), mg_ns(&c, s3));
-                    ((mg_v1)c.fSend)(st_lbl, c.fSel("setStringValue:"), mg_ns(&c, "Live · Listening on :21118 (HTTP + TLS 1.3)"));
-                    ((mg_v1)c.fSend)(st_lbl, c.fSel("setTextColor:"), mg_rgb(&c, 0x10B981u, 1.0));
-                    ipc_len = 0;
+                while (ipc_len > 0) {
+                    char *nl = (char *)memchr(ipc_buf, '\n', ipc_len);
+                    if (!nl) break;
+                    size_t lsz = (size_t)(nl - ipc_buf);
+                    *nl = '\0';
+                    char *hit = strstr(ipc_buf, "BDK_GUI|");
+                    if (hit) {
+                        mg_parse_ipc_field(hit, "id", cur_id, sizeof(cur_id));
+                        mg_parse_ipc_field(hit, "pin", cur_pin, sizeof(cur_pin));
+                        mg_parse_ipc_field(hit, "code", cur_code, sizeof(cur_code));
+                        char s1[96], s2[96], s3[300];
+                        snprintf(s1, sizeof(s1), "ID: %s", cur_id[0] ? cur_id : "—");
+                        snprintf(s2, sizeof(s2), "PIN: %s", cur_pin[0] ? cur_pin : "—");
+                        snprintf(s3, sizeof(s3), "Pair code: %s", cur_code[0] ? cur_code : "—");
+                        ((mg_v1)c.fSend)(id_lbl, c.fSel("setStringValue:"), mg_ns(&c, s1));
+                        ((mg_v1)c.fSend)(pin_lbl, c.fSel("setStringValue:"), mg_ns(&c, s2));
+                        ((mg_v1)c.fSend)(code_lbl, c.fSel("setStringValue:"), mg_ns(&c, s3));
+                        ((mg_v1)c.fSend)(st_lbl, c.fSel("setStringValue:"), mg_ns(&c, "Live · Listening on :21118 (HTTP + TLS 1.3)"));
+                        ((mg_v1)c.fSend)(st_lbl, c.fSel("setTextColor:"), mg_rgb(&c, 0x10B981u, 1.0));
+                    } else {
+                        mg_update_last_msg(ipc_buf, last_msg, sizeof(last_msg));
+                    }
+                    size_t consumed = lsz + 1;
+                    memmove(ipc_buf, ipc_buf + consumed, ipc_len - consumed);
+                    ipc_len -= consumed;
+                    ipc_buf[ipc_len] = '\0';
                 }
-            } else if (r == 0) {
-                mg_stop_child(&g_mg_host_pid, &g_mg_host_fd);
+            } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                if (ipc_len > 0) {
+                    ipc_buf[ipc_len] = '\0';
+                    mg_update_last_msg(ipc_buf, last_msg, sizeof(last_msg));
+                }
+                int rc = mg_stop_child(&g_mg_host_pid, &g_mg_host_fd);
+                ipc_len = 0;
+                ipc_buf[0] = '\0';
+                char emsg[300];
+                if (last_msg[0]) {
+                    snprintf(emsg, sizeof(emsg), "Stopped · %.260s", last_msg);
+                } else if (rc < 0) {
+                    snprintf(emsg, sizeof(emsg), "Stopped · Host killed (signal %d)", -rc);
+                } else {
+                    snprintf(emsg, sizeof(emsg), "Stopped · Host exited (code %d)", rc);
+                }
                 mg_btn_set(&c, &host_btn, "Start Host", 0xD9143Au, 0xEF234Au);
-                ((mg_v1)c.fSend)(st_lbl, c.fSel("setStringValue:"), mg_ns(&c, "Stopped · Host exited (check macOS permissions)"));
+                ((mg_v1)c.fSend)(st_lbl, c.fSel("setStringValue:"), mg_ns(&c, emsg));
                 ((mg_v1)c.fSend)(st_lbl, c.fSel("setTextColor:"), mg_rgb(&c, 0xEF234Au, 1.0));
             }
         }
@@ -379,6 +433,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
                         ((mg_v1)c.fSend)(st_lbl, c.fSel("setStringValue:"), mg_ns(&c, "Stopped · Needs Screen Recording + Accessibility"));
                         ((mg_v1)c.fSend)(st_lbl, c.fSel("setTextColor:"), mg_rgb(&c, 0x9CA3B2u, 1.0));
                     } else if (mg_start_host(self_exe, &g_mg_host_pid, &g_mg_host_fd) == 0) {
+                        ipc_len = 0; ipc_buf[0] = '\0'; last_msg[0] = '\0';
                         mg_btn_set(&c, &host_btn, "Stop Host", 0x2A151Bu, 0x9E1934u);
                         ((mg_v1)c.fSend)(st_lbl, c.fSel("setStringValue:"), mg_ns(&c, "Starting host..."));
                     }

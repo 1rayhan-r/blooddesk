@@ -33,6 +33,7 @@ enum {
     LV_KIND_AUTH_PROOF     = 4,
     LV_KIND_AUTH_OK        = 5,
     LV_KIND_AUTH_REJECT    = 6,
+    LV_KIND_JPEG_FRAME     = 12, // src/proto.blood PacketKind::JpegFrame
     LV_KIND_FRAME_ACK      = 13,
     LV_KIND_H264_FRAME     = 14,
     LV_KIND_ENCRYPTED      = 15,
@@ -792,6 +793,8 @@ typedef LvXID (*pXInternAtom)(LvDisplay *, const char *, int);
 typedef int (*pXSetWMProto)(LvDisplay *, LvXID, LvXID *, int);
 typedef int (*pXSendEvent)(LvDisplay *, LvXID, int, long, LvXEvent *);
 typedef unsigned long (*pXLookupKeysym)(void *, int);
+typedef int (*pXSetFg)(LvDisplay *, LvGC, unsigned long);
+typedef int (*pXDrawStr)(LvDisplay *, LvXID, LvGC, int, int, const char *, int);
 
 static uint16_t keysym_to_vk(unsigned long ks) {
     if (ks >= 'a' && ks <= 'z') return (uint16_t)(ks - 32);
@@ -832,14 +835,19 @@ typedef struct {
     pthread_mutex_t fb_mu;
     volatile int running;
     volatile int authed;
+    volatile int need_reconnect;
+    volatile int jpeg_warned;
     volatile int frames;
     volatile int rtt_ms;
+    uint64_t last_rx_us;
     uint32_t fb_w, fb_h;
     uint8_t *bgra;
     size_t bgra_cap;
     int fb_dirty;
     LvH264Dec dec;
 } LvApp;
+
+static const char *const LV_JPEG_MSG = "This host sends JPEG instead of H.264 (install ffmpeg on Linux or use the web viewer)";
 
 static int lv_send_bdk(LvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl, size_t plen) {
     uint8_t inner[512];
@@ -901,7 +909,17 @@ static void *lv_rx_thread(void *arg) {
         if (len > 0 && lv_conn_read_exact(&a->conn, buf, (size_t)len) != 0) break;
         if (masked) for (size_t i = 0; i < len; i++) buf[i] ^= mk[i & 3];
         if (op == 0x08) break;
-        if (op == 0x09) { pthread_mutex_lock(&a->tx_mu); lv_ws_send_frame(&a->conn, 0x0A, buf, (size_t)len); pthread_mutex_unlock(&a->tx_mu); continue; }
+        if (op == 0x09) {
+            __atomic_store_n(&a->last_rx_us, lv_now_us(), __ATOMIC_RELAXED);
+            pthread_mutex_lock(&a->tx_mu);
+            lv_ws_send_frame(&a->conn, 0x0A, buf, (size_t)len);
+            pthread_mutex_unlock(&a->tx_mu);
+            continue;
+        }
+        if (op == 0x0A) {
+            __atomic_store_n(&a->last_rx_us, lv_now_us(), __ATOMIC_RELAXED);
+            continue;
+        }
         if (op != 0x02 || len < 16 || buf[0]!='B' || buf[1]!='D' || buf[2]!='K' || buf[3]!='1') continue;
 
         const uint8_t *cur = buf;
@@ -909,6 +927,7 @@ static void *lv_rx_thread(void *arg) {
         uint32_t seq = lv_u32le(cur + 8), plen = lv_u32le(cur + 12);
         if (16u + plen > len) continue;
         const uint8_t *pl = cur + 16;
+        __atomic_store_n(&a->last_rx_us, lv_now_us(), __ATOMIC_RELAXED);
 
         if (kind == LV_KIND_ENCRYPTED) {
             int dl = -1;
@@ -960,6 +979,10 @@ static void *lv_rx_thread(void *arg) {
             uint64_t d = lv_now_us() - s;
             a->rtt_ms = (int)((d + 500ULL) / 1000ULL);
             if (a->rtt_ms < 1) a->rtt_ms = 1;
+        } else if (kind == LV_KIND_JPEG_FRAME) {
+            if (__atomic_exchange_n(&a->jpeg_warned, 1, __ATOMIC_RELAXED) == 0) {
+                fprintf(stderr, "[blooddesk] %s\n", LV_JPEG_MSG);
+            }
         } else if (kind == LV_KIND_H264_FRAME && plen >= 10) {
             uint8_t ab[4]; lv_put32(ab, seq); lv_send_bdk(a, LV_KIND_FRAME_ACK, 0, ab, 4);
             uint16_t fw = lv_u16le(pl), fh = lv_u16le(pl + 2);
@@ -1033,6 +1056,8 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     pXSetWMProto fWMProto = (pXSetWMProto)dlsym(lx, "XSetWMProtocols");
     pXSendEvent fSendEv = (pXSendEvent)dlsym(lx, "XSendEvent");
     pXLookupKeysym fKeysym = (pXLookupKeysym)dlsym(lx, "XLookupKeysym");
+    pXSetFg fSetFg = (pXSetFg)dlsym(lx, "XSetForeground");
+    pXDrawStr fDrawStr = (pXDrawStr)dlsym(lx, "XDrawString");
 
     if (!fOpen || !fCreateWin || !fCreateGC || !fCreateImg || !fPutImg) return -4;
     LvDisplay *dpy = fOpen(NULL);
@@ -1066,11 +1091,12 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     pthread_mutex_init(&app.fb_mu, NULL);
     app.tx_seq = 1;
     app.running = 1;
+    __atomic_store_n(&app.last_rx_us, lv_now_us(), __ATOMIC_RELAXED);
 
     pthread_t rx_tid;
     pthread_create(&rx_tid, NULL, lv_rx_thread, &app);
 
-    int grabbed = 0, fullscr = 0;
+    int grabbed = 0, fullscr = 0, conn_lost_shown = 0, jpeg_drawn = 0;
     uint8_t *disp_buf = NULL;
     uint32_t disp_w = 0, disp_h = 0;
     uint64_t start_us = lv_now_us();
@@ -1088,7 +1114,35 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
             uint8_t pb[8]; lv_put64(pb, now_us);
             lv_send_bdk(&app, LV_KIND_PING, 0, pb, 8);
         }
-        if (app.authed && now_us - last_stat_us >= 1000000ULL) {
+        uint64_t last_rx = __atomic_load_n(&app.last_rx_us, __ATOMIC_RELAXED);
+        uint64_t idle_us = (now_us >= last_rx) ? (now_us - last_rx) : 0ULL;
+        if (idle_us >= 15000000ULL) {
+            app.need_reconnect = 1;
+            fprintf(stderr, "[blooddesk] Connection lost (no response for 15 s), closing socket.\n");
+            app.running = 0;
+            if (app.conn.fd >= 0) shutdown(app.conn.fd, SHUT_RDWR);
+            break;
+        } else if (idle_us >= 5000000ULL && !conn_lost_shown) {
+            conn_lost_shown = 1;
+            snprintf(title, sizeof(title), "BloodDesk — %s · Connection lost, reconnecting...", app.tgt.host);
+            fStoreName(dpy, win, title);
+            fFlush(dpy);
+            fprintf(stderr, "[blooddesk] Connection lost, reconnecting...\n");
+        } else if (idle_us < 5000000ULL && conn_lost_shown) {
+            conn_lost_shown = 0;
+        }
+        if (__atomic_load_n(&app.jpeg_warned, __ATOMIC_RELAXED) && app.frames == 0 && !jpeg_drawn) {
+            jpeg_drawn = 1;
+            snprintf(title, sizeof(title), "BloodDesk — %s", LV_JPEG_MSG);
+            fStoreName(dpy, win, title);
+            if (fSetFg && fDrawStr) {
+                fSetFg(dpy, gc, 0xF2F3F6ul);
+                fDrawStr(dpy, win, gc, 40, 360, LV_JPEG_MSG, (int)strlen(LV_JPEG_MSG));
+            }
+            fFlush(dpy);
+        }
+        if (!conn_lost_shown && !(__atomic_load_n(&app.jpeg_warned, __ATOMIC_RELAXED) && app.frames == 0) &&
+            app.authed && now_us - last_stat_us >= 1000000ULL) {
             int fnow = app.frames;
             int fps_now = fnow - last_frames;
             last_frames = fnow;
@@ -1184,6 +1238,6 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     fClose(dpy);
     pthread_mutex_destroy(&app.tx_mu);
     pthread_mutex_destroy(&app.fb_mu);
-    return 0;
+    return app.need_reconnect ? 3 : 0;
 }
 #endif

@@ -35,6 +35,7 @@ enum {
     MV_KIND_AUTH_PROOF     = 4,
     MV_KIND_AUTH_OK        = 5,
     MV_KIND_AUTH_REJECT    = 6,
+    MV_KIND_JPEG_FRAME     = 12,
     MV_KIND_FRAME_ACK      = 13,
     MV_KIND_H264_FRAME     = 14,
     MV_KIND_ENCRYPTED      = 15,
@@ -1339,10 +1340,16 @@ typedef struct {
     MvVtDec vt;
     volatile int running;
     volatile int authed;
+    volatile int need_reconnect;
+    volatile int jpeg_warned;
+    volatile int title_dirty;
+    uint64_t last_rx_us;
     uint32_t tx_seq;
     uint32_t remote_w, remote_h;
     char status_msg[128];
 } MvApp;
+
+static const char *const MV_JPEG_MSG = "This host sends JPEG instead of H.264 (install ffmpeg on Linux or use the web viewer)";
 
 static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl, size_t len) {
     uint8_t *raw = (uint8_t *)malloc(16 + len);
@@ -1489,7 +1496,17 @@ static void *mv_net_thread(void *arg) {
         if (masked) for (size_t i = 0; i < plen; i++) buf[i] ^= mkey[i & 3];
 
         if (op == 0x8) { free(buf); break; }
-        if (op == 0x9) { mv_ws_send_frame(&a->conn, 0xA, buf, (size_t)plen); free(buf); continue; }
+        if (op == 0x9) {
+            __atomic_store_n(&a->last_rx_us, mv_now_us(), __ATOMIC_RELAXED);
+            mv_ws_send_frame(&a->conn, 0xA, buf, (size_t)plen);
+            free(buf);
+            continue;
+        }
+        if (op == 0xA) {
+            __atomic_store_n(&a->last_rx_us, mv_now_us(), __ATOMIC_RELAXED);
+            free(buf);
+            continue;
+        }
         if (op != 0x2 || plen < 16 || memcmp(buf, "BDK1", 4) != 0) { free(buf); continue; }
 
         uint8_t *pkt = buf;
@@ -1528,6 +1545,7 @@ static void *mv_net_thread(void *arg) {
         uint32_t blen = mv_u32le(pkt + 12);
         if (16u + blen > pkt_len) { free(dec_buf); free(buf); continue; }
         const uint8_t *body = pkt + 16;
+        __atomic_store_n(&a->last_rx_us, mv_now_us(), __ATOMIC_RELAXED);
 
         if (kind == MV_KIND_AUTH_CHALLENGE && blen >= 65) {
             const uint8_t *hnonce = body;
@@ -1591,6 +1609,14 @@ static void *mv_net_thread(void *arg) {
             a->running = 0;
             free(dec_buf); free(buf);
             break;
+        } else if (kind == MV_KIND_PONG) {
+            // Keepalive reply already refreshed last_rx_us above.
+        } else if (kind == MV_KIND_JPEG_FRAME) {
+            if (__atomic_exchange_n(&a->jpeg_warned, 1, __ATOMIC_RELAXED) == 0) {
+                snprintf(a->status_msg, sizeof(a->status_msg), "%s", MV_JPEG_MSG);
+                fprintf(stderr, "[blooddesk] %s\n", MV_JPEG_MSG);
+                __atomic_store_n(&a->title_dirty, 1, __ATOMIC_RELEASE);
+            }
         } else if (kind == MV_KIND_H264_FRAME && blen >= 10) {
             uint16_t fw = mv_u16le(body);
             uint16_t fh = mv_u16le(body + 2);
@@ -1912,6 +1938,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     if (init_pool && fPoolPop) fPoolPop(init_pool);
 
     app.running = 1;
+    __atomic_store_n(&app.last_rx_us, mv_now_us(), __ATOMIC_RELAXED);
     pthread_t net_tid;
     pthread_create(&net_tid, NULL, mv_net_thread, &app);
 
@@ -1919,6 +1946,8 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     uint64_t last_seq = 0;
     uint64_t last_mods = 0;
     int cmd_held = 0, cmd_sent_ctrl = 0, ctrl_held = 0, user_closed = 0;
+    int conn_lost_shown = 0, jpeg_label_shown = 0;
+    MvId jpeg_label = NULL;
     uint8_t held_vks[256] = {0};
     double wheel_acc = 0.0;
     uint64_t last_ping_us = mv_now_us();
@@ -2102,15 +2131,68 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                     free(copy);
                 }
             }
+            if (jpeg_label) {
+                ((fn_msg_vbool)fSend)(jpeg_label, fSel("setHidden:"), 1u);
+            }
             last_seq = app.vt.frame_seq;
         }
         pthread_mutex_unlock(&app.vt.frame_mu);
+
+        if (__atomic_exchange_n(&app.title_dirty, 0, __ATOMIC_ACQUIRE) && !jpeg_label_shown) {
+            jpeg_label_shown = 1;
+            char jtitle[320];
+            snprintf(jtitle, sizeof(jtitle), "BloodDesk — %s", MV_JPEG_MSG);
+            MvId jt = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), jtitle);
+            if (jt) ((fn_msg_v1)fSend)(win, fSel("setTitle:"), jt);
+            MvId tfCls = fCls("NSTextField");
+            MvId colCls = fCls("NSColor");
+            if (tfCls && colCls && contentView) {
+                MvId jmsg = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), MV_JPEG_MSG);
+                MvId lbl = ((fn_msg1)fSend)(tfCls, fSel("labelWithString:"), jmsg);
+                if (lbl) {
+                    MvId white = ((fn_msg0)fSend)(colCls, fSel("whiteColor"));
+                    if (white) ((fn_msg_v1)fSend)(lbl, fSel("setTextColor:"), white);
+                    ((fn_msg_vi64)fSend)(lbl, fSel("setAlignment:"), 2 /* NSTextAlignmentCenter */);
+                    MvRect lrect = { { 40.0, 340.0 }, { 1200.0, 40.0 } };
+                    ((void (*)(MvId, MvSel, MvRect))fSend)(lbl, fSel("setFrame:"), lrect);
+                    ((fn_msg_v1)fSend)(contentView, fSel("addSubview:"), lbl);
+                    jpeg_label = lbl;
+                }
+            }
+        }
 
         uint64_t now_us = mv_now_us();
         if (app.authed && now_us - last_ping_us >= 2000000ULL) {
             last_ping_us = now_us;
             uint8_t p8[8]; mv_put64(p8, now_us);
             mv_send_bdk(&app, MV_KIND_PING, 0, p8, 8);
+        }
+
+        uint64_t last_rx = __atomic_load_n(&app.last_rx_us, __ATOMIC_RELAXED);
+        uint64_t idle_us = (now_us >= last_rx) ? (now_us - last_rx) : 0ULL;
+        if (idle_us >= 15000000ULL) {
+            app.need_reconnect = 1;
+            snprintf(app.status_msg, sizeof(app.status_msg), "Connection lost, reconnecting...");
+            fprintf(stderr, "[blooddesk] Connection lost (no response for 15 s), closing socket.\n");
+            app.running = 0;
+#if defined(__BLOCKS__)
+            if (app.conn.nw) { app.conn.nw->closed = 1; g_mvnw.fCancel(app.conn.nw->nw_conn); }
+#endif
+            if (app.conn.fd >= 0) shutdown(app.conn.fd, SHUT_RDWR);
+            if (pool && fPoolPop) fPoolPop(pool);
+            break;
+        } else if (idle_us >= 5000000ULL && !conn_lost_shown) {
+            conn_lost_shown = 1;
+            char ltitle[320];
+            snprintf(ltitle, sizeof(ltitle), "BloodDesk · %s:%u — Connection lost, reconnecting...", app.tgt.host, (unsigned)app.tgt.port);
+            MvId lt = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), ltitle);
+            if (lt) ((fn_msg_v1)fSend)(win, fSel("setTitle:"), lt);
+            fprintf(stderr, "[blooddesk] Connection lost, reconnecting...\n");
+        } else if (idle_us < 5000000ULL && conn_lost_shown) {
+            conn_lost_shown = 0;
+            MvId rt = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"),
+                jpeg_label_shown ? MV_JPEG_MSG : title);
+            if (rt) ((fn_msg_v1)fSend)(win, fSel("setTitle:"), rt);
         }
 
         if (pool && fPoolPop) fPoolPop(pool);
@@ -2122,6 +2204,10 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     free(app.vt.bgra);
     if (cs && fCGCSRel) fCGCSRel(cs);
     if (!user_closed) {
+        if (app.need_reconnect) {
+            mv_show_alert("Connection lost", "No response from host for 15 s. Please reconnect.");
+            return 3;
+        }
         const char *msg = app.status_msg[0] ? app.status_msg : (app.authed ? "The host closed the session." : "Authentication failed or host disconnected.");
         mv_show_alert("Session ended", msg);
         return 1;
