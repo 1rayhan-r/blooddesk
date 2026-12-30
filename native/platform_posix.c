@@ -350,7 +350,6 @@ int32_t bd_win_file_write_chunk(
 }
 
 int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
-    if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = '\0'; g_wr_pos = 0; }
     char full[600];
     if (!resolve_existing_posix_download(name, name_len, full, sizeof(full))) return -1;
     struct stat st;
@@ -422,7 +421,6 @@ int32_t bd_win_file_read_chunk(
 
 int32_t bd_win_monitor_count(void) { return 1; }
 int32_t bd_win_set_monitor(int32_t idx) { (void)idx; return 0; }
-uint32_t bd_win_clipboard_seq(void) { return 0u; }
 int32_t bd_audio_start(void) { return -1; }
 int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) { (void)out; (void)out_cap; return 0; }
 void bd_audio_stop(void) {}
@@ -443,7 +441,27 @@ typedef void Display;
 typedef void Visual;
 typedef unsigned long Window;
 typedef unsigned long Drawable;
+typedef unsigned long Atom;
 typedef unsigned long ShmSeg;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    int send_event;
+    Display *display;
+    Window window;
+    int subtype;
+    Window owner;
+    Atom selection;
+    unsigned long timestamp;
+    unsigned long selection_timestamp;
+} BdXFixesSelectionNotifyEvent;
+
+typedef union {
+    int type;
+    BdXFixesSelectionNotifyEvent xfixes;
+    long pad[24];
+} BdXEvent;
 
 typedef struct {
     ShmSeg shmseg;
@@ -472,12 +490,25 @@ typedef Visual *(*fn_XDefaultVisual)(Display *, int);
 typedef int (*fn_XDefaultDepth)(Display *, int);
 typedef int (*fn_XDisplayWidth)(Display *, int);
 typedef int (*fn_XDisplayHeight)(Display *, int);
+typedef int (*fn_XGetGeometry)(Display *, Drawable, Window *, int *, int *, unsigned int *, unsigned int *, unsigned int *, unsigned int *);
+typedef int (*BdXErrorHandler)(Display *, void *);
+typedef BdXErrorHandler (*fn_XSetErrorHandler)(BdXErrorHandler);
 typedef BdXImage *(*fn_XGetImage)(Display *, Drawable, int, int, unsigned int, unsigned int, unsigned long, int);
 typedef int (*fn_XWarpPointer)(Display *, Window, Window, int, int, unsigned int, unsigned int, int, int);
 typedef int (*fn_XFlush)(Display *);
+typedef int (*fn_XSync)(Display *, int);
+typedef int (*fn_XFree)(void *);
+typedef int (*fn_XDisplayKeycodes)(Display *, int *, int *);
+typedef unsigned long *(*fn_XGetKeyboardMapping)(Display *, unsigned char, int, int *);
+typedef int (*fn_XChangeKeyboardMapping)(Display *, int, int, unsigned long *, int);
+typedef Atom (*fn_XInternAtom)(Display *, const char *, int);
+typedef int (*fn_XCheckTypedEvent)(Display *, int, void *);
 typedef int (*fn_XTestFakeButtonEvent)(Display *, unsigned int, int, unsigned long);
 typedef int (*fn_XTestFakeKeyEvent)(Display *, unsigned int, int, unsigned long);
 typedef unsigned int (*fn_XKeysymToKeycode)(Display *, unsigned long);
+
+typedef int (*fn_XFixesQueryExtension)(Display *, int *, int *);
+typedef void (*fn_XFixesSelectSelectionInput)(Display *, Window, Atom, unsigned long);
 
 typedef int (*fn_XShmQueryExtension)(Display *);
 typedef BdXImage *(*fn_XShmCreateImage)(Display *, Visual *, unsigned int, int, char *, BdXShmSegmentInfo *, unsigned int, unsigned int);
@@ -493,12 +524,74 @@ static Visual *g_vis = NULL;
 static int g_depth = 24;
 static fn_XDisplayWidth g_dw = NULL;
 static fn_XDisplayHeight g_dh = NULL;
+static fn_XGetGeometry g_get_geom = NULL;
+static fn_XSetErrorHandler g_set_err = NULL;
 static fn_XGetImage g_get_img = NULL;
 static fn_XWarpPointer g_warp = NULL;
 static fn_XFlush g_flush = NULL;
+static fn_XSync g_xsync = NULL;
+static fn_XFree g_xfree = NULL;
+static fn_XDisplayKeycodes g_disp_kcs = NULL;
+static fn_XGetKeyboardMapping g_get_kmap = NULL;
+static fn_XChangeKeyboardMapping g_chg_kmap = NULL;
+static fn_XInternAtom g_intern_atom = NULL;
+static fn_XCheckTypedEvent g_check_typed = NULL;
 static fn_XKeysymToKeycode g_ks2kc = NULL;
 static fn_XTestFakeButtonEvent g_btn = NULL;
 static fn_XTestFakeKeyEvent g_key = NULL;
+static volatile sig_atomic_t g_x11_err_flag = 0;
+
+// XFixes clipboard change tracking state
+static int g_xfixes_avail = 0;
+static int g_xfixes_ev_base = 0;
+static Atom g_xfixes_clip_atom = 0;
+static uint32_t g_clip_seq = 1u;
+static int g_clip_self_ignore = 0;
+
+// X11 Unicode scratch-keycode + UTF-16 surrogate pair state
+static uint16_t g_x11_high_surr[2] = { 0u, 0u };
+static int g_uni_kc_searched = 0;
+static unsigned int g_uni_kc = 0u;
+static unsigned long g_uni_mapped_ks = 0UL;
+static unsigned int g_uni_down_kc = 0u;
+static uint32_t g_uni_down_cp = 0u;
+
+// Wheel 120-unit accumulators (shared X11 + uinput)
+static int32_t g_wheel_acc_x = 0;
+static int32_t g_wheel_acc_y = 0;
+
+// Match-resolution original mode (restored on disconnect / 0x0)
+static uint32_t g_match_orig_w = 0u;
+static uint32_t g_match_orig_h = 0u;
+
+static int bd_x11_err_handler(Display *dpy, void *ev) {
+    (void)dpy; (void)ev;
+    g_x11_err_flag = 1;
+    return 0;
+}
+
+static int x11_root_size(int *out_w, int *out_h) {
+    if (g_get_geom && g_dpy && g_root) {
+        Window rret = 0;
+        int xr = 0, yr = 0;
+        unsigned int wr = 0u, hr = 0u, bw = 0u, dep = 0u;
+        g_x11_err_flag = 0;
+        int ok = g_get_geom(g_dpy, g_root, &rret, &xr, &yr, &wr, &hr, &bw, &dep);
+        if (ok && !g_x11_err_flag && wr > 0u && hr > 0u) {
+            if (out_w) *out_w = (int)wr;
+            if (out_h) *out_h = (int)hr;
+            return 1;
+        }
+    }
+    int w = g_dw(g_dpy, g_scr);
+    int h = g_dh(g_dpy, g_scr);
+    if (w > 0 && h > 0) {
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = h;
+        return 1;
+    }
+    return 0;
+}
 
 // MIT-SHM fast capture state
 static int g_shm_avail = 0;
@@ -568,7 +661,8 @@ static int ensure_shm_image(int w, int h) {
     }
     g_shm_img->data = g_shm_info.shmaddr;
     g_shm_info.readOnly = 0;
-    if (!g_shm_attach(g_dpy, &g_shm_info)) {
+    g_x11_err_flag = 0;
+    if (!g_shm_attach(g_dpy, &g_shm_info) || g_x11_err_flag) {
         shmdt(g_shm_info.shmaddr);
         shmctl(g_shm_info.shmid, IPC_RMID, NULL);
         g_shm_img->data = NULL;
@@ -595,13 +689,23 @@ static int ensure_x11(void) {
     fn_XDefaultDepth def_dep = (fn_XDefaultDepth)dlsym(libx11, "XDefaultDepth");
     g_dw = (fn_XDisplayWidth)dlsym(libx11, "XDisplayWidth");
     g_dh = (fn_XDisplayHeight)dlsym(libx11, "XDisplayHeight");
+    g_get_geom = (fn_XGetGeometry)dlsym(libx11, "XGetGeometry");
+    g_set_err = (fn_XSetErrorHandler)dlsym(libx11, "XSetErrorHandler");
     g_get_img = (fn_XGetImage)dlsym(libx11, "XGetImage");
     g_warp = (fn_XWarpPointer)dlsym(libx11, "XWarpPointer");
     g_flush = (fn_XFlush)dlsym(libx11, "XFlush");
+    g_xsync = (fn_XSync)dlsym(libx11, "XSync");
+    g_xfree = (fn_XFree)dlsym(libx11, "XFree");
+    g_disp_kcs = (fn_XDisplayKeycodes)dlsym(libx11, "XDisplayKeycodes");
+    g_get_kmap = (fn_XGetKeyboardMapping)dlsym(libx11, "XGetKeyboardMapping");
+    g_chg_kmap = (fn_XChangeKeyboardMapping)dlsym(libx11, "XChangeKeyboardMapping");
+    g_intern_atom = (fn_XInternAtom)dlsym(libx11, "XInternAtom");
+    g_check_typed = (fn_XCheckTypedEvent)dlsym(libx11, "XCheckTypedEvent");
     g_ks2kc = (fn_XKeysymToKeycode)dlsym(libx11, "XKeysymToKeycode");
     if (!open_dpy || !def_scr || !root_win || !g_dw || !g_dh || !g_get_img) return 0;
     g_dpy = open_dpy(NULL);
     if (!g_dpy) return 0;
+    if (g_set_err) g_set_err(bd_x11_err_handler);
     g_scr = def_scr(g_dpy);
     g_root = root_win(g_dpy, g_scr);
     if (def_vis) g_vis = def_vis(g_dpy, g_scr);
@@ -623,6 +727,26 @@ static int ensure_x11(void) {
     if (libxtst) {
         g_btn = (fn_XTestFakeButtonEvent)dlsym(libxtst, "XTestFakeButtonEvent");
         g_key = (fn_XTestFakeKeyEvent)dlsym(libxtst, "XTestFakeKeyEvent");
+    }
+
+    void *libxfixes = dlopen("libXfixes.so.3", RTLD_LAZY);
+    if (libxfixes && g_intern_atom && g_check_typed && g_flush) {
+        fn_XFixesQueryExtension qfix = (fn_XFixesQueryExtension)dlsym(libxfixes, "XFixesQueryExtension");
+        fn_XFixesSelectSelectionInput sel_in = (fn_XFixesSelectSelectionInput)dlsym(libxfixes, "XFixesSelectSelectionInput");
+        int ev_base = 0, err_base = 0;
+        if (qfix && sel_in && qfix(g_dpy, &ev_base, &err_base)) {
+            Atom clip_atom = g_intern_atom(g_dpy, "CLIPBOARD", 0);
+            if (clip_atom != 0) {
+                g_x11_err_flag = 0;
+                sel_in(g_dpy, g_root, clip_atom, 1UL /* XFixesSetSelectionOwnerNotifyMask */);
+                g_flush(g_dpy);
+                if (!g_x11_err_flag) {
+                    g_xfixes_ev_base = ev_base;
+                    g_xfixes_clip_atom = clip_atom;
+                    g_xfixes_avail = 1;
+                }
+            }
+        }
     }
     return 1;
 }
@@ -646,6 +770,7 @@ static int ensure_uinput(void) {
     ioctl(fd, UI_SET_EVBIT, EV_ABS);
     ioctl(fd, UI_SET_EVBIT, EV_REL);
     ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
+    ioctl(fd, UI_SET_RELBIT, REL_HWHEEL);
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
     ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
     ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE);
@@ -698,20 +823,36 @@ static uint16_t vk_to_linux_key(uint16_t vk) {
         case 0x10: case 0xA0: return KEY_LEFTSHIFT; case 0xA1: return KEY_RIGHTSHIFT;
         case 0x11: case 0xA2: return KEY_LEFTCTRL; case 0xA3: return KEY_RIGHTCTRL;
         case 0x12: case 0xA4: return KEY_LEFTALT; case 0xA5: return KEY_RIGHTALT;
+        case 0x13: return KEY_PAUSE;
         case 0x14: return KEY_CAPSLOCK;
         case 0x1B: return KEY_ESC; case 0x20: return KEY_SPACE;
         case 0x21: return KEY_PAGEUP; case 0x22: return KEY_PAGEDOWN;
         case 0x23: return KEY_END; case 0x24: return KEY_HOME;
         case 0x25: return KEY_LEFT; case 0x26: return KEY_UP; case 0x27: return KEY_RIGHT; case 0x28: return KEY_DOWN;
+        case 0x2C: return KEY_SYSRQ;
         case 0x2D: return KEY_INSERT; case 0x2E: return KEY_DELETE;
-        case 0x5B: return KEY_LEFTMETA; case 0x5C: return KEY_RIGHTMETA;
+        case 0x5B: return KEY_LEFTMETA; case 0x5C: return KEY_RIGHTMETA; case 0x5D: return KEY_COMPOSE;
+        case 0x60: return KEY_KP0; case 0x61: return KEY_KP1; case 0x62: return KEY_KP2;
+        case 0x63: return KEY_KP3; case 0x64: return KEY_KP4; case 0x65: return KEY_KP5;
+        case 0x66: return KEY_KP6; case 0x67: return KEY_KP7; case 0x68: return KEY_KP8;
+        case 0x69: return KEY_KP9; case 0x6A: return KEY_KPASTERISK; case 0x6B: return KEY_KPPLUS;
+        case 0x6C: return KEY_KPENTER; case 0x6D: return KEY_KPMINUS; case 0x6E: return KEY_KPDOT;
+        case 0x6F: return KEY_KPSLASH;
         case 0x7A: return KEY_F11; case 0x7B: return KEY_F12;
+        case 0x7C: return KEY_F13; case 0x7D: return KEY_F14; case 0x7E: return KEY_F15;
+        case 0x7F: return KEY_F16; case 0x80: return KEY_F17; case 0x81: return KEY_F18;
+        case 0x82: return KEY_F19; case 0x83: return KEY_F20; case 0x84: return KEY_F21;
+        case 0x85: return KEY_F22; case 0x86: return KEY_F23; case 0x87: return KEY_F24;
+        case 0x90: return KEY_NUMLOCK; case 0x91: return KEY_SCROLLLOCK;
+        case 0xAD: return KEY_MUTE; case 0xAE: return KEY_VOLUMEDOWN; case 0xAF: return KEY_VOLUMEUP;
+        case 0xB0: return KEY_NEXTSONG; case 0xB1: return KEY_PREVIOUSSONG;
+        case 0xB2: return KEY_STOPCD; case 0xB3: return KEY_PLAYPAUSE;
         case 0xBA: return KEY_SEMICOLON; case 0xBB: return KEY_EQUAL;
         case 0xBC: return KEY_COMMA; case 0xBD: return KEY_MINUS;
         case 0xBE: return KEY_DOT; case 0xBF: return KEY_SLASH;
         case 0xC0: return KEY_GRAVE; case 0xDB: return KEY_LEFTBRACE;
         case 0xDC: return KEY_BACKSLASH; case 0xDD: return KEY_RIGHTBRACE;
-        case 0xDE: return KEY_APOSTROPHE;
+        case 0xDE: return KEY_APOSTROPHE; case 0xE2: return KEY_102ND;
         default: return 0;
     }
 }
@@ -745,9 +886,8 @@ static int capture_wayland_grim_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out
 
 int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
     if (ensure_x11()) {
-        int w = g_dw(g_dpy, g_scr);
-        int h = g_dh(g_dpy, g_scr);
-        if (w > 0 && h > 0) {
+        int w = 0, h = 0;
+        if (x11_root_size(&w, &h)) {
             if (out_w) *out_w = (uint32_t)w;
             if (out_h) *out_h = (uint32_t)h;
             return 0;
@@ -772,23 +912,35 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
         return capture_wayland_grim_rgba(dst, dst_cap, out_w, out_h);
     }
     if (!ensure_x11()) return -1;
-    int w = g_dw(g_dpy, g_scr);
-    int h = g_dh(g_dpy, g_scr);
+    int w = 0, h = 0;
+    if (!x11_root_size(&w, &h) || w <= 0 || h <= 0) return -2;
     size_t need = (size_t)w * (size_t)h * 4u;
     if (out_w) *out_w = (uint32_t)w;
     if (out_h) *out_h = (uint32_t)h;
-    if (!dst || dst_cap < need || w <= 0 || h <= 0) return -2;
+    if (!dst || dst_cap < need) return -2;
 
-    if (ensure_shm_image(w, h) && g_shm_get(g_dpy, g_root, g_shm_img, 0, 0, ~0UL)) {
-        for (int y = 0; y < h; y++) {
-            const uint8_t *srow = (const uint8_t *)g_shm_img->data + (size_t)y * (size_t)g_shm_img->bytes_per_line;
-            swizzle_bgrx_to_rgba_row(srow, dst + (size_t)y * (size_t)w * 4u, w);
+    if (ensure_shm_image(w, h)) {
+        g_x11_err_flag = 0;
+        int ok = g_shm_get(g_dpy, g_root, g_shm_img, 0, 0, ~0UL);
+        if (ok && !g_x11_err_flag) {
+            for (int y = 0; y < h; y++) {
+                const uint8_t *srow = (const uint8_t *)g_shm_img->data + (size_t)y * (size_t)g_shm_img->bytes_per_line;
+                swizzle_bgrx_to_rgba_row(srow, dst + (size_t)y * (size_t)w * 4u, w);
+            }
+            return (int32_t)need;
         }
-        return (int32_t)need;
+        if (g_x11_err_flag) {
+            shm_teardown();
+            return -3;
+        }
     }
 
+    g_x11_err_flag = 0;
     BdXImage *img = g_get_img(g_dpy, g_root, 0, 0, (unsigned int)w, (unsigned int)h, ~0UL, 2 /* ZPixmap */);
-    if (!img || !img->data) return -3;
+    if (!img || !img->data || g_x11_err_flag) {
+        if (img && img->f.destroy_image) img->f.destroy_image(img);
+        return -3;
+    }
     for (int y = 0; y < h; y++) {
         const uint8_t *srow = (const uint8_t *)img->data + (size_t)y * (size_t)img->bytes_per_line;
         swizzle_bgrx_to_rgba_row(srow, dst + (size_t)y * (size_t)w * 4u, w);
@@ -807,7 +959,8 @@ int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     }
     if (!ensure_x11() || !g_warp || !g_flush) return -1;
     int tx = (int)x, ty = (int)y;
-    int sw = g_dw(g_dpy, g_scr), sh = g_dh(g_dpy, g_scr);
+    int sw = 0, sh = 0;
+    if (!x11_root_size(&sw, &sh)) { sw = 0; sh = 0; }
     if (w > 0 && h > 0 && sw > 0 && sh > 0) {
         tx = (int)(((uint64_t)x * (uint64_t)sw) / (uint64_t)w);
         ty = (int)(((uint64_t)y * (uint64_t)sh) / (uint64_t)h);
@@ -832,41 +985,58 @@ int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
     return 0;
 }
 
-int32_t bd_win_mouse_wheel(int16_t delta_y) {
+static int32_t wheel_take_steps(int32_t *acc, int16_t delta) {
+    if (delta == 0) return 0;
+    if ((delta > 0 && *acc < 0) || (delta < 0 && *acc > 0)) *acc = 0;
+    *acc += (int32_t)delta;
+    int32_t steps = 0;
+    while (*acc >= 120 && steps < 20) { steps++; *acc -= 120; }
+    while (*acc <= -120 && steps > -20) { steps--; *acc += 120; }
+    if (*acc >= 120 || *acc <= -120) *acc = 0;
+    return steps;
+}
+
+int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) {
+    int32_t sy = wheel_take_steps(&g_wheel_acc_y, delta_y);
+    int32_t sx = wheel_take_steps(&g_wheel_acc_x, delta_x);
+    if (sy == 0 && sx == 0) return 0;
     if (is_wayland_session() && ensure_uinput()) {
-        uinput_emit(EV_REL, REL_WHEEL, delta_y > 0 ? 1 : -1);
+        int32_t ny = sy > 0 ? sy : -sy;
+        for (int32_t i = 0; i < ny; i++) uinput_emit(EV_REL, REL_WHEEL, sy > 0 ? 1 : -1);
+        int32_t nx = sx > 0 ? sx : -sx;
+        for (int32_t i = 0; i < nx; i++) uinput_emit(EV_REL, REL_HWHEEL, sx > 0 ? 1 : -1);
         return 0;
     }
     if (!ensure_x11() || !g_btn || !g_flush) return -1;
-    unsigned int xbtn = delta_y > 0 ? 4u : 5u;
-    g_btn(g_dpy, xbtn, 1, 0);
-    g_btn(g_dpy, xbtn, 0, 0);
+    if (sy != 0) {
+        unsigned int xbtn = sy > 0 ? 4u : 5u;
+        int32_t ny = sy > 0 ? sy : -sy;
+        for (int32_t i = 0; i < ny; i++) {
+            g_btn(g_dpy, xbtn, 1, 0);
+            g_btn(g_dpy, xbtn, 0, 0);
+        }
+    }
+    if (sx != 0) {
+        unsigned int xbtn = sx > 0 ? 7u : 6u;
+        int32_t nx = sx > 0 ? sx : -sx;
+        for (int32_t i = 0; i < nx; i++) {
+            g_btn(g_dpy, xbtn, 1, 0);
+            g_btn(g_dpy, xbtn, 0, 0);
+        }
+    }
     g_flush(g_dpy);
     return 0;
 }
 
-int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) {
-    int32_t rc = 0;
-    if (delta_y != 0) rc = bd_win_mouse_wheel(delta_y);
-    if (delta_x != 0) {
-        if (is_wayland_session() && ensure_uinput()) {
-            uinput_emit(EV_REL, REL_HWHEEL, delta_x > 0 ? 1 : -1);
-        } else if (ensure_x11() && g_btn && g_flush) {
-            unsigned int xbtn = delta_x > 0 ? 7u : 6u;
-            g_btn(g_dpy, xbtn, 1, 0);
-            g_btn(g_dpy, xbtn, 0, 0);
-            g_flush(g_dpy);
-        } else {
-            rc = -1;
-        }
-    }
-    return rc;
+int32_t bd_win_mouse_wheel(int16_t delta_y) {
+    return bd_win_mouse_wheel_xy(0, delta_y);
 }
 
 static unsigned long vk_to_keysym(uint16_t vk) {
     if (vk >= 'A' && vk <= 'Z') return (unsigned long)(vk + 32);
     if (vk >= '0' && vk <= '9') return (unsigned long)vk;
-    if (vk >= 0x70 && vk <= 0x7B) return (unsigned long)(0xFFBE + (vk - 0x70)); // F1..F12
+    if (vk >= 0x60 && vk <= 0x69) return (unsigned long)(0xFFB0 + (vk - 0x60)); // KP_0..KP_9
+    if (vk >= 0x70 && vk <= 0x87) return (unsigned long)(0xFFBE + (vk - 0x70)); // F1..F24
     switch (vk) {
         case 0x08: return 0xFF08; // BackSpace
         case 0x09: return 0xFF09; // Tab
@@ -877,6 +1047,7 @@ static unsigned long vk_to_keysym(uint16_t vk) {
         case 0xA3: return 0xFFE4; // Control_R
         case 0x12: case 0xA4: return 0xFFE9; // Alt_L
         case 0xA5: return 0xFFEA; // Alt_R
+        case 0x13: return 0xFF13; // Pause
         case 0x14: return 0xFFE5; // Caps_Lock
         case 0x1B: return 0xFF1B; // Escape
         case 0x20: return 0x0020; // space
@@ -888,10 +1059,27 @@ static unsigned long vk_to_keysym(uint16_t vk) {
         case 0x26: return 0xFF52; // Up
         case 0x27: return 0xFF53; // Right
         case 0x28: return 0xFF54; // Down
+        case 0x2C: return 0xFF61; // Print
         case 0x2D: return 0xFF63; // Insert
         case 0x2E: return 0xFFFF; // Delete
         case 0x5B: return 0xFFEB; // Super_L
         case 0x5C: return 0xFFEC; // Super_R
+        case 0x5D: return 0xFF67; // Menu
+        case 0x6A: return 0xFFAA; // KP_Multiply
+        case 0x6B: return 0xFFAB; // KP_Add
+        case 0x6C: return 0xFF8D; // KP_Enter
+        case 0x6D: return 0xFFAD; // KP_Subtract
+        case 0x6E: return 0xFFAE; // KP_Decimal
+        case 0x6F: return 0xFFAF; // KP_Divide
+        case 0x90: return 0xFF7F; // Num_Lock
+        case 0x91: return 0xFF14; // Scroll_Lock
+        case 0xAD: return 0x1008FF12; // XF86AudioMute
+        case 0xAE: return 0x1008FF11; // XF86AudioLowerVolume
+        case 0xAF: return 0x1008FF13; // XF86AudioRaiseVolume
+        case 0xB0: return 0x1008FF17; // XF86AudioNext
+        case 0xB1: return 0x1008FF16; // XF86AudioPrev
+        case 0xB2: return 0x1008FF15; // XF86AudioStop
+        case 0xB3: return 0x1008FF14; // XF86AudioPlay
         case 0xBA: return 0x003B; // ;
         case 0xBB: return 0x003D; // =
         case 0xBC: return 0x002C; // ,
@@ -903,6 +1091,7 @@ static unsigned long vk_to_keysym(uint16_t vk) {
         case 0xDC: return 0x005C; // backslash
         case 0xDD: return 0x005D; // ]
         case 0xDE: return 0x0027; // '
+        case 0xE2: return 0x003C; // ISO <
         default: return 0;
     }
 }
@@ -922,14 +1111,104 @@ int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
     return 0;
 }
 
-int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
-    if (!ensure_x11() || !g_key || !g_ks2kc || !g_flush) return -1;
-    unsigned long ks = (utf16 >= 0x20 && utf16 <= 0x7E) ? (unsigned long)utf16 : (0x01000000UL | (unsigned long)utf16);
-    unsigned int kc = g_ks2kc(g_dpy, ks);
-    if (kc == 0) return -1;
+static unsigned int ensure_uni_keycode(void) {
+    if (g_uni_kc_searched) return g_uni_kc;
+    g_uni_kc_searched = 1;
+    if (!g_disp_kcs || !g_get_kmap || !g_chg_kmap || !g_xfree) return 0u;
+    int min_kc = 0, max_kc = 0;
+    if (!g_disp_kcs(g_dpy, &min_kc, &max_kc) || min_kc < 8 || max_kc < min_kc || max_kc > 255) return 0u;
+    int ksyms_per_kc = 0;
+    unsigned long *map = g_get_kmap(g_dpy, (unsigned char)min_kc, max_kc - min_kc + 1, &ksyms_per_kc);
+    if (!map || ksyms_per_kc <= 0) {
+        if (map) g_xfree(map);
+        return 0u;
+    }
+    for (int kc = max_kc; kc >= min_kc; kc--) {
+        int idx = (kc - min_kc) * ksyms_per_kc;
+        int empty = 1;
+        for (int j = 0; j < ksyms_per_kc; j++) {
+            if (map[idx + j] != 0UL) { empty = 0; break; }
+        }
+        if (empty) {
+            g_uni_kc = (unsigned int)kc;
+            break;
+        }
+    }
+    g_xfree(map);
+    return g_uni_kc;
+}
+
+static int32_t x11_send_uni_cp(uint32_t cp, uint8_t down) {
+    if (cp < 0x20u || (cp >= 0x7Fu && cp < 0xA0u)) return -1;
+    if (!ensure_x11() || !g_key || !g_flush) return -1;
+    unsigned long ks = (cp <= 0xFFu) ? (unsigned long)cp : (0x01000000UL | (unsigned long)cp);
+    unsigned int kc = 0u;
+    if (!down && g_uni_down_kc != 0u && g_uni_down_cp == cp) {
+        kc = g_uni_down_kc;
+        g_uni_down_kc = 0u;
+        g_uni_down_cp = 0u;
+    } else {
+        kc = ensure_uni_keycode();
+        if (kc != 0u && g_chg_kmap) {
+            if (g_uni_down_kc == kc && g_uni_down_cp != cp) {
+                g_key(g_dpy, kc, 0, 0);
+                g_uni_down_kc = 0u;
+                g_uni_down_cp = 0u;
+            }
+            if (g_uni_mapped_ks != ks) {
+                // Map both unshifted and shifted slots to ks so Shift state never corrupts the symbol.
+                unsigned long syms[2] = { ks, ks };
+                g_x11_err_flag = 0;
+                g_chg_kmap(g_dpy, (int)kc, 2, syms, 1);
+                if (g_xsync) g_xsync(g_dpy, 0);
+                else g_flush(g_dpy);
+                if (g_x11_err_flag) return -1;
+                g_uni_mapped_ks = ks;
+            }
+            if (down) {
+                g_uni_down_kc = kc;
+                g_uni_down_cp = cp;
+            }
+        } else {
+            kc = g_ks2kc ? g_ks2kc(g_dpy, ks) : 0u;
+        }
+    }
+    if (kc == 0u) return -1;
     g_key(g_dpy, kc, down ? 1 : 0, 0);
     g_flush(g_dpy);
     return 0;
+}
+
+int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
+    int slot = down ? 1 : 0;
+    if (utf16 >= 0xD800u && utf16 <= 0xDBFFu) {
+        g_x11_high_surr[slot] = utf16;
+        return 0;
+    }
+    if (utf16 >= 0xDC00u && utf16 <= 0xDFFFu) {
+        if (g_x11_high_surr[slot] == 0u) return -1;
+        uint32_t cp = 0x10000u + (((uint32_t)(g_x11_high_surr[slot] - 0xD800u) << 10) | (uint32_t)(utf16 - 0xDC00u));
+        g_x11_high_surr[slot] = 0u;
+        return x11_send_uni_cp(cp, down);
+    }
+    g_x11_high_surr[slot] = 0u;
+    return x11_send_uni_cp((uint32_t)utf16, down);
+}
+
+uint32_t bd_win_clipboard_seq(void) {
+    if (!ensure_x11() || !g_xfixes_avail || !g_check_typed) return 0u;
+    BdXEvent ev;
+    while (g_check_typed(g_dpy, g_xfixes_ev_base + 0 /* XFixesSelectionNotify */, &ev)) {
+        if (ev.xfixes.selection == g_xfixes_clip_atom) {
+            if (g_clip_self_ignore > 0) {
+                g_clip_self_ignore--;
+            } else {
+                g_clip_seq++;
+                if (g_clip_seq == 0u) g_clip_seq = 1u;
+            }
+        }
+    }
+    return g_clip_seq;
 }
 
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
@@ -958,7 +1237,8 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     FILE *p = popen(cmd, "w");
     if (!p) return -1;
     size_t n = fwrite(src, 1, len, p);
-    pclose(p);
+    int rc = pclose(p);
+    if (n == len && rc == 0 && g_xfixes_avail) g_clip_self_ignore++;
     return n == len ? 0 : -2;
 }
 
@@ -974,6 +1254,13 @@ static int      g_ff_hevc          = 0;
 static int      g_ff_is_hdr10      = 0;
 static uint64_t g_ff_last_start_ms = 0;
 static uint64_t g_ff_frames_sent   = 0;
+static uint64_t g_ff_frames_emitted = 0;
+static int      g_ff_used_vaapi    = 0;
+static int      g_ff_vaapi_failed  = 0;
+static uint8_t *g_ff_prev_buf      = NULL;
+static size_t   g_ff_prev_cap      = 0;
+static int      g_ff_prev_valid    = 0;
+static int      g_ff_idle_repeats  = 0;
 static uint8_t *g_ff_out_buf       = NULL;
 static size_t   g_ff_out_len       = 0;
 static size_t   g_ff_out_cap       = 0;
@@ -1016,6 +1303,8 @@ static void ff_close_pipe(void) {
     }
     g_ff_w = 0; g_ff_h = 0; g_ff_hevc = 0; g_ff_is_hdr10 = 0;
     g_ff_bitrate_bps = 0; g_ff_frames_sent = 0;
+    g_ff_frames_emitted = 0; g_ff_used_vaapi = 0;
+    g_ff_prev_valid = 0; g_ff_idle_repeats = 0;
     g_ff_out_len = 0;
 }
 
@@ -1027,6 +1316,11 @@ void bd_h264_close(void) {
     free(g_ff_scale_buf);
     g_ff_scale_buf = NULL;
     g_ff_scale_cap = 0;
+    free(g_ff_prev_buf);
+    g_ff_prev_buf = NULL;
+    g_ff_prev_cap = 0;
+    g_ff_prev_valid = 0;
+    g_ff_idle_repeats = 0;
 }
 
 static void scale_rgba_nearest(
@@ -1244,7 +1538,7 @@ static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_
 
     uint32_t eff_fps = fps ? fps : 60u;
     uint32_t eff_br = (bitrate_bps >= 1000u) ? bitrate_bps : 4000000u;
-    int has_vaapi = (access("/dev/dri/renderD128", R_OK | W_OK) == 0);
+    int has_vaapi = (!g_ff_vaapi_failed) && (access("/dev/dri/renderD128", R_OK | W_OK) == 0);
     int in_p[2], out_p[2];
     if (pipe(in_p) != 0) return -2;
     if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return -2; }
@@ -1312,6 +1606,8 @@ static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_
     g_ff_is_hdr10 = is_hdr10;
     g_ff_last_start_ms = ff_now_ms();
     g_ff_frames_sent = 0u;
+    g_ff_frames_emitted = 0u;
+    g_ff_used_vaapi = has_vaapi;
     g_ff_out_len = 0u;
     return 0;
 }
@@ -1369,67 +1665,112 @@ int32_t bd_h264_encode_rgba(
     }
 
     size_t frame_bytes = (size_t)g_ff_w * (size_t)g_ff_h * 4u;
-    size_t written = 0u;
-    int out_eof = 0;
-    uint64_t deadline_ms = ff_now_ms() + 200u;
+    int force_encode = (force_key != 0 || need_restart || !g_ff_prev_valid || g_ff_prev_cap < frame_bytes);
+    if (g_ff_prev_cap < frame_bytes) {
+        uint8_t *np = (uint8_t *)realloc(g_ff_prev_buf, frame_bytes);
+        if (np) {
+            g_ff_prev_buf = np;
+            g_ff_prev_cap = frame_bytes;
+        }
+        g_ff_prev_valid = 0;
+        force_encode = 1;
+    }
+    if (!force_encode && g_ff_prev_buf && memcmp(src_ptr, g_ff_prev_buf, frame_bytes) == 0) {
+        // Flush up to 2 duplicate frames so the 1-frame AUD pipeline emits the last change.
+        if (g_ff_idle_repeats >= 2) return 0;
+        g_ff_idle_repeats++;
+    } else {
+        if (g_ff_prev_buf && g_ff_prev_cap >= frame_bytes) {
+            memcpy(g_ff_prev_buf, src_ptr, frame_bytes);
+            g_ff_prev_valid = 1;
+        }
+        g_ff_idle_repeats = 0;
+    }
 
-    while (written < frame_bytes) {
-        struct pollfd pfds[2];
-        pfds[0].fd = g_ff_in;
-        pfds[0].events = POLLOUT;
-        pfds[0].revents = 0;
-        pfds[1].fd = g_ff_out;
-        pfds[1].events = POLLIN;
-        pfds[1].revents = 0;
+    size_t emitted = 0u;
+    int last_err = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        size_t written = 0u;
+        int out_eof = 0;
+        int pipe_err = 0;
+        uint64_t deadline_ms = ff_now_ms() + 200u;
 
-        uint64_t tnow = ff_now_ms();
-        if (tnow >= deadline_ms) { ff_close_pipe(); return -2; }
-        int pr = poll(pfds, 2, (int)(deadline_ms - tnow));
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            ff_close_pipe();
-            return -2;
-        }
-        if (pr == 0) { ff_close_pipe(); return -2; }
-        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-            if (ff_drain_stdout(&out_eof) < 0) { ff_close_pipe(); return -2; }
-        }
-        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            out_eof = 1;
-            break;
-        }
-        if (pfds[0].revents & POLLOUT) {
-            ssize_t w = write(g_ff_in, src_ptr + written, frame_bytes - written);
-            if (w > 0) {
-                written += (size_t)w;
-            } else if (w == 0) {
-                out_eof = 1;
+        while (written < frame_bytes) {
+            struct pollfd pfds[2];
+            pfds[0].fd = g_ff_in;
+            pfds[0].events = POLLOUT;
+            pfds[0].revents = 0;
+            pfds[1].fd = g_ff_out;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+
+            uint64_t tnow = ff_now_ms();
+            if (tnow >= deadline_ms) { pipe_err = 1; break; }
+            int pr = poll(pfds, 2, (int)(deadline_ms - tnow));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                pipe_err = 1;
                 break;
-            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            }
+            if (pr == 0) { pipe_err = 1; break; }
+            if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+                if (ff_drain_stdout(&out_eof) < 0) { pipe_err = 1; break; }
+            }
+            if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 out_eof = 1;
                 break;
             }
+            if (pfds[0].revents & POLLOUT) {
+                ssize_t w = write(g_ff_in, src_ptr + written, frame_bytes - written);
+                if (w > 0) {
+                    written += (size_t)w;
+                } else if (w == 0) {
+                    out_eof = 1;
+                    break;
+                } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    out_eof = 1;
+                    break;
+                }
+            }
+            if (out_eof) break;
         }
-        if (out_eof) break;
-    }
 
-    if (written == frame_bytes) g_ff_frames_sent++;
-    if (!out_eof && !ff_has_complete_au(g_ff_out_buf, g_ff_out_len, g_ff_hevc) && g_ff_out >= 0) {
-        struct pollfd pfd;
-        pfd.fd = g_ff_out;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, 16);
-        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
-            (void)ff_drain_stdout(&out_eof);
+        if (!pipe_err) {
+            if (written == frame_bytes) g_ff_frames_sent++;
+            if (!out_eof && !ff_has_complete_au(g_ff_out_buf, g_ff_out_len, g_ff_hevc) && g_ff_out >= 0) {
+                struct pollfd pfd;
+                pfd.fd = g_ff_out;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                int pr = poll(&pfd, 1, 16);
+                if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+                    (void)ff_drain_stdout(&out_eof);
+                }
+            }
+            emitted = ff_extract_au(out_buf, out_cap, out_eof, out_flags);
+            if (emitted > 0u) g_ff_frames_emitted++;
         }
-    }
 
-    size_t emitted = ff_extract_au(out_buf, out_cap, out_eof, out_flags);
-    if (out_eof || written < frame_bytes) {
-        ff_close_pipe();
-        return (emitted > 0u && emitted <= (size_t)INT32_MAX) ? (int32_t)emitted : -2;
+        if (pipe_err || out_eof || written < frame_bytes) {
+            int was_vaapi = g_ff_used_vaapi;
+            uint64_t was_emitted = g_ff_frames_emitted;
+            uint32_t rw = g_ff_w, rh = g_ff_h, rfps = g_ff_fps;
+            uint32_t rbr = (bitrate_bps >= 1000u) ? bitrate_bps : g_ff_bitrate_bps;
+            int rhevc = g_ff_hevc, rhdr = g_ff_is_hdr10;
+            ff_close_pipe();
+            if (attempt == 0 && was_vaapi && was_emitted == 0u) {
+                g_ff_vaapi_failed = 1;
+                if (start_linux_video_pipe(rhevc, rhdr, rw, rh, rfps, rbr) == 0) {
+                    emitted = 0u;
+                    continue;
+                }
+            }
+            last_err = (emitted > 0u && emitted <= (size_t)INT32_MAX) ? 0 : -2;
+            break;
+        }
+        break;
     }
+    if (last_err != 0) return last_err;
     return (emitted <= (size_t)INT32_MAX) ? (int32_t)emitted : 0;
 }
 
@@ -1473,6 +1814,7 @@ int32_t bd_win_key_event(uint16_t vk, uint8_t down) { (void)vk;(void)down; retur
 int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) { (void)utf16;(void)down; return -1; }
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) { (void)dst;(void)dst_cap; return -1; }
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) { (void)src;(void)len; return -1; }
+uint32_t bd_win_clipboard_seq(void) { return 0u; }
 int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { (void)w;(void)h;(void)fps;(void)bitrate_bps; return -1; }
 int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { (void)w;(void)h;(void)fps;(void)bitrate_bps; return -1; }
 int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { (void)w;(void)h;(void)fps;(void)bitrate_bps; return -1; }
@@ -1681,8 +2023,32 @@ int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, u
 }
 
 int32_t bd_display_match(int32_t action, int32_t mon_idx, uint32_t req_w, uint32_t req_h) {
-    if (action == 0) return 0;
+#if defined(__linux__)
+    if (action == 0 || req_w == 0u || req_h == 0u) {
+        if (g_match_orig_w == 0u || g_match_orig_h == 0u) return 0;
+        uint32_t ow = g_match_orig_w, oh = g_match_orig_h;
+        g_match_orig_w = 0u;
+        g_match_orig_h = 0u;
+        return bd_display_set_mode(mon_idx, ow, oh, 60u);
+    }
+    uint32_t prev_w = g_match_orig_w, prev_h = g_match_orig_h;
+    if (prev_w == 0u || prev_h == 0u) {
+        uint32_t cw = 0u, ch = 0u;
+        if (bd_win_screen_size(&cw, &ch) == 0 && cw >= 640u && ch >= 480u) {
+            prev_w = cw;
+            prev_h = ch;
+        }
+    }
+    int32_t rc = bd_display_set_mode(mon_idx, req_w, req_h, 60u);
+    if (rc == 0 && g_match_orig_w == 0u && prev_w > 0u && prev_h > 0u) {
+        g_match_orig_w = prev_w;
+        g_match_orig_h = prev_h;
+    }
+    return rc;
+#else
+    if (action == 0 || req_w == 0u || req_h == 0u) return 0;
     return bd_display_set_mode(mon_idx, req_w, req_h, 60u);
+#endif
 }
 
 int32_t bd_service_manage(int32_t action) {

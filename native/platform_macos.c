@@ -680,7 +680,6 @@ int32_t bd_win_file_write_chunk(const uint8_t *name, size_t name_len, uint64_t o
 }
 
 int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
-    if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = '\0'; g_wr_pos = 0; }
     char full[600];
     if (!resolve_existing_mac_download(name, name_len, full, sizeof(full))) return -1;
     struct stat st;

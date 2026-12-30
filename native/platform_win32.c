@@ -911,12 +911,16 @@ int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) {
     return rc;
 }
 
+#ifndef MAPVK_VK_TO_VSC_EX
+#define MAPVK_VK_TO_VSC_EX 4
+#endif
+
 static int is_extended_vk(uint16_t vk) {
     return vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN ||
            vk == VK_INSERT || vk == VK_DELETE || vk == VK_HOME || vk == VK_END ||
            vk == VK_PRIOR || vk == VK_NEXT ||
            vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN ||
-           vk == VK_DIVIDE || vk == VK_NUMLOCK || vk == VK_SNAPSHOT || vk == VK_APPS;
+           vk == VK_DIVIDE || vk == VK_SNAPSHOT || vk == VK_APPS;
 }
 
 int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
@@ -924,17 +928,38 @@ int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
     INPUT inp;
     memset(&inp, 0, sizeof(inp));
     inp.type = INPUT_KEYBOARD;
-    UINT sc = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC);
     DWORD flags = down ? 0 : KEYEVENTF_KEYUP;
-    if (is_extended_vk(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
-    // Use real hardware scancodes so DirectInput/RawInput games (e.g. WoW WASD) and desktop apps both work natively.
-    if (sc != 0 && vk != VK_LWIN && vk != VK_RWIN) {
+
+    if (vk == VK_SNAPSHOT) {
         inp.ki.wVk = 0;
-        inp.ki.wScan = (WORD)(sc & 0xFFu);
+        inp.ki.wScan = 0x37;
+        flags |= KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY;
+    } else if (vk == VK_NUMLOCK) {
+        inp.ki.wVk = 0;
+        inp.ki.wScan = 0x45;
         flags |= KEYEVENTF_SCANCODE;
-    } else {
+    } else if (vk == VK_PAUSE) {
+        inp.ki.wVk = VK_PAUSE;
+        inp.ki.wScan = 0;
+    } else if (((vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) || vk == VK_DECIMAL) &&
+               (GetKeyState(VK_NUMLOCK) & 1) == 0) {
+        // Send virtual key when host Num Lock is off so Windows doesn't map scancodes to nav/Delete.
         inp.ki.wVk = (WORD)vk;
-        inp.ki.wScan = (WORD)(sc & 0xFFu);
+        inp.ki.wScan = 0;
+    } else {
+        UINT sc_ex = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC_EX);
+        int is_ext = is_extended_vk(vk) || ((sc_ex & 0xFF00u) == 0xE000u)
+                     || (vk >= VK_BROWSER_BACK && vk <= VK_LAUNCH_APP2);
+        if (is_ext) flags |= KEYEVENTF_EXTENDEDKEY;
+        // Use real hardware scancodes so DirectInput/RawInput games (e.g. WoW WASD) and desktop apps both work natively.
+        if (sc_ex != 0 && (sc_ex & 0xFF00u) != 0xE100u && vk != VK_LWIN && vk != VK_RWIN) {
+            inp.ki.wVk = 0;
+            inp.ki.wScan = (WORD)(sc_ex & 0xFFu);
+            flags |= KEYEVENTF_SCANCODE;
+        } else {
+            inp.ki.wVk = (WORD)vk;
+            inp.ki.wScan = 0;
+        }
     }
     inp.ki.dwFlags = flags;
     return SendInput(1, &inp, sizeof(INPUT)) == 1 ? 0 : -1;
@@ -1356,7 +1381,6 @@ int32_t bd_win_file_write_chunk(
 
 // Returns sanitized file size in %USERPROFILE%\Downloads\BloodDesk\ (or -1 if missing) for BloodHTTP downloads.
 int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
-    if (g_wr_f) { fclose(g_wr_f); g_wr_f = NULL; g_wr_path[0] = L'\0'; g_wr_pos = 0; }
     wchar_t full[MAX_PATH];
     if (!resolve_existing_download_win(name, name_len, full, MAX_PATH)) return -1;
     WIN32_FILE_ATTRIBUTE_DATA fad;

@@ -16,13 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BD_LINUX_CUR_VER "3.4.7"
+#define BD_LINUX_CUR_VER "3.4.8"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 
 typedef unsigned long XID;
@@ -45,6 +46,7 @@ typedef Window (*pXRootWindow)(Display *, int);
 typedef int (*pXConnectionNumber)(Display *);
 typedef Window (*pXCreateSimpleWindow)(Display *, Window, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
 typedef int (*pXStoreName)(Display *, Window, const char *);
+typedef int (*pXChangeProperty)(Display *, Window, Atom, Atom, int, int, const unsigned char *, int);
 typedef int (*pXSelectInput)(Display *, Window, long);
 typedef int (*pXMapWindow)(Display *, Window);
 typedef int (*pXFlush)(Display *);
@@ -87,15 +89,46 @@ typedef struct {
     const char *qr_hint;
 } LangPack;
 
+static void gl_set_title(Display *dpy, Window win, pXStoreName fStoreName,
+                         pXChangeProperty fChangeProp, Atom atom_net_wm_name, Atom atom_utf8,
+                         const char *utf8) {
+    if (!utf8) return;
+    char ascii[256];
+    size_t o = 0;
+    for (size_t i = 0; utf8[i] && o + 4 < sizeof(ascii); ) {
+        unsigned char c = (unsigned char)utf8[i];
+        if (c == 0xE2 && (unsigned char)utf8[i + 1] == 0x80 && (unsigned char)utf8[i + 2] == 0x94) {
+            ascii[o++] = '-';
+            i += 3;
+        } else if (c == 0xC2 && (unsigned char)utf8[i + 1] == 0xB7) {
+            ascii[o++] = '-';
+            i += 2;
+        } else if (c < 0x80) {
+            ascii[o++] = (char)c;
+            i++;
+        } else {
+            i++;
+            while (((unsigned char)utf8[i] & 0xC0u) == 0x80u) i++;
+            ascii[o++] = '?';
+        }
+    }
+    ascii[o] = '\0';
+    if (fStoreName) fStoreName(dpy, win, ascii);
+    if (fChangeProp && atom_net_wm_name && atom_utf8) {
+        fChangeProp(dpy, win, atom_net_wm_name, atom_utf8, 8, 0 /* PropModeReplace */,
+                    (const unsigned char *)utf8, (int)strlen(utf8));
+    }
+}
+
 static const LangPack LANGS[8] = {
-    { "EN", "Start Hosting", "Stop Hosting", "Open Browser", "Copy Link", "Reveal", "Hide", "Device ID", "Session PIN", "Pair Code", "STOPPED", "LIVE", "Copied!", "Scan with BloodDesk Android" },
-    { "ES", "Iniciar Host", "Detener Host", "Abrir Visor", "Copiar Link", "Mostrar", "Ocultar", "ID de Equipo", "PIN de Sesion", "Codigo Pair", "DETENIDO", "ACTIVO", "Copiado!", "Escanea con BloodDesk Android" },
-    { "FR", "Demarrer", "Arreter", "Ouvrir Visu", "Copier Lien", "Voir", "Cacher", "ID Appareil", "PIN Session", "Code Pair", "ARRETE", "EN LIGNE", "Copie!", "Scannez avec BloodDesk Android" },
-    { "DE", "Host Starten", "Stoppen", "Browser", "Link Kopieren", "Zeigen", "Verstecken", "Geraete-ID", "Sitzungs-PIN", "Pair-Code", "GESTOPPT", "AKTIV", "Kopiert!", "Mit BloodDesk Android scannen" },
-    { "PT", "Iniciar Host", "Parar Host", "Abrir Visor", "Copiar Link", "Mostrar", "Ocultar", "ID Dispositivo", "PIN Sessao", "Codigo Pair", "PARADO", "ONLINE", "Copiado!", "Escaneie com BloodDesk Android" },
-    { "IT", "Avvia Host", "Ferma Host", "Apri Viewer", "Copia Link", "Mostra", "Nascondi", "ID Dispositivo", "PIN Sessione", "Codice Pair", "FERMO", "ATTIVO", "Copiato!", "Scansiona con BloodDesk Android" },
-    { "JA", "Host Start", "Host Stop", "Open Web", "Copy URL", "Show", "Hide", "Device ID", "Session PIN", "Pair Code", "STOPPED", "LIVE", "Copied!", "BloodDesk Android QR" },
-    { "ZH", "Start Host", "Stop Host", "Open Web", "Copy Link", "Show", "Hide", "Device ID", "Session PIN", "Pair Code", "STOPPED", "LIVE", "Copied!", "BloodDesk Android QR" },
+    { "EN", "Start Hosting", "Stop Hosting", "Open Browser", "Copy Link", "Reveal", "Hide", "Device ID", "Session PIN", "Pair Code", "STOPPED", "LIVE", "Copied!", "Scan in BloodDesk app" },
+    { "ES", "Iniciar Host", "Detener Host", "Abrir Visor", "Copiar Link", "Mostrar", "Ocultar", "ID de Equipo", "PIN de Sesion", "Codigo Pair", "DETENIDO", "ACTIVO", "Copiado!", "Escanea en BloodDesk" },
+    { "FR", "Demarrer", "Arreter", "Ouvrir Visu", "Copier Lien", "Voir", "Cacher", "ID Appareil", "PIN Session", "Code Pair", "ARRETE", "EN LIGNE", "Copie!", "Scan app BloodDesk" },
+    { "DE", "Host Starten", "Stoppen", "Browser", "Link Kopieren", "Zeigen", "Verstecken", "Geraete-ID", "Sitzungs-PIN", "Pair-Code", "GESTOPPT", "AKTIV", "Kopiert!", "In BloodDesk scannen" },
+    { "PT", "Iniciar Host", "Parar Host", "Abrir Visor", "Copiar Link", "Mostrar", "Ocultar", "ID Dispositivo", "PIN Sessao", "Codigo Pair", "PARADO", "ONLINE", "Copiado!", "Escaneie no BloodDesk" },
+    { "IT", "Avvia Host", "Ferma Host", "Apri Viewer", "Copia Link", "Mostra", "Nascondi", "ID Dispositivo", "PIN Sessione", "Codice Pair", "FERMO", "ATTIVO", "Copiato!", "Scansiona: BloodDesk" },
+    { "JA", "Host Start", "Host Stop", "Open Web", "Copy URL", "Show", "Hide", "Device ID", "Session PIN", "Pair Code", "STOPPED", "LIVE", "Copied!", "BloodDesk App QR" },
+    { "ZH", "Start Host", "Stop Host", "Open Web", "Copy Link", "Show", "Hide", "Device ID", "Session PIN", "Pair Code", "STOPPED", "LIVE", "Copied!", "BloodDesk App QR" },
 };
 
 typedef struct {
@@ -119,6 +152,7 @@ typedef struct {
     char  pin[32];
     char  pair_code[96];
     char  url[160];
+    char  last_err[256];
     int   qr_size;
     char  qr_bits[2600];
     volatile int update_avail;
@@ -174,20 +208,22 @@ static void *check_update_linux_thread(void *arg) {
 
 static void open_browser_url(const char *url);
 
-static int apply_update_linux_now(GuiState *st) {
-    if (!st->update_avail || !st->update_tag[0]) return 0;
+static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap) {
+    if (!st->update_avail || !st->update_tag[0] || !self_path || self_cap < 16) return 0;
     st->update_busy = 1;
-    char exe[512] = {0};
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n <= 0 || (size_t)n + 5 >= sizeof(exe)) {
+    self_path[0] = '\0';
+    ssize_t n = readlink("/proc/self/exe", self_path, self_cap - 1);
+    if (n <= 0 || (size_t)n + 5 >= self_cap) {
+        self_path[0] = '\0';
         char rel[160];
         snprintf(rel, sizeof(rel), "https://github.com/%s/releases/tag/%s", BD_LINUX_REPO, st->update_tag);
         open_browser_url(rel);
         st->update_busy = 0;
         return 0;
     }
+    self_path[n] = '\0';
     char tmp[520];
-    snprintf(tmp, sizeof(tmp), "%s.new", exe);
+    snprintf(tmp, sizeof(tmp), "%s.new", self_path);
     char cmd[1024];
     snprintf(cmd, sizeof(cmd),
         "curl -fsSL --max-time 60 -o '%s' 'https://github.com/%s/releases/download/%s/blooddesk-linux-x86_64' >/dev/null 2>&1",
@@ -208,7 +244,7 @@ static int apply_update_linux_now(GuiState *st) {
             }
         }
     }
-    if (ok && rename(tmp, exe) == 0) {
+    if (ok && rename(tmp, self_path) == 0) {
         return 1;
     }
     unlink(tmp);
@@ -243,13 +279,17 @@ static int start_host_child(GuiState *st) {
     if (st->host_pid > 0) return 0;
     int fds[2];
     if (pipe(fds) != 0) return -1;
+    pid_t orig_ppid = getpid();
     pid_t pid = fork();
     if (pid < 0) { close(fds[0]); close(fds[1]); return -1; }
     if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != orig_ppid) _exit(0);
         close(fds[0]);
         dup2(fds[1], STDOUT_FILENO);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); dup2(devnull, STDERR_FILENO); close(devnull); }
+        dup2(fds[1], STDERR_FILENO);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
         close(fds[1]);
         char exe[512] = {0};
         ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
@@ -264,6 +304,8 @@ static int start_host_child(GuiState *st) {
     st->host_pid = pid;
     st->pipe_fd = fds[0];
     st->ipc_len = 0;
+    st->ipc_buf[0] = '\0';
+    st->last_err[0] = '\0';
     st->running = 1;
     return 0;
 }
@@ -282,45 +324,100 @@ static void extract_kv(const char *line, const char *key, char *out, size_t cap)
     out[i] = '\0';
 }
 
+static void update_last_err(const char *line, char *out, size_t cap) {
+    if (!line || !out || cap == 0) return;
+    while (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n') line++;
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t' || line[len - 1] == '\r' || line[len - 1] == '\n')) len--;
+    if (len == 0 || (len >= 8 && strncmp(line, "BDK_GUI|", 8) == 0)) return;
+    if (len >= cap) len = cap - 1;
+    memcpy(out, line, len);
+    out[len] = '\0';
+}
+
+static void drain_host_pipe(GuiState *st) {
+    if (st->pipe_fd < 0) return;
+    char tmp[512];
+    for (;;) {
+        ssize_t n = read(st->pipe_fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            size_t cp = (size_t)n;
+            if (st->ipc_len + cp >= sizeof(st->ipc_buf)) {
+                st->ipc_buf[st->ipc_len] = '\0';
+                update_last_err(st->ipc_buf, st->last_err, sizeof(st->last_err));
+                st->ipc_len = 0;
+            }
+            memcpy(st->ipc_buf + st->ipc_len, tmp, cp);
+            st->ipc_len += cp;
+            st->ipc_buf[st->ipc_len] = '\0';
+            while (st->ipc_len > 0) {
+                char *nl = (char *)memchr(st->ipc_buf, '\n', st->ipc_len);
+                if (!nl) break;
+                size_t lsz = (size_t)(nl - st->ipc_buf);
+                *nl = '\0';
+                char *hit = strstr(st->ipc_buf, "BDK_GUI|");
+                if (hit) {
+                    extract_kv(hit, "id", st->dev_id, sizeof(st->dev_id));
+                    extract_kv(hit, "pin", st->pin, sizeof(st->pin));
+                    extract_kv(hit, "code", st->pair_code, sizeof(st->pair_code));
+                    extract_kv(hit, "url", st->url, sizeof(st->url));
+                    char qr_raw[2620] = {0};
+                    extract_kv(hit, "qr", qr_raw, sizeof(qr_raw));
+                    char *colon = strchr(qr_raw, ':');
+                    if (colon) {
+                        *colon = '\0';
+                        int sz = atoi(qr_raw);
+                        if (sz >= 21 && sz <= 49) {
+                            st->qr_size = sz;
+                            strncpy(st->qr_bits, colon + 1, sizeof(st->qr_bits) - 1);
+                            st->qr_bits[sizeof(st->qr_bits) - 1] = '\0';
+                        }
+                    }
+                } else {
+                    update_last_err(st->ipc_buf, st->last_err, sizeof(st->last_err));
+                }
+                size_t consumed = lsz + 1;
+                memmove(st->ipc_buf, st->ipc_buf + consumed, st->ipc_len - consumed);
+                st->ipc_len -= consumed;
+                st->ipc_buf[st->ipc_len] = '\0';
+            }
+            continue;
+        }
+        if (n == 0) {
+            if (st->ipc_len > 0) {
+                st->ipc_buf[st->ipc_len] = '\0';
+                update_last_err(st->ipc_buf, st->last_err, sizeof(st->last_err));
+                st->ipc_len = 0;
+            }
+            close(st->pipe_fd);
+            st->pipe_fd = -1;
+            break;
+        }
+        if (errno == EINTR) continue;
+        break;
+    }
+}
+
 static void poll_host_ipc(GuiState *st) {
+    drain_host_pipe(st);
     if (st->host_pid > 0) {
         int status = 0;
         pid_t r = waitpid(st->host_pid, &status, WNOHANG);
         if (r == st->host_pid) {
+            drain_host_pipe(st);
+            if (st->ipc_len > 0) {
+                st->ipc_buf[st->ipc_len] = '\0';
+                update_last_err(st->ipc_buf, st->last_err, sizeof(st->last_err));
+                st->ipc_len = 0;
+            }
+            if (st->pipe_fd >= 0) { close(st->pipe_fd); st->pipe_fd = -1; }
+            if (!st->last_err[0]) {
+                if (WIFEXITED(status)) snprintf(st->last_err, sizeof(st->last_err), "Host exited (code %d)", WEXITSTATUS(status));
+                else if (WIFSIGNALED(status)) snprintf(st->last_err, sizeof(st->last_err), "Host killed (signal %d)", WTERMSIG(status));
+            }
             st->host_pid = 0;
             st->running = 0;
-            if (st->pipe_fd >= 0) { close(st->pipe_fd); st->pipe_fd = -1; }
-            return;
         }
-    }
-    if (st->pipe_fd < 0) return;
-    while (st->ipc_len + 1 < sizeof(st->ipc_buf)) {
-        ssize_t n = read(st->pipe_fd, st->ipc_buf + st->ipc_len, sizeof(st->ipc_buf) - 1 - st->ipc_len);
-        if (n <= 0) break;
-        st->ipc_len += (size_t)n;
-        st->ipc_buf[st->ipc_len] = '\0';
-    }
-    char *nl = strchr(st->ipc_buf, '\n');
-    if (nl && strncmp(st->ipc_buf, "BDK_GUI|", 8) == 0) {
-        *nl = '\0';
-        extract_kv(st->ipc_buf, "id", st->dev_id, sizeof(st->dev_id));
-        extract_kv(st->ipc_buf, "pin", st->pin, sizeof(st->pin));
-        extract_kv(st->ipc_buf, "code", st->pair_code, sizeof(st->pair_code));
-        extract_kv(st->ipc_buf, "url", st->url, sizeof(st->url));
-        char qr_raw[2620] = {0};
-        extract_kv(st->ipc_buf, "qr", qr_raw, sizeof(qr_raw));
-        char *colon = strchr(qr_raw, ':');
-        if (colon) {
-            *colon = '\0';
-            int sz = atoi(qr_raw);
-            if (sz >= 21 && sz <= 49) {
-                st->qr_size = sz;
-                strncpy(st->qr_bits, colon + 1, sizeof(st->qr_bits) - 1);
-                st->qr_bits[sizeof(st->qr_bits) - 1] = '\0';
-            }
-        }
-        close(st->pipe_fd);
-        st->pipe_fd = -1;
     }
 }
 
@@ -362,6 +459,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     pXConnectionNumber fConn = (pXConnectionNumber)dlsym(lib, "XConnectionNumber");
     pXCreateSimpleWindow fCreateWin = (pXCreateSimpleWindow)dlsym(lib, "XCreateSimpleWindow");
     pXStoreName fStoreName = (pXStoreName)dlsym(lib, "XStoreName");
+    pXChangeProperty fChangeProp = (pXChangeProperty)dlsym(lib, "XChangeProperty");
     pXSelectInput fSelectInput = (pXSelectInput)dlsym(lib, "XSelectInput");
     pXMapWindow fMapWin = (pXMapWindow)dlsym(lib, "XMapWindow");
     pXFlush fFlush = (pXFlush)dlsym(lib, "XFlush");
@@ -387,10 +485,13 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     int scr = fDefScr(dpy);
     Window root = fRoot(dpy, scr);
     Window win = fCreateWin(dpy, root, 120, 120, (unsigned int)W, (unsigned int)H, 0, 0x09090Bul, 0x09090Bul);
-    fStoreName(dpy, win, "BloodDesk v3.2 — Linux Desktop Host");
-    fSelectInput(dpy, win, BD_EXPOSE_MASK | BD_BUTTON_MASK | BD_STRUCT_MASK);
-
     Atom wm_del = fIntern ? fIntern(dpy, "WM_DELETE_WINDOW", 0) : 0;
+    Atom atom_net_wm_name = fIntern ? fIntern(dpy, "_NET_WM_NAME", 0) : 0;
+    Atom atom_utf8 = fIntern ? fIntern(dpy, "UTF8_STRING", 0) : 0;
+    char win_title[128];
+    snprintf(win_title, sizeof(win_title), "BloodDesk v%s — Linux Desktop Host", BD_LINUX_CUR_VER);
+    gl_set_title(dpy, win, fStoreName, fChangeProp, atom_net_wm_name, atom_utf8, win_title);
+    fSelectInput(dpy, win, BD_EXPOSE_MASK | BD_BUTTON_MASK | BD_STRUCT_MASK);
     if (wm_del && fWMProto) fWMProto(dpy, win, &wm_del, 1);
 
     GC gc = fCreateGC(dpy, win, 0, NULL);
@@ -443,7 +544,8 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         // Header bar + crimson drop emblem
         fSetFg(dpy, gc, 0xD9143Aul); fFillRect(dpy, win, gc, 28, 20, 12, 24);
         fSetFg(dpy, gc, 0xFF3358ul); fFillRect(dpy, win, gc, 40, 24, 6, 16);
-        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 58, 37, "BloodDesk v3.2", 14);
+        static const char bd_hdr_title[] = "BloodDesk v" BD_LINUX_CUR_VER;
+        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 58, 37, bd_hdr_title, (int)(sizeof(bd_hdr_title) - 1));
 
         // Live status badge
         fSetFg(dpy, gc, st.running ? 0x163826ul : 0x26141Aul);
@@ -489,8 +591,15 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         fSetFg(dpy, gc, 0x121216ul); fFillRect(dpy, win, gc, 28, 246, 448, 88);
         fSetFg(dpy, gc, 0x24242Cul); fDrawRect(dpy, win, gc, 28, 246, 448, 88);
         fSetFg(dpy, gc, 0x8F94A3ul); fDrawStr(dpy, win, gc, 44, 270, L->code_lbl, (int)strlen(L->code_lbl));
-        fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 44, 296, st.pair_code, (int)strlen(st.pair_code));
-        fSetFg(dpy, gc, 0x9CA3AFul); fDrawStr(dpy, win, gc, 44, 320, st.url, (int)strlen(st.url));
+        if (!st.running && st.last_err[0]) {
+            fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 44, 296, "Host stopped", 12);
+            size_t elen = strlen(st.last_err);
+            if (elen > 46) elen = 46;
+            fSetFg(dpy, gc, 0xFF6B81ul); fDrawStr(dpy, win, gc, 44, 320, st.last_err, (int)elen);
+        } else {
+            fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 44, 296, st.pair_code, (int)strlen(st.pair_code));
+            fSetFg(dpy, gc, 0x9CA3AFul); fDrawStr(dpy, win, gc, 44, 320, st.url, (int)strlen(st.url));
+        }
 
         // Right QR Card
         fSetFg(dpy, gc, 0x121216ul); fFillRect(dpy, win, gc, 496, 78, 216, 256);
@@ -512,7 +621,10 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
                 }
             }
         }
-        fSetFg(dpy, gc, 0x8F94A3ul); fDrawStr(dpy, win, gc, 506, 304, L->qr_hint, (int)(strlen(L->qr_hint) > 22 ? 22 : strlen(L->qr_hint)));
+        int qhlen = (int)strlen(L->qr_hint);
+        int qhx = 496 + (216 - qhlen * 9) / 2;
+        if (qhx < 502) qhx = 502;
+        fSetFg(dpy, gc, 0x8F94A3ul); fDrawStr(dpy, win, gc, qhx, 304, L->qr_hint, qhlen);
 
         // Action Buttons
         fSetFg(dpy, gc, st.running ? 0x22232Cul : 0xD9143Aul);
@@ -558,21 +670,21 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
                 if (pt_in(btn_lang, px, py)) {
                     st.lang = (st.lang + 1) & 7;
                 } else if (st.update_avail && !st.update_busy && pt_in(btn_update, px, py)) {
-                    if (apply_update_linux_now(&st)) {
+                    char self_path[512] = {0};
+                    if (apply_update_linux_now(&st, self_path, sizeof(self_path))) {
                         stop_host_graceful(&st);
                         if (fFreeGC) fFreeGC(dpy, gc);
                         if (fClose) fClose(dpy);
-                        char exe[512] = {0};
-                        if (readlink("/proc/self/exe", exe, sizeof(exe) - 1) > 0) {
-                            char *rargv[] = { exe, "ui", NULL };
-                            execv(exe, rargv);
+                        if (self_path[0]) {
+                            char *rargv[] = { self_path, "ui", NULL };
+                            execv(self_path, rargv);
                         }
                         return 0;
                     }
                 } else if (pt_in(btn_reveal, px, py)) {
                     st.revealed = !st.revealed;
                 } else if (pt_in(btn_toggle, px, py)) {
-                    if (st.running) stop_host_graceful(&st);
+                    if (st.running) { stop_host_graceful(&st); st.last_err[0] = '\0'; }
                     else start_host_child(&st);
                 } else if (pt_in(btn_open, px, py) && st.running) {
                     open_browser_url(st.url);

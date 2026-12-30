@@ -766,6 +766,9 @@ typedef union {
     struct { int type; unsigned long serial; int send_event; LvDisplay *dpy; LvXID win, root, sub; unsigned long time; int x, y, xr, yr; unsigned int state, keycode; int same; } xkey;
     struct { int type; unsigned long serial; int send_event; LvDisplay *dpy; LvXID win, root, sub; unsigned long time; int x, y, xr, yr; unsigned int state, button; int same; } xbutton;
     struct { int type; unsigned long serial; int send_event; LvDisplay *dpy; LvXID win, root, sub; unsigned long time; int x, y, xr, yr; unsigned int state; char is_hint; int same; } xmotion;
+    struct { int type; unsigned long serial; int send_event; LvDisplay *dpy; LvXID win; int mode, detail; } xfocus;
+    struct { int type; unsigned long serial; int send_event; LvDisplay *dpy; LvXID win; int x, y, width, height, count; } xexpose;
+    struct { int type; unsigned long serial; int send_event; LvDisplay *dpy; LvXID event, win; int x, y, width, height, border_width; LvXID above; int override_redirect; } xconfigure;
     struct { int type; unsigned long serial; int send_event; LvDisplay *dpy; LvXID win; LvXID msg_type; int format; union { char b[20]; short s[10]; long l[5]; } data; } xclient;
     long pad[24];
 } LvXEvent;
@@ -778,6 +781,7 @@ typedef void *(*pXDefVis)(LvDisplay *, int);
 typedef int (*pXDefDep)(LvDisplay *, int);
 typedef LvXID (*pXCreateWin)(LvDisplay *, LvXID, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
 typedef int (*pXStoreName)(LvDisplay *, LvXID, const char *);
+typedef int (*pXChangeProp)(LvDisplay *, LvXID, LvXID, LvXID, int, int, const unsigned char *, int);
 typedef int (*pXSelectInput)(LvDisplay *, LvXID, long);
 typedef int (*pXMapWin)(LvDisplay *, LvXID);
 typedef int (*pXFlush)(LvDisplay *);
@@ -794,33 +798,174 @@ typedef int (*pXSetWMProto)(LvDisplay *, LvXID, LvXID *, int);
 typedef int (*pXSendEvent)(LvDisplay *, LvXID, int, long, LvXEvent *);
 typedef unsigned long (*pXLookupKeysym)(void *, int);
 typedef int (*pXSetFg)(LvDisplay *, LvGC, unsigned long);
+typedef int (*pXFillRect)(LvDisplay *, LvXID, LvGC, int, int, unsigned int, unsigned int);
 typedef int (*pXDrawStr)(LvDisplay *, LvXID, LvGC, int, int, const char *, int);
+
+static void lv_set_title(LvDisplay *dpy, LvXID win, pXStoreName fStoreName,
+                         pXChangeProp fChangeProp, LvXID atom_net_wm_name, LvXID atom_utf8,
+                         const char *utf8) {
+    if (!utf8) return;
+    char ascii[320];
+    size_t o = 0;
+    for (size_t i = 0; utf8[i] && o + 4 < sizeof(ascii); ) {
+        unsigned char c = (unsigned char)utf8[i];
+        if (c == 0xE2 && (unsigned char)utf8[i + 1] == 0x80 && (unsigned char)utf8[i + 2] == 0x94) {
+            ascii[o++] = '-';
+            i += 3;
+        } else if (c == 0xC2 && (unsigned char)utf8[i + 1] == 0xB7) {
+            ascii[o++] = '-';
+            i += 2;
+        } else if (c < 0x80) {
+            ascii[o++] = (char)c;
+            i++;
+        } else {
+            i++;
+            while (((unsigned char)utf8[i] & 0xC0u) == 0x80u) i++;
+            ascii[o++] = '?';
+        }
+    }
+    ascii[o] = '\0';
+    if (fStoreName) fStoreName(dpy, win, ascii);
+    if (fChangeProp && atom_net_wm_name && atom_utf8) {
+        fChangeProp(dpy, win, atom_net_wm_name, atom_utf8, 8, 0 /* PropModeReplace */,
+                    (const unsigned char *)utf8, (int)strlen(utf8));
+    }
+}
+
+static void lv_fit_rect(int win_w, int win_h, uint32_t src_w, uint32_t src_h,
+                        int *out_x, int *out_y, int *out_w, int *out_h) {
+    if (win_w <= 0 || win_h <= 0 || src_w == 0 || src_h == 0) {
+        *out_x = 0; *out_y = 0;
+        *out_w = win_w > 0 ? win_w : 1;
+        *out_h = win_h > 0 ? win_h : 1;
+        return;
+    }
+    uint64_t lhs = (uint64_t)win_w * (uint64_t)src_h;
+    uint64_t rhs = (uint64_t)win_h * (uint64_t)src_w;
+    int dw, dh;
+    if (lhs > rhs) {
+        dh = win_h;
+        dw = (int)(((uint64_t)win_h * (uint64_t)src_w) / (uint64_t)src_h);
+    } else {
+        dw = win_w;
+        dh = (int)(((uint64_t)win_w * (uint64_t)src_h) / (uint64_t)src_w);
+    }
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    if (dw > win_w) dw = win_w;
+    if (dh > win_h) dh = win_h;
+    *out_w = dw;
+    *out_h = dh;
+    *out_x = (win_w - dw) / 2;
+    *out_y = (win_h - dh) / 2;
+}
+
+static void lv_map_pointer(int px, int py, int win_w, int win_h, uint32_t fw, uint32_t fh,
+                           uint16_t *out_rx, uint16_t *out_ry) {
+    int dx, dy, dw, dh;
+    lv_fit_rect(win_w, win_h, fw, fh, &dx, &dy, &dw, &dh);
+    int lx = px - dx;
+    int ly = py - dy;
+    if (lx < 0) lx = 0;
+    if (lx >= dw) lx = dw - 1;
+    if (ly < 0) ly = 0;
+    if (ly >= dh) ly = dh - 1;
+    int rx = (int)(((uint64_t)lx * (uint64_t)fw) / (uint64_t)dw);
+    int ry = (int)(((uint64_t)ly * (uint64_t)fh) / (uint64_t)dh);
+    if (rx < 0) rx = 0;
+    if ((uint32_t)rx >= fw) rx = (int)(fw - 1);
+    if (ry < 0) ry = 0;
+    if ((uint32_t)ry >= fh) ry = (int)(fh - 1);
+    *out_rx = (uint16_t)rx;
+    *out_ry = (uint16_t)ry;
+}
+
+static void lv_scale_bgra(const uint8_t *src, uint32_t sw, uint32_t sh,
+                          uint8_t *dst, int dw, int dh) {
+    if (dw <= 0 || dh <= 0 || sw == 0 || sh == 0) return;
+    if ((uint32_t)dw == sw && (uint32_t)dh == sh) {
+        memcpy(dst, src, (size_t)sw * (size_t)sh * 4u);
+        return;
+    }
+    uint64_t x_step = ((uint64_t)sw << 16) / (uint64_t)dw;
+    uint64_t y_step = ((uint64_t)sh << 16) / (uint64_t)dh;
+    uint64_t sy_fp = 0;
+    for (int y = 0; y < dh; y++, sy_fp += y_step) {
+        uint32_t sy = (uint32_t)(sy_fp >> 16);
+        if (sy >= sh) sy = sh - 1;
+        const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * (size_t)sw * 4u);
+        uint32_t *drow = (uint32_t *)(dst + (size_t)y * (size_t)dw * 4u);
+        uint64_t sx_fp = 0;
+        for (int x = 0; x < dw; x++, sx_fp += x_step) {
+            uint32_t sx = (uint32_t)(sx_fp >> 16);
+            if (sx >= sw) sx = sw - 1;
+            drow[x] = srow[sx];
+        }
+    }
+}
+
+static void lv_conn_close(LvConn *c) {
+    if (c->ssl && g_ossl.fSslFree) { g_ossl.fSslFree(c->ssl); c->ssl = NULL; }
+    if (c->sctx && g_ossl.fSslCtxFree) { g_ossl.fSslCtxFree(c->sctx); c->sctx = NULL; }
+    if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+}
 
 static uint16_t keysym_to_vk(unsigned long ks) {
     if (ks >= 'a' && ks <= 'z') return (uint16_t)(ks - 32);
     if (ks >= 'A' && ks <= 'Z') return (uint16_t)ks;
     if (ks >= '0' && ks <= '9') return (uint16_t)ks;
-    if (ks >= 0xFFBE && ks <= 0xFFC9) return (uint16_t)(0x70 + (ks - 0xFFBE)); // F1-F12
+    if (ks >= 0xFFBE && ks <= 0xFFD5) return (uint16_t)(0x70 + (ks - 0xFFBE)); // F1-F24
+    if (ks >= 0xFFB0 && ks <= 0xFFB9) return (uint16_t)(0x60 + (ks - 0xFFB0)); // KP_0-KP_9
     switch (ks) {
         case 0xFF08: return 0x08; // BackSpace
         case 0xFF09: return 0x09; // Tab
         case 0xFF0D: return 0x0D; // Return
+        case 0xFF8D: return 0x0D; // KP_Enter (matches platform_posix.c / viewer_macos.c)
+        case 0xFF13: return 0x13; // Pause
+        case 0xFF14: return 0x91; // Scroll_Lock
         case 0xFF1B: return 0x1B; // Escape
+        case 0x0020: return 0x20; // Space
+        case 0xFF61: return 0x2C; // Print
+        case 0xFF63: return 0x2D; // Insert
         case 0xFFFF: return 0x2E; // Delete
-        case 0xFF50: return 0x24; // Home
-        case 0xFF51: return 0x25; // Left
-        case 0xFF52: return 0x26; // Up
-        case 0xFF53: return 0x27; // Right
-        case 0xFF54: return 0x28; // Down
-        case 0xFF55: return 0x21; // Page_Up
-        case 0xFF56: return 0x22; // Page_Down
-        case 0xFF57: return 0x23; // End
-        case 0xFFE1: case 0xFFE2: return 0x10; // Shift
-        case 0xFFE3: case 0xFFE4: return 0x11; // Control
-        case 0xFFE9: case 0xFFEA: return 0x12; // Alt
+        case 0xFF50: case 0xFF95: return 0x24; // Home / KP_Home
+        case 0xFF51: case 0xFF96: return 0x25; // Left / KP_Left
+        case 0xFF52: case 0xFF97: return 0x26; // Up / KP_Up
+        case 0xFF53: case 0xFF98: return 0x27; // Right / KP_Right
+        case 0xFF54: case 0xFF99: return 0x28; // Down / KP_Down
+        case 0xFF55: case 0xFF9A: return 0x21; // Page_Up / KP_Prior
+        case 0xFF56: case 0xFF9B: return 0x22; // Page_Down / KP_Next
+        case 0xFF57: case 0xFF9C: return 0x23; // End / KP_End
+        case 0xFF9D: return 0x0C; // KP_Begin (VK_CLEAR)
+        case 0xFF9E: return 0x2D; // KP_Insert
+        case 0xFF9F: return 0x2E; // KP_Delete
+        case 0xFF67: return 0x5D; // Menu (VK_APPS)
+        case 0xFF7F: return 0x90; // Num_Lock
+        case 0xFFAA: return 0x6A; // KP_Multiply
+        case 0xFFAB: return 0x6B; // KP_Add
+        case 0xFFAD: return 0x6D; // KP_Subtract
+        case 0xFFAE: return 0x6E; // KP_Decimal
+        case 0xFFAF: return 0x6F; // KP_Divide
+        case 0x002C: return 0xBC; // ,
+        case 0x002E: return 0xBE; // .
+        case 0x002F: return 0xBF; // /
+        case 0x002D: return 0xBD; // -
+        case 0x003D: return 0xBB; // =
+        case 0x003B: return 0xBA; // ;
+        case 0x0027: return 0xDE; // '
+        case 0x005B: return 0xDB; // [
+        case 0x005C: return 0xDC; // backslash
+        case 0x0060: return 0xC0; // `
+        case 0x005D: return 0xDD; // ]
+        case 0x003C: return 0xE2; // less / ISO 102 (VK_OEM_102)
+        case 0xFFE1: return 0x10; // Shift_L
+        case 0xFFE2: return 0xA1; // Shift_R
+        case 0xFFE3: return 0x11; // Control_L
+        case 0xFFE4: return 0xA3; // Control_R
+        case 0xFFE9: return 0x12; // Alt_L
+        case 0xFFEA: case 0xFE03: return 0xA5; // Alt_R / ISO_Level3_Shift
         case 0xFFEB: return 0x5B; // Super_L (Win)
         case 0xFFEC: return 0x5C; // Super_R
-        case 0x0020: return 0x20; // Space
         default: return 0;
     }
 }
@@ -835,10 +980,13 @@ typedef struct {
     pthread_mutex_t fb_mu;
     volatile int running;
     volatile int authed;
+    volatile int auth_rejected;
+    volatile int user_quit;
     volatile int need_reconnect;
     volatile int jpeg_warned;
     volatile int frames;
     volatile int rtt_ms;
+    char auth_err[192];
     uint64_t last_rx_us;
     uint32_t fb_w, fb_h;
     uint8_t *bgra;
@@ -973,6 +1121,15 @@ static void *lv_rx_thread(void *arg) {
             a->authed = 1;
             uint8_t q = 1; lv_send_bdk(a, LV_KIND_SET_QUALITY, 0, &q, 1);
         } else if (kind == LV_KIND_AUTH_REJECT) {
+            size_t cl = plen < sizeof(a->auth_err) - 1 ? plen : sizeof(a->auth_err) - 1;
+            if (cl > 0 && pl) memcpy(a->auth_err, pl, cl);
+            a->auth_err[cl] = '\0';
+            if (!a->auth_err[0]) {
+                snprintf(a->auth_err, sizeof(a->auth_err),
+                         "Authentication rejected (wrong PIN, locked out, or session busy)");
+            }
+            fprintf(stderr, "[blooddesk] Connection rejected: %s\n", a->auth_err);
+            __atomic_store_n(&a->auth_rejected, 1, __ATOMIC_RELEASE);
             a->running = 0; break;
         } else if (kind == LV_KIND_PONG && plen >= 8) {
             uint64_t s = 0; for (int i = 0; i < 8; i++) s |= ((uint64_t)pl[i]) << (i * 8);
@@ -1041,6 +1198,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     pXDefDep fDefDep = (pXDefDep)dlsym(lx, "XDefaultDepth");
     pXCreateWin fCreateWin = (pXCreateWin)dlsym(lx, "XCreateSimpleWindow");
     pXStoreName fStoreName = (pXStoreName)dlsym(lx, "XStoreName");
+    pXChangeProp fChangeProp = (pXChangeProp)dlsym(lx, "XChangeProperty");
     pXSelectInput fSelIn = (pXSelectInput)dlsym(lx, "XSelectInput");
     pXMapWin fMap = (pXMapWin)dlsym(lx, "XMapWindow");
     pXFlush fFlush = (pXFlush)dlsym(lx, "XFlush");
@@ -1057,6 +1215,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     pXSendEvent fSendEv = (pXSendEvent)dlsym(lx, "XSendEvent");
     pXLookupKeysym fKeysym = (pXLookupKeysym)dlsym(lx, "XLookupKeysym");
     pXSetFg fSetFg = (pXSetFg)dlsym(lx, "XSetForeground");
+    pXFillRect fFillRect = (pXFillRect)dlsym(lx, "XFillRectangle");
     pXDrawStr fDrawStr = (pXDrawStr)dlsym(lx, "XDrawString");
 
     if (!fOpen || !fCreateWin || !fCreateGC || !fCreateImg || !fPutImg) return -4;
@@ -1066,6 +1225,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     lv_h264_open(&app.dec);
     if (lv_ws_connect(&app.conn, &app.tgt) != 0) {
         fprintf(stderr, "[blooddesk] Could not connect to %s:%u\n", app.tgt.host, (unsigned)app.tgt.port);
+        lv_conn_close(&app.conn);
         lv_h264_close(&app.dec);
         fClose(dpy);
         return -6;
@@ -1075,13 +1235,15 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     LvXID root = fRoot(dpy, scr);
     int win_w = 1280, win_h = 720;
     LvXID win = fCreateWin(dpy, root, 60, 60, (unsigned int)win_w, (unsigned int)win_h, 0, 0x0B0C0Eul, 0x0B0C0Eul);
-    char title[256];
-    snprintf(title, sizeof(title), "BloodDesk Native Viewer — %s (F11 Full · Ctrl+Alt+Home Grab)", app.tgt.host);
-    fStoreName(dpy, win, title);
-    fSelIn(dpy, win, (1L<<0)|(1L<<1)|(1L<<2)|(1L<<3)|(1L<<6)|(1L<<15)|(1L<<21));
     LvXID wm_del = fIntern ? fIntern(dpy, "WM_DELETE_WINDOW", 0) : 0;
     LvXID wm_state = fIntern ? fIntern(dpy, "_NET_WM_STATE", 0) : 0;
     LvXID wm_fs = fIntern ? fIntern(dpy, "_NET_WM_STATE_FULLSCREEN", 0) : 0;
+    LvXID atom_net_wm_name = fIntern ? fIntern(dpy, "_NET_WM_NAME", 0) : 0;
+    LvXID atom_utf8 = fIntern ? fIntern(dpy, "UTF8_STRING", 0) : 0;
+    char title[320];
+    snprintf(title, sizeof(title), "BloodDesk Native Viewer — %s (F11 Full · Ctrl+Alt+Home Grab)", app.tgt.host);
+    lv_set_title(dpy, win, fStoreName, fChangeProp, atom_net_wm_name, atom_utf8, title);
+    fSelIn(dpy, win, (1L<<0)|(1L<<1)|(1L<<2)|(1L<<3)|(1L<<6)|(1L<<15)|(1L<<17)|(1L<<21));
     if (wm_del && fWMProto) fWMProto(dpy, win, &wm_del, 1);
     LvGC gc = fCreateGC(dpy, win, 0, NULL);
     fMap(dpy, win);
@@ -1089,148 +1251,346 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
 
     pthread_mutex_init(&app.tx_mu, NULL);
     pthread_mutex_init(&app.fb_mu, NULL);
-    app.tx_seq = 1;
-    app.running = 1;
-    __atomic_store_n(&app.last_rx_us, lv_now_us(), __ATOMIC_RELAXED);
 
-    pthread_t rx_tid;
-    pthread_create(&rx_tid, NULL, lv_rx_thread, &app);
-
-    int grabbed = 0, fullscr = 0, conn_lost_shown = 0, jpeg_drawn = 0;
+    int grabbed = 0, fullscr = 0, ever_authed = 0, exit_code = 0;
+    int backoff_ms = 1000;
     uint8_t *disp_buf = NULL;
     uint32_t disp_w = 0, disp_h = 0;
+    uint8_t *scaled_buf = NULL;
+    size_t scaled_cap = 0;
+    int scaled_w = 0, scaled_h = 0;
+    LvXImage *scaled_img = NULL;
+    int need_scale = 0, need_redraw = 0, clear_bars = 1;
     uint64_t start_us = lv_now_us();
-    uint64_t last_stat_us = start_us;
-    uint64_t last_ping_us = 0;
-    int last_frames = 0;
     const char *smoke = getenv("BDK_VIEWER_SMOKE_MS");
     int smoke_ms = smoke ? atoi(smoke) : 0;
 
-    while (app.running) {
-        uint64_t now_us = lv_now_us();
-        if (smoke_ms > 0 && (int)((now_us - start_us) / 1000ULL) >= smoke_ms) break;
-        if (app.authed && now_us - last_ping_us >= 2000000ULL) {
-            last_ping_us = now_us;
-            uint8_t pb[8]; lv_put64(pb, now_us);
-            lv_send_bdk(&app, LV_KIND_PING, 0, pb, 8);
-        }
-        uint64_t last_rx = __atomic_load_n(&app.last_rx_us, __ATOMIC_RELAXED);
-        uint64_t idle_us = (now_us >= last_rx) ? (now_us - last_rx) : 0ULL;
-        if (idle_us >= 15000000ULL) {
-            app.need_reconnect = 1;
-            fprintf(stderr, "[blooddesk] Connection lost (no response for 15 s), closing socket.\n");
-            app.running = 0;
-            if (app.conn.fd >= 0) shutdown(app.conn.fd, SHUT_RDWR);
+    for (;;) {
+        app.tx_seq = 1;
+        app.authed = 0;
+        app.has_pin = 0;
+        app.has_pass = 0;
+        app.need_reconnect = 0;
+        memset(&app.gcm, 0, sizeof(app.gcm));
+        memset(&app.pend_pin, 0, sizeof(app.pend_pin));
+        memset(&app.pend_pass, 0, sizeof(app.pend_pass));
+        app.running = 1;
+        __atomic_store_n(&app.last_rx_us, lv_now_us(), __ATOMIC_RELAXED);
+
+        pthread_t rx_tid;
+        if (pthread_create(&rx_tid, NULL, lv_rx_thread, &app) != 0) {
+            exit_code = -7;
             break;
-        } else if (idle_us >= 5000000ULL && !conn_lost_shown) {
-            conn_lost_shown = 1;
-            snprintf(title, sizeof(title), "BloodDesk — %s · Connection lost, reconnecting...", app.tgt.host);
-            fStoreName(dpy, win, title);
-            fFlush(dpy);
-            fprintf(stderr, "[blooddesk] Connection lost, reconnecting...\n");
-        } else if (idle_us < 5000000ULL && conn_lost_shown) {
-            conn_lost_shown = 0;
         }
-        if (__atomic_load_n(&app.jpeg_warned, __ATOMIC_RELAXED) && app.frames == 0 && !jpeg_drawn) {
-            jpeg_drawn = 1;
-            snprintf(title, sizeof(title), "BloodDesk — %s", LV_JPEG_MSG);
-            fStoreName(dpy, win, title);
-            if (fSetFg && fDrawStr) {
-                fSetFg(dpy, gc, 0xF2F3F6ul);
-                fDrawStr(dpy, win, gc, 40, 360, LV_JPEG_MSG, (int)strlen(LV_JPEG_MSG));
+
+        int conn_lost_shown = 0, jpeg_drawn = 0, authed_this_conn = 0;
+        uint64_t last_stat_us = lv_now_us();
+        uint64_t last_ping_us = 0;
+        int last_frames = app.frames;
+
+        while (app.running) {
+            uint64_t now_us = lv_now_us();
+            if (smoke_ms > 0 && (int)((now_us - start_us) / 1000ULL) >= smoke_ms) {
+                app.running = 0;
+                break;
             }
-            fFlush(dpy);
-        }
-        if (!conn_lost_shown && !(__atomic_load_n(&app.jpeg_warned, __ATOMIC_RELAXED) && app.frames == 0) &&
-            app.authed && now_us - last_stat_us >= 1000000ULL) {
-            int fnow = app.frames;
-            int fps_now = fnow - last_frames;
-            last_frames = fnow;
-            last_stat_us = now_us;
-            snprintf(title, sizeof(title), "BloodDesk — %s · %d FPS · %d ms · %s · %s (F11 Full · Ctrl+Alt+Home Grab)",
-                app.tgt.host, fps_now, app.rtt_ms, app.dec.is_hw ? "HW" : "H264", grabbed ? "Keys: Remote" : "Keys: Local");
-            fStoreName(dpy, win, title);
-        }
-        while (fPend(dpy) > 0) {
-            LvXEvent ev;
-            fNext(dpy, &ev);
-            if (ev.type == 33 && wm_del && (LvXID)ev.xclient.data.l[0] == wm_del) { app.running = 0; break; }
-            if (ev.type == 9 && fGrab && !grabbed && smoke_ms == 0) { // FocusIn
-                fGrab(dpy, win, 1, 1, 1, 0); grabbed = 1;
-            } else if (ev.type == 10 && fUngrab && grabbed) { // FocusOut
-                fUngrab(dpy, 0); grabbed = 0;
-            } else if ((ev.type == 2 || ev.type == 3) && fKeysym && app.authed) {
-                int down = (ev.type == 2);
-                unsigned long ks = fKeysym(&ev.xkey, 0);
-                int ctrl = (ev.xkey.state & 4) != 0, alt = (ev.xkey.state & 8) != 0;
-                if (down && ks == 0xFFC8 && wm_state && wm_fs && fSendEv) { // F11 fullscreen toggle
-                    fullscr = !fullscr;
-                    LvXEvent fs; memset(&fs, 0, sizeof(fs));
-                    fs.type = 33; fs.xclient.win = win; fs.xclient.msg_type = wm_state; fs.xclient.format = 32;
-                    fs.xclient.data.l[0] = fullscr ? 1 : 0; fs.xclient.data.l[1] = (long)wm_fs;
-                    fSendEv(dpy, root, 0, (1L<<20)|(1L<<19), &fs);
-                } else if (down && ctrl && alt && ks == 0xFF50) { // Ctrl+Alt+Home grab toggle
-                    if (grabbed && fUngrab) { fUngrab(dpy, 0); grabbed = 0; }
-                    else if (!grabbed && fGrab) { fGrab(dpy, win, 1, 1, 1, 0); grabbed = 1; }
-                } else {
-                    uint16_t vk = keysym_to_vk(ks);
-                    if (vk) {
-                        uint8_t kb[6]; lv_put16(kb, vk); lv_put16(kb + 2, 0); kb[4] = down ? 1 : 0; kb[5] = 0;
-                        lv_send_bdk(&app, LV_KIND_KEY_EVENT, 0, kb, 6);
+            if (app.authed && !authed_this_conn) {
+                authed_this_conn = 1;
+                ever_authed = 1;
+                backoff_ms = 1000;
+            }
+            if (app.authed && now_us - last_ping_us >= 2000000ULL) {
+                last_ping_us = now_us;
+                uint8_t pb[8]; lv_put64(pb, now_us);
+                lv_send_bdk(&app, LV_KIND_PING, 0, pb, 8);
+            }
+            uint64_t last_rx = __atomic_load_n(&app.last_rx_us, __ATOMIC_RELAXED);
+            uint64_t idle_us = (now_us >= last_rx) ? (now_us - last_rx) : 0ULL;
+            if (idle_us >= 15000000ULL) {
+                app.need_reconnect = 1;
+                fprintf(stderr, "[blooddesk] Connection lost (no response for 15 s), closing socket.\n");
+                app.running = 0;
+                if (app.conn.fd >= 0) shutdown(app.conn.fd, SHUT_RDWR);
+                break;
+            } else if (idle_us >= 5000000ULL && !conn_lost_shown) {
+                conn_lost_shown = 1;
+                snprintf(title, sizeof(title), "BloodDesk — %s · Connection lost, reconnecting...", app.tgt.host);
+                lv_set_title(dpy, win, fStoreName, fChangeProp, atom_net_wm_name, atom_utf8, title);
+                fFlush(dpy);
+                fprintf(stderr, "[blooddesk] Connection lost, reconnecting...\n");
+            } else if (idle_us < 5000000ULL && conn_lost_shown) {
+                conn_lost_shown = 0;
+            }
+            if (__atomic_load_n(&app.jpeg_warned, __ATOMIC_RELAXED) && app.frames == 0 && !jpeg_drawn) {
+                jpeg_drawn = 1;
+                snprintf(title, sizeof(title), "BloodDesk — %s", LV_JPEG_MSG);
+                lv_set_title(dpy, win, fStoreName, fChangeProp, atom_net_wm_name, atom_utf8, title);
+                if (fSetFg && fDrawStr) {
+                    fSetFg(dpy, gc, 0xF2F3F6ul);
+                    fDrawStr(dpy, win, gc, 40, win_h / 2, LV_JPEG_MSG, (int)strlen(LV_JPEG_MSG));
+                }
+                fFlush(dpy);
+            }
+            if (!conn_lost_shown && !(__atomic_load_n(&app.jpeg_warned, __ATOMIC_RELAXED) && app.frames == 0) &&
+                app.authed && now_us - last_stat_us >= 1000000ULL) {
+                int fnow = app.frames;
+                int fps_now = fnow - last_frames;
+                last_frames = fnow;
+                last_stat_us = now_us;
+                snprintf(title, sizeof(title), "BloodDesk — %s · %d FPS · %d ms · %s · %s (F11 Full · Ctrl+Alt+Home Grab)",
+                    app.tgt.host, fps_now, app.rtt_ms, app.dec.is_hw ? "HW" : "H264", grabbed ? "Keys: Remote" : "Keys: Local");
+                lv_set_title(dpy, win, fStoreName, fChangeProp, atom_net_wm_name, atom_utf8, title);
+            }
+            while (fPend(dpy) > 0) {
+                LvXEvent ev;
+                fNext(dpy, &ev);
+                if (ev.type == 33 && wm_del && (LvXID)ev.xclient.data.l[0] == wm_del) {
+                    app.user_quit = 1; app.running = 0; break;
+                }
+                if (ev.type == 22) { // ConfigureNotify
+                    if (ev.xconfigure.width > 0 && ev.xconfigure.height > 0 &&
+                        (ev.xconfigure.width != win_w || ev.xconfigure.height != win_h)) {
+                        win_w = ev.xconfigure.width;
+                        win_h = ev.xconfigure.height;
+                        need_scale = 1;
+                        need_redraw = 1;
+                        clear_bars = 1;
+                    }
+                } else if (ev.type == 12) { // Expose
+                    if (ev.xexpose.count == 0) {
+                        need_redraw = 1;
+                        clear_bars = 1;
+                    }
+                } else if (ev.type == 9 && ev.xfocus.mode != 1 && ev.xfocus.mode != 2 &&
+                           fGrab && !grabbed && smoke_ms == 0) { // FocusIn (skip NotifyGrab/NotifyUngrab)
+                    if (fGrab(dpy, win, 1, 1, 1, 0) == 0) grabbed = 1;
+                } else if (ev.type == 10 && ev.xfocus.mode != 1 && ev.xfocus.mode != 2 &&
+                           fUngrab && grabbed) { // FocusOut (skip NotifyGrab/NotifyUngrab)
+                    fUngrab(dpy, 0); grabbed = 0;
+                } else if ((ev.type == 2 || ev.type == 3) && fKeysym && app.authed) {
+                    int down = (ev.type == 2);
+                    unsigned long ks = fKeysym(&ev.xkey, 0);
+                    int ctrl = (ev.xkey.state & 4) != 0, alt = (ev.xkey.state & 8) != 0;
+                    if (down && ks == 0xFFC8 && wm_state && wm_fs && fSendEv) { // F11 fullscreen toggle
+                        fullscr = !fullscr;
+                        LvXEvent fs; memset(&fs, 0, sizeof(fs));
+                        fs.type = 33; fs.xclient.win = win; fs.xclient.msg_type = wm_state; fs.xclient.format = 32;
+                        fs.xclient.data.l[0] = fullscr ? 1 : 0; fs.xclient.data.l[1] = (long)wm_fs;
+                        fSendEv(dpy, root, 0, (1L<<20)|(1L<<19), &fs);
+                    } else if (down && ctrl && alt && ks == 0xFF50) { // Ctrl+Alt+Home grab toggle
+                        if (grabbed && fUngrab) { fUngrab(dpy, 0); grabbed = 0; }
+                        else if (!grabbed && fGrab && fGrab(dpy, win, 1, 1, 1, 0) == 0) { grabbed = 1; }
+                    } else {
+                        uint16_t vk = keysym_to_vk(ks);
+                        if (vk) {
+                            uint8_t kb[6]; lv_put16(kb, vk); lv_put16(kb + 2, 0); kb[4] = down ? 1 : 0; kb[5] = 0;
+                            lv_send_bdk(&app, LV_KIND_KEY_EVENT, 0, kb, 6);
+                        }
+                    }
+                } else if (ev.type == 6 && app.authed && disp_w > 0 && disp_h > 0) { // MotionNotify
+                    uint16_t rx, ry;
+                    lv_map_pointer(ev.xmotion.x, ev.xmotion.y, win_w, win_h, disp_w, disp_h, &rx, &ry);
+                    uint8_t mb[8];
+                    lv_put16(mb, rx); lv_put16(mb + 2, ry); lv_put16(mb + 4, (uint16_t)disp_w); lv_put16(mb + 6, (uint16_t)disp_h);
+                    lv_send_bdk(&app, LV_KIND_MOUSE_MOVE, 0, mb, 8);
+                } else if ((ev.type == 4 || ev.type == 5) && app.authed) { // ButtonPress/Release
+                    int down = (ev.type == 4);
+                    unsigned int b = ev.xbutton.button;
+                    if (down && (b == 4 || b == 5)) {
+                        uint8_t wb[4]; lv_put16(wb, 0); lv_put16(wb + 2, (uint16_t)(b == 4 ? 120 : -120));
+                        lv_send_bdk(&app, LV_KIND_MOUSE_WHEEL, 0, wb, 4);
+                    } else if (b >= 1 && b <= 3) {
+                        if (disp_w > 0 && disp_h > 0) {
+                            uint16_t rx, ry;
+                            lv_map_pointer(ev.xbutton.x, ev.xbutton.y, win_w, win_h, disp_w, disp_h, &rx, &ry);
+                            uint8_t mb[8];
+                            lv_put16(mb, rx); lv_put16(mb + 2, ry); lv_put16(mb + 4, (uint16_t)disp_w); lv_put16(mb + 6, (uint16_t)disp_h);
+                            lv_send_bdk(&app, LV_KIND_MOUSE_MOVE, 0, mb, 8);
+                        }
+                        uint8_t bb[2] = { (uint8_t)(b == 3 ? 1 : (b == 2 ? 2 : 0)), (uint8_t)(down ? 1 : 0) };
+                        lv_send_bdk(&app, LV_KIND_MOUSE_BUTTON, 0, bb, 2);
                     }
                 }
-            } else if (ev.type == 6 && app.authed && app.fb_w > 0 && app.fb_h > 0) { // MotionNotify
-                uint8_t mb[8];
-                uint16_t rx = (uint16_t)((ev.xmotion.x < 0 ? 0 : ev.xmotion.x) * (int)app.fb_w / (win_w ? win_w : 1));
-                uint16_t ry = (uint16_t)((ev.xmotion.y < 0 ? 0 : ev.xmotion.y) * (int)app.fb_h / (win_h ? win_h : 1));
-                lv_put16(mb, rx); lv_put16(mb + 2, ry); lv_put16(mb + 4, (uint16_t)app.fb_w); lv_put16(mb + 6, (uint16_t)app.fb_h);
-                lv_send_bdk(&app, LV_KIND_MOUSE_MOVE, 0, mb, 8);
-            } else if ((ev.type == 4 || ev.type == 5) && app.authed) { // ButtonPress/Release
-                int down = (ev.type == 4);
-                unsigned int b = ev.xbutton.button;
-                if (down && (b == 4 || b == 5)) {
-                    uint8_t wb[4]; lv_put16(wb, 0); lv_put16(wb + 2, (uint16_t)(b == 4 ? 120 : -120));
-                    lv_send_bdk(&app, LV_KIND_MOUSE_WHEEL, 0, wb, 4);
-                } else if (b >= 1 && b <= 3) {
-                    uint8_t bb[2] = { (uint8_t)(b == 3 ? 1 : (b == 2 ? 2 : 0)), (uint8_t)(down ? 1 : 0) };
-                    lv_send_bdk(&app, LV_KIND_MOUSE_BUTTON, 0, bb, 2);
+            }
+
+            pthread_mutex_lock(&app.fb_mu);
+            if (app.fb_dirty && app.bgra && app.fb_w > 0 && app.fb_h > 0) {
+                uint32_t fw = app.fb_w, fh = app.fb_h;
+                if (disp_w != fw || disp_h != fh) {
+                    uint8_t *nd = (uint8_t *)realloc(disp_buf, (size_t)fw * fh * 4u);
+                    if (nd) {
+                        disp_buf = nd; disp_w = fw; disp_h = fh;
+                        clear_bars = 1;
+                    }
                 }
+                if (disp_buf && disp_w == fw && disp_h == fh) {
+                    memcpy(disp_buf, app.bgra, (size_t)fw * fh * 4u);
+                    need_scale = 1;
+                    need_redraw = 1;
+                }
+                app.fb_dirty = 0;
+            }
+            pthread_mutex_unlock(&app.fb_mu);
+
+            if (need_redraw && disp_buf && disp_w > 0 && disp_h > 0 && win_w > 0 && win_h > 0) {
+                int dst_x, dst_y, dst_w, dst_h;
+                lv_fit_rect(win_w, win_h, disp_w, disp_h, &dst_x, &dst_y, &dst_w, &dst_h);
+                if (scaled_w != dst_w || scaled_h != dst_h || !scaled_img) {
+                    if (scaled_img) { scaled_img->data = NULL; free(scaled_img); scaled_img = NULL; }
+                    size_t need = (size_t)dst_w * (size_t)dst_h * 4u;
+                    if (scaled_cap < need) {
+                        uint8_t *ns = (uint8_t *)realloc(scaled_buf, need);
+                        if (ns) { scaled_buf = ns; scaled_cap = need; }
+                    }
+                    if (scaled_buf && scaled_cap >= need) {
+                        scaled_img = fCreateImg(dpy, fDefVis(dpy, scr), (unsigned int)fDefDep(dpy, scr), 2, 0,
+                            (char *)scaled_buf, (unsigned int)dst_w, (unsigned int)dst_h, 32, dst_w * 4);
+                        scaled_w = dst_w;
+                        scaled_h = dst_h;
+                        need_scale = 1;
+                    }
+                }
+                if (clear_bars && fSetFg && fFillRect) {
+                    fSetFg(dpy, gc, 0x0B0C0Eul);
+                    if (dst_y > 0) fFillRect(dpy, win, gc, 0, 0, (unsigned int)win_w, (unsigned int)dst_y);
+                    if (dst_y + dst_h < win_h) fFillRect(dpy, win, gc, 0, dst_y + dst_h, (unsigned int)win_w, (unsigned int)(win_h - (dst_y + dst_h)));
+                    if (dst_x > 0) fFillRect(dpy, win, gc, 0, dst_y, (unsigned int)dst_x, (unsigned int)dst_h);
+                    if (dst_x + dst_w < win_w) fFillRect(dpy, win, gc, dst_x + dst_w, dst_y, (unsigned int)(win_w - (dst_x + dst_w)), (unsigned int)dst_h);
+                    clear_bars = 0;
+                }
+                if (scaled_img && scaled_buf) {
+                    if (need_scale) {
+                        lv_scale_bgra(disp_buf, disp_w, disp_h, scaled_buf, dst_w, dst_h);
+                        need_scale = 0;
+                    }
+                    fPutImg(dpy, win, gc, scaled_img, 0, 0, dst_x, dst_y, (unsigned int)dst_w, (unsigned int)dst_h);
+                }
+                fFlush(dpy);
+                need_redraw = 0;
+            } else if (need_redraw) {
+                if (clear_bars && fSetFg && fFillRect) {
+                    fSetFg(dpy, gc, 0x0B0C0Eul);
+                    fFillRect(dpy, win, gc, 0, 0, (unsigned int)win_w, (unsigned int)win_h);
+                    clear_bars = 0;
+                }
+                if (__atomic_load_n(&app.jpeg_warned, __ATOMIC_RELAXED) && app.frames == 0 && fSetFg && fDrawStr) {
+                    fSetFg(dpy, gc, 0xF2F3F6ul);
+                    fDrawStr(dpy, win, gc, 40, win_h / 2, LV_JPEG_MSG, (int)strlen(LV_JPEG_MSG));
+                }
+                fFlush(dpy);
+                need_redraw = 0;
+            } else {
+                usleep(2000);
             }
         }
 
-        pthread_mutex_lock(&app.fb_mu);
-        if (app.fb_dirty && app.bgra && app.fb_w > 0 && app.fb_h > 0) {
-            uint32_t fw = app.fb_w, fh = app.fb_h;
-            if (disp_w != fw || disp_h != fh) {
-                disp_buf = (uint8_t *)realloc(disp_buf, (size_t)fw * fh * 4u);
-                disp_w = fw; disp_h = fh;
-            }
-            if (disp_buf) memcpy(disp_buf, app.bgra, (size_t)fw * fh * 4u);
-            app.fb_dirty = 0;
-            pthread_mutex_unlock(&app.fb_mu);
-            if (disp_buf) {
-                LvXImage *img = fCreateImg(dpy, fDefVis(dpy, scr), (unsigned int)fDefDep(dpy, scr), 2, 0,
-                    (char *)disp_buf, fw, fh, 32, (int)(fw * 4u));
-                if (img) {
-                    fPutImg(dpy, win, gc, img, 0, 0, 0, 0, fw, fh);
-                    img->data = NULL;
-                    free(img);
-                    fFlush(dpy);
+        app.running = 0;
+        if (grabbed && fUngrab) { fUngrab(dpy, 0); grabbed = 0; }
+        if (app.conn.fd >= 0) shutdown(app.conn.fd, SHUT_RDWR);
+        pthread_join(rx_tid, NULL);
+        lv_conn_close(&app.conn);
+
+        if (__atomic_load_n(&app.auth_rejected, __ATOMIC_ACQUIRE)) {
+            snprintf(title, sizeof(title), "BloodDesk — %s · %s", app.tgt.host, app.auth_err);
+            lv_set_title(dpy, win, fStoreName, fChangeProp, atom_net_wm_name, atom_utf8, title);
+            fFlush(dpy);
+            if (smoke_ms == 0) usleep(400000);
+            exit_code = 2;
+            break;
+        }
+        if (app.user_quit) {
+            exit_code = 0;
+            break;
+        }
+        if (smoke_ms > 0 && (int)((lv_now_us() - start_us) / 1000ULL) >= smoke_ms) {
+            exit_code = app.need_reconnect ? 3 : 0;
+            break;
+        }
+        if (!ever_authed && !app.need_reconnect) {
+            exit_code = -6;
+            break;
+        }
+
+        // Reconnect loop with exponential backoff (1s -> 2s -> 4s -> 8s cap), polling X11 events
+        int reconnected = 0;
+        while (!app.user_quit && !reconnected) {
+            snprintf(title, sizeof(title), "BloodDesk — %s · Connection lost, reconnecting...", app.tgt.host);
+            lv_set_title(dpy, win, fStoreName, fChangeProp, atom_net_wm_name, atom_utf8, title);
+            fFlush(dpy);
+            fprintf(stderr, "[blooddesk] Connection lost, reconnecting in %d s...\n", backoff_ms / 1000);
+            int waited = 0;
+            while (waited < backoff_ms && !app.user_quit) {
+                if (smoke_ms > 0 && (int)((lv_now_us() - start_us) / 1000ULL) >= smoke_ms) {
+                    app.user_quit = 1;
+                    break;
                 }
+                while (fPend(dpy) > 0) {
+                    LvXEvent ev;
+                    fNext(dpy, &ev);
+                    if (ev.type == 33 && wm_del && (LvXID)ev.xclient.data.l[0] == wm_del) {
+                        app.user_quit = 1; break;
+                    } else if (ev.type == 2 && fKeysym && fKeysym(&ev.xkey, 0) == 0xFF1B) { // Escape quits reconnect
+                        app.user_quit = 1; break;
+                    } else if (ev.type == 22 && ev.xconfigure.width > 0 && ev.xconfigure.height > 0) {
+                        if (ev.xconfigure.width != win_w || ev.xconfigure.height != win_h) {
+                            win_w = ev.xconfigure.width; win_h = ev.xconfigure.height;
+                            need_scale = 1; need_redraw = 1; clear_bars = 1;
+                        }
+                    } else if (ev.type == 12 && ev.xexpose.count == 0) {
+                        need_redraw = 1; clear_bars = 1;
+                    }
+                }
+                if (need_redraw && disp_buf && disp_w > 0 && disp_h > 0 && win_w > 0 && win_h > 0) {
+                    int dst_x, dst_y, dst_w, dst_h;
+                    lv_fit_rect(win_w, win_h, disp_w, disp_h, &dst_x, &dst_y, &dst_w, &dst_h);
+                    if (scaled_w != dst_w || scaled_h != dst_h || !scaled_img) {
+                        if (scaled_img) { scaled_img->data = NULL; free(scaled_img); scaled_img = NULL; }
+                        size_t need = (size_t)dst_w * (size_t)dst_h * 4u;
+                        if (scaled_cap < need) {
+                            uint8_t *ns = (uint8_t *)realloc(scaled_buf, need);
+                            if (ns) { scaled_buf = ns; scaled_cap = need; }
+                        }
+                        if (scaled_buf && scaled_cap >= need) {
+                            scaled_img = fCreateImg(dpy, fDefVis(dpy, scr), (unsigned int)fDefDep(dpy, scr), 2, 0,
+                                (char *)scaled_buf, (unsigned int)dst_w, (unsigned int)dst_h, 32, dst_w * 4);
+                            scaled_w = dst_w; scaled_h = dst_h; need_scale = 1;
+                        }
+                    }
+                    if (clear_bars && fSetFg && fFillRect) {
+                        fSetFg(dpy, gc, 0x0B0C0Eul);
+                        if (dst_y > 0) fFillRect(dpy, win, gc, 0, 0, (unsigned int)win_w, (unsigned int)dst_y);
+                        if (dst_y + dst_h < win_h) fFillRect(dpy, win, gc, 0, dst_y + dst_h, (unsigned int)win_w, (unsigned int)(win_h - (dst_y + dst_h)));
+                        if (dst_x > 0) fFillRect(dpy, win, gc, 0, dst_y, (unsigned int)dst_x, (unsigned int)dst_h);
+                        if (dst_x + dst_w < win_w) fFillRect(dpy, win, gc, dst_x + dst_w, dst_y, (unsigned int)(win_w - (dst_x + dst_w)), (unsigned int)dst_h);
+                        clear_bars = 0;
+                    }
+                    if (scaled_img && scaled_buf) {
+                        if (need_scale) { lv_scale_bgra(disp_buf, disp_w, disp_h, scaled_buf, dst_w, dst_h); need_scale = 0; }
+                        fPutImg(dpy, win, gc, scaled_img, 0, 0, dst_x, dst_y, (unsigned int)dst_w, (unsigned int)dst_h);
+                    }
+                    fFlush(dpy);
+                    need_redraw = 0;
+                }
+                usleep(50000);
+                waited += 50;
             }
-        } else {
-            pthread_mutex_unlock(&app.fb_mu);
-            usleep(2000);
+            if (app.user_quit) break;
+            if (lv_ws_connect(&app.conn, &app.tgt) == 0) {
+                reconnected = 1;
+            } else {
+                lv_conn_close(&app.conn);
+                if (backoff_ms < 8000) backoff_ms *= 2;
+                if (backoff_ms > 8000) backoff_ms = 8000;
+            }
+        }
+        if (!reconnected) {
+            exit_code = 0;
+            break;
         }
     }
 
-    app.running = 0;
-    if (grabbed && fUngrab) fUngrab(dpy, 0);
-    if (app.conn.fd >= 0) shutdown(app.conn.fd, SHUT_RDWR);
-    pthread_join(rx_tid, NULL);
-    if (app.conn.ssl && g_ossl.fSslFree) g_ossl.fSslFree(app.conn.ssl);
-    if (app.conn.sctx && g_ossl.fSslCtxFree) g_ossl.fSslCtxFree(app.conn.sctx);
-    if (app.conn.fd >= 0) close(app.conn.fd);
+    if (scaled_img) { scaled_img->data = NULL; free(scaled_img); }
+    free(scaled_buf);
     lv_h264_close(&app.dec);
     free(disp_buf);
     free(app.bgra);
@@ -1238,6 +1598,6 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     fClose(dpy);
     pthread_mutex_destroy(&app.tx_mu);
     pthread_mutex_destroy(&app.fb_mu);
-    return app.need_reconnect ? 3 : 0;
+    return exit_code;
 }
 #endif

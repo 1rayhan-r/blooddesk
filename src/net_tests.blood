@@ -249,3 +249,75 @@ test "next_relay_backoff doubles exponentially from 3s to 30s cap (#50)" {
     assert next_relay_backoff(24_000_000_000) == 30_000_000_000
     assert next_relay_backoff(30_000_000_000) == 30_000_000_000
 }
+
+test "parse_upload_content_length and try_start_active_upload enforce bounds and auth (#70)" {
+    assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: 0\r\n\r\n") is .Some(0)
+    assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: 4294967296\r\n\r\n") is .Some(4_294_967_296)
+    assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: 4294967297\r\n\r\n") is .None
+    assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: abc\r\n\r\n") is .None
+    assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\n\r\n") is .None
+
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimTapeStore(),
+        std.sim.NetEnv,
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let hctx = HostRuntimeCtx {
+            pin: "123456"
+            unattended_hash: ""
+            http_token: "tok-up"
+            http_page: ""
+            device_id_label: "482 917 304"
+            lan_ip: "10.0.0.42"
+            ts_ip: "100.64.0.9"
+            port: 21118
+            target_fps: 60
+            default_wan: false
+            allow_hdr: false
+            view_only: false
+            no_keyboard: false
+            no_clipboard: false
+            no_files: false
+            no_takeover: false
+        }
+
+        // Missing token -> 403
+        let (c1, s1) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move c1)
+        let r1 = "POST /api/upload?name=a.bin HTTP/1.1\r\nContent-Length: 4\r\n\r\n"
+        match try_start_active_upload(blooddesk.lan_tls.Conn.plain(move s1), std.bytes.of_str(r1).view_of(), r1, hctx, 0) {
+            .Some(up) => { close_active_upload(move up); assert false }
+            .None => {}
+        }
+        let b1 = std.bytes.Bytes.with_capacity(512)
+        let _ = std.sys.Net.recv_upto(c1, mut b1, 512)?
+        assert (b1.to_str()?).starts_with("HTTP/1.1 403 ")
+
+        // Missing name -> 400
+        let (c2, s2) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move c2)
+        let r2 = "POST /api/upload?token=tok-up HTTP/1.1\r\nContent-Length: 4\r\n\r\n"
+        match try_start_active_upload(blooddesk.lan_tls.Conn.plain(move s2), std.bytes.of_str(r2).view_of(), r2, hctx, 0) {
+            .Some(up) => { close_active_upload(move up); assert false }
+            .None => {}
+        }
+        let b2 = std.bytes.Bytes.with_capacity(512)
+        let _ = std.sys.Net.recv_upto(c2, mut b2, 512)?
+        assert (b2.to_str()?).starts_with("HTTP/1.1 400 ")
+
+        // Oversized Content-Length -> 413
+        let (c3, s3) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move c3)
+        let r3 = "POST /api/upload?name=a.bin&token=tok-up HTTP/1.1\r\nContent-Length: 4294967297\r\n\r\n"
+        match try_start_active_upload(blooddesk.lan_tls.Conn.plain(move s3), std.bytes.of_str(r3).view_of(), r3, hctx, 0) {
+            .Some(up) => { close_active_upload(move up); assert false }
+            .None => {}
+        }
+        let b3 = std.bytes.Bytes.with_capacity(512)
+        let _ = std.sys.Net.recv_upto(c3, mut b3, 512)?
+        assert (b3.to_str()?).starts_with("HTTP/1.1 413 ")
+    }
+}

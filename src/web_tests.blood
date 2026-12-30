@@ -56,5 +56,34 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("webkitdirectory")
     assert html.contains("taken_over")
     assert html.contains("BDK-TEST-CODE")
+    // #65: don't fall back to JPEG while WebRTC is starting/negotiating.
+    assert html.contains("rtcStarting")
+    assert html.contains("rtcFailed")
+    assert html.contains("rtcStartTimer")
+    assert html.contains("fallbackToJpeg()")
+    // #66: silent connection detection + exponential backoff auto-reconnect.
+    assert html.contains("lastRxMs = performance.now()")
+    assert html.contains("Connection lost, reconnecting...")
+    assert html.contains("silent > 5000")
+    assert html.contains("silent > 15000")
+    assert html.contains("Math.min(15000, reconnectDelay * 2)")
+    assert html.contains("userDisconnect")
+    assert html.contains("wasAuthed")
+    // #67: macOS Cmd shortcut release, deferred Ctrl, CapsLock tap on both edges.
+    assert html.contains("heldVks")
+    assert html.contains("macCmdPending")
+    assert html.contains("e.code === 'CapsLock'")
+    // #68: non-ASCII layout keys sent as Unicode text.
+    assert html.contains("e.key.charCodeAt(0) > 0x7f")
+    assert html.contains("e.key.codePointAt(0) > 0x7f")
+    // #69: tap-then-touch-and-drag and touchcancel cleanup.
+    assert html.contains("tapDragArmed")
+    assert html.contains("tapDragging")
+    assert html.contains("touchcancel")
+    // #71: clipboard UTF-8 byte cap before sending packet 24 or Ctrl+V.
+    assert html.contains("MAX_CLIPBOARD_BYTES = 1048000")
+    assert html.contains("sendClipboardSafe")
+    assert html.contains("Text too large (max 1 MB)")
+    assert !html.contains("sendPacket(24, new TextEncoder()")
     assert viewer_manifest().contains("\"name\":\"BloodDesk\"")
 }
